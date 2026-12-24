@@ -311,20 +311,19 @@ impl RenkuWindow {
                         }));
                     }
                 }
-                RenkuEvent::KeyDown { utf8, .. } => {
+                RenkuEvent::KeyDown {
+                    utf8, modifiers, ..
+                } => {
                     if utf8 == "\x1b" {
                         self.close_native();
                         return false;
                     }
-                    let mods = self.state.lock().modifiers;
-                    let key_char = if utf8.is_empty() { None } else { Some(utf8.clone()) };
+                    let mods = decode_haiku_modifiers(modifiers);
+                    self.state.lock().modifiers = mods;
+                    let keystroke = translate_haiku_keystroke(&utf8, mods);
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: Keystroke {
-                                modifiers: mods,
-                                key: utf8,
-                                key_char,
-                            },
+                            keystroke,
                             is_held: false,
                             prefer_character_input: false,
                         }));
@@ -579,5 +578,62 @@ impl UnderlaySink for NativeSink<'_> {
         row_stride_bytes: u32,
     ) -> Result<(), String> {
         self.0.present_bgra(pixels, width, height, row_stride_bytes)
+    }
+}
+
+/// Decode Haiku `B_SHIFT_KEY`, `B_COMMAND_KEY`, `B_CONTROL_KEY`, `B_OPTION_KEY` bitmasks.
+pub fn decode_haiku_modifiers(bits: u32) -> Modifiers {
+    Modifiers {
+        shift: (bits & 0x01) != 0,
+        alt: (bits & 0x02) != 0 || (bits & 0x40) != 0,
+        control: (bits & 0x04) != 0,
+        platform: (bits & 0x02) != 0,
+        function: false,
+    }
+}
+
+/// Translate Haiku `BView::KeyDown` UTF-8 control bytes into canonical GPUI `Keystroke`s.
+pub fn translate_haiku_keystroke(utf8: &str, modifiers: Modifiers) -> Keystroke {
+    let (key, key_char) = match utf8 {
+        "\x1e" => ("up".to_string(), None),
+        "\x1f" => ("down".to_string(), None),
+        "\x1c" => ("left".to_string(), None),
+        "\x1d" => ("right".to_string(), None),
+        "\x08" => ("backspace".to_string(), None),
+        "\x7f" => ("delete".to_string(), None),
+        "\x0a" | "\x0d" => ("enter".to_string(), None),
+        "\x09" => ("tab".to_string(), None),
+        "\x1b" => ("escape".to_string(), None),
+        " " => ("space".to_string(), Some(" ".to_string())),
+        other if other.is_empty() => (String::new(), None),
+        other => (other.to_string(), Some(other.to_string())),
+    };
+    Keystroke {
+        modifiers,
+        key,
+        key_char,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_haiku_control_keys_and_modifiers() {
+        let mods = decode_haiku_modifiers(0x01 | 0x02);
+        assert!(mods.shift);
+        assert!(mods.alt);
+        assert!(mods.platform);
+        assert!(!mods.control);
+
+        assert_eq!(translate_haiku_keystroke("\x1e", Modifiers::default()).key, "up");
+        assert_eq!(translate_haiku_keystroke("\x1f", Modifiers::default()).key, "down");
+        assert_eq!(translate_haiku_keystroke("\x08", Modifiers::default()).key, "backspace");
+        assert_eq!(translate_haiku_keystroke("\x0a", Modifiers::default()).key, "enter");
+
+        let ch = translate_haiku_keystroke("a", Modifiers::default());
+        assert_eq!(ch.key, "a");
+        assert_eq!(ch.key_char.as_deref(), Some("a"));
     }
 }
