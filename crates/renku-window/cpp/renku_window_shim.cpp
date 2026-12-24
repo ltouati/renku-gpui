@@ -168,12 +168,9 @@ public:
 		if (fBorderless && (buttons & B_PRIMARY_MOUSE_BUTTON) != 0
 			&& Window() != nullptr) {
 			BRect b = Bounds();
-			bool inResizeGrip = where.x >= b.right - 20.0f
-				&& where.y >= b.bottom - 20.0f;
-			bool inTopDragBar = where.y <= 14.0f;
-			bool inBottomDragArea = where.y >= b.bottom - 32.0f
-				&& where.x >= b.right - 160.0f && !inResizeGrip;
-			bool altHeld = (mods & (B_COMMAND_KEY | B_OPTION_KEY)) != 0;
+			bool inResizeGrip = where.x >= b.right - 16.0f
+				&& where.y >= b.bottom - 16.0f;
+			bool inTopDragBar = where.y <= 12.0f;
 
 			if (inResizeGrip) {
 				fDragMode = 2;
@@ -182,7 +179,7 @@ public:
 				SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
 				return;
 			}
-			if (inTopDragBar || inBottomDragArea || altHeld) {
+			if (inTopDragBar) {
 				fDragMode = 1;
 				fDragStartScreen = ConvertToScreen(where);
 				fDragStartFrame = Window()->Frame();
