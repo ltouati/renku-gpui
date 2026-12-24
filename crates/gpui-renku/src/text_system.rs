@@ -1,0 +1,396 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure-Rust `PlatformTextSystem` for RenkuOS using `fontdue`.
+//! Discovers RenkuOS system fonts in `/boot/system/data/fonts/ttfonts/`
+//! (`NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`, etc.) and rasterizes crisp
+//! antialiased monochrome glyphs into `RenkuAtlas` for Blade GPU rendering.
+
+use anyhow::{Result, anyhow};
+use gpui::{
+    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontWeight, GlyphId, LineLayout,
+    Pixels, PlatformTextSystem, Point, RenderGlyphParams, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    Size, TextRenderingMode, px,
+};
+use parking_lot::RwLock;
+use std::borrow::Cow;
+use std::path::Path;
+
+struct LoadedFont {
+    family: String,
+    bold: bool,
+    font: fontdue::Font,
+}
+
+pub struct RenkuTextSystem {
+    fonts: RwLock<Vec<LoadedFont>>,
+}
+
+impl RenkuTextSystem {
+    pub fn new() -> Self {
+        let mut loaded = Vec::new();
+        let candidates: &[(&str, &str, bool)] = &[
+            // RenkuOS / Haiku system fonts
+            (
+                "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf",
+                "Noto Sans",
+                false,
+            ),
+            (
+                "/boot/system/data/fonts/ttfonts/NotoSans-Bold.ttf",
+                "Noto Sans",
+                true,
+            ),
+            (
+                "/boot/system/data/fonts/ttfonts/NotoSans-SemiBold.ttf",
+                "Noto Sans",
+                true,
+            ),
+            (
+                "/boot/system/data/fonts/ttfonts/NotoSansMono-Regular.ttf",
+                "Noto Sans Mono",
+                false,
+            ),
+            // Linux host fallbacks for TDD unit tests
+            (
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "Noto Sans",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "Noto Sans",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "Noto Sans",
+                true,
+            ),
+            (
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "Noto Sans",
+                false,
+            ),
+        ];
+
+        for &(path, family, bold) in candidates {
+            if Path::new(path).exists() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(font) =
+                        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                    {
+                        loaded.push(LoadedFont {
+                            family: family.to_string(),
+                            bold,
+                            font,
+                        });
+                    }
+                }
+            }
+        }
+
+        Self {
+            fonts: RwLock::new(loaded),
+        }
+    }
+
+    fn get_font_index(&self, font_id: FontId) -> usize {
+        let fonts = self.fonts.read();
+        if fonts.is_empty() {
+            0
+        } else {
+            font_id.0.min(fonts.len() - 1)
+        }
+    }
+}
+
+impl PlatformTextSystem for RenkuTextSystem {
+    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        let mut guard = self.fonts.write();
+        for data in fonts {
+            let font = fontdue::Font::from_bytes(data.as_ref(), fontdue::FontSettings::default())
+                .map_err(|e| anyhow!("failed to parse font: {e}"))?;
+            let family = font
+                .name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Custom".to_string());
+            guard.push(LoadedFont {
+                family,
+                bold: false,
+                font,
+            });
+        }
+        Ok(())
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        let guard = self.fonts.read();
+        let mut names: Vec<String> = guard.iter().map(|f| f.family.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+        let guard = self.fonts.read();
+        if guard.is_empty() {
+            return Err(anyhow!("no system fonts loaded"));
+        }
+        let want_bold = descriptor.weight >= FontWeight::SEMIBOLD;
+        let family_lower = descriptor.family.to_lowercase();
+
+        // Exact family + weight match
+        if let Some(idx) = guard
+            .iter()
+            .position(|f| f.family.to_lowercase() == family_lower && f.bold == want_bold)
+        {
+            return Ok(FontId(idx));
+        }
+        // Weight match on default font
+        if let Some(idx) = guard.iter().position(|f| f.bold == want_bold) {
+            return Ok(FontId(idx));
+        }
+        Ok(FontId(0))
+    }
+
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        let guard = self.fonts.read();
+        let idx = font_id.0.min(guard.len().saturating_sub(1));
+        if let Some(loaded) = guard.get(idx) {
+            let units = loaded.font.units_per_em() as f32;
+            let lm = loaded.font.horizontal_line_metrics(units);
+            let (ascent, descent, line_gap) = match lm {
+                Some(m) => (m.ascent, m.descent, m.line_gap),
+                None => (units * 0.8, -units * 0.2, 0.0),
+            };
+            return FontMetrics {
+                units_per_em: units as u32,
+                ascent,
+                descent,
+                line_gap,
+                underline_position: -units * 0.1,
+                underline_thickness: units * 0.06,
+                cap_height: ascent * 0.75,
+                x_height: ascent * 0.55,
+                bounding_box: Bounds {
+                    origin: Point { x: 0.0, y: descent },
+                    size: Size {
+                        width: units,
+                        height: ascent - descent,
+                    },
+                },
+            };
+        }
+        FontMetrics {
+            units_per_em: 1000,
+            ascent: 800.0,
+            descent: -200.0,
+            line_gap: 0.0,
+            underline_position: -100.0,
+            underline_thickness: 60.0,
+            cap_height: 700.0,
+            x_height: 500.0,
+            bounding_box: Bounds::default(),
+        }
+    }
+
+    fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+        let guard = self.fonts.read();
+        let loaded = guard
+            .get(self.get_font_index(font_id))
+            .ok_or_else(|| anyhow!("invalid font_id"))?;
+        let units = loaded.font.units_per_em() as f32;
+        let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
+        Ok(Bounds {
+            origin: Point {
+                x: m.xmin as f32,
+                y: m.ymin as f32,
+            },
+            size: Size {
+                width: m.width as f32,
+                height: m.height as f32,
+            },
+        })
+    }
+
+    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+        let guard = self.fonts.read();
+        let loaded = guard
+            .get(self.get_font_index(font_id))
+            .ok_or_else(|| anyhow!("invalid font_id"))?;
+        let units = loaded.font.units_per_em() as f32;
+        let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
+        Ok(Size {
+            width: m.advance_width,
+            height: 0.0,
+        })
+    }
+
+    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        let guard = self.fonts.read();
+        let loaded = guard.get(self.get_font_index(font_id))?;
+        let idx = loaded.font.lookup_glyph_index(ch);
+        if idx == 0 && ch != '\0' {
+            None
+        } else {
+            Some(GlyphId(idx as u32))
+        }
+    }
+
+    fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let guard = self.fonts.read();
+        let loaded = guard
+            .get(self.get_font_index(params.font_id))
+            .ok_or_else(|| anyhow!("invalid font_id"))?;
+        let px_size = f32::from(params.font_size) * params.scale_factor;
+        let m = loaded.font.metrics_indexed(params.glyph_id.0 as u16, px_size);
+        Ok(Bounds {
+            origin: Point {
+                x: DevicePixels(m.xmin),
+                // GPUI expects origin.y relative to baseline (top-down negative above baseline)
+                y: DevicePixels(-(m.ymin + m.height as i32)),
+            },
+            size: Size {
+                width: DevicePixels(m.width as i32),
+                height: DevicePixels(m.height as i32),
+            },
+        })
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        _raster_bounds: Bounds<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        let guard = self.fonts.read();
+        let loaded = guard
+            .get(self.get_font_index(params.font_id))
+            .ok_or_else(|| anyhow!("invalid font_id"))?;
+        let px_size = f32::from(params.font_size) * params.scale_factor;
+        let (metrics, bitmap) = loaded
+            .font
+            .rasterize_indexed(params.glyph_id.0 as u16, px_size);
+        Ok((
+            Size {
+                width: DevicePixels(metrics.width as i32),
+                height: DevicePixels(metrics.height as i32),
+            },
+            bitmap,
+        ))
+    }
+
+    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        let guard = self.fonts.read();
+        let size_f = f32::from(font_size).max(1.0);
+        let mut shaped_runs = Vec::with_capacity(runs.len());
+        let mut x = 0.0f32;
+        let mut max_ascent = size_f * 0.8;
+        let mut min_descent = -size_f * 0.2;
+        let mut offset = 0usize;
+
+        for run in runs {
+            let end = (offset + run.len).min(text.len());
+            let slice = &text[offset..end];
+            let font_idx = run.font_id.0.min(guard.len().saturating_sub(1));
+            let mut glyphs = Vec::new();
+
+            if let Some(loaded) = guard.get(font_idx) {
+                if let Some(lm) = loaded.font.horizontal_line_metrics(size_f) {
+                    max_ascent = max_ascent.max(lm.ascent);
+                    min_descent = min_descent.min(lm.descent);
+                }
+                let mut prev_char: Option<char> = None;
+                for (rel_idx, ch) in slice.char_indices() {
+                    if let Some(prev) = prev_char {
+                        if let Some(kern) = loaded.font.horizontal_kern(prev, ch, size_f) {
+                            x += kern;
+                        }
+                    }
+                    let gid = loaded.font.lookup_glyph_index(ch);
+                    let m = loaded.font.metrics_indexed(gid, size_f);
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(gid as u32),
+                        position: Point {
+                            x: px(x),
+                            y: px(0.0),
+                        },
+                        index: offset + rel_idx,
+                        is_emoji: false,
+                    });
+                    x += m.advance_width;
+                    prev_char = Some(ch);
+                }
+            }
+
+            shaped_runs.push(ShapedRun {
+                font_id: run.font_id,
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            });
+            offset = end;
+        }
+
+        LineLayout {
+            font_size,
+            width: px(x),
+            ascent: px(max_ascent),
+            descent: px(min_descent),
+            runs: shaped_runs,
+            len: text.len(),
+        }
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        _font_id: FontId,
+        _font_size: Pixels,
+    ) -> TextRenderingMode {
+        TextRenderingMode::Grayscale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Point, px};
+
+    #[test]
+    fn loads_system_font_and_shapes_line_with_advances() {
+        let ts = RenkuTextSystem::new();
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+        let layout = ts.layout_line(
+            "RenkuOS",
+            px(16.0),
+            &[FontRun {
+                len: "RenkuOS".len(),
+                font_id: fid,
+            }],
+        );
+        assert!(layout.width > px(30.0), "expected positive line width");
+        assert!(layout.ascent > px(8.0), "expected positive ascent");
+        assert_eq!(layout.runs.len(), 1);
+        assert_eq!(layout.runs[0].glyphs.len(), 7);
+    }
+
+    #[test]
+    fn rasterizes_non_empty_antialiased_glyph_bitmap() {
+        let ts = RenkuTextSystem::new();
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+        let gid = ts.glyph_for_char(fid, 'R').expect("missing glyph 'R'");
+        let params = RenderGlyphParams {
+            font_id: fid,
+            glyph_id: gid,
+            font_size: px(16.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = ts.glyph_raster_bounds(&params).unwrap();
+        assert!(bounds.size.width.0 > 0 && bounds.size.height.0 > 0);
+        let (size, bytes) = ts.rasterize_glyph(&params, bounds).unwrap();
+        assert_eq!(bytes.len(), (size.width.0 * size.height.0) as usize);
+        assert!(bytes.iter().any(|&b| b > 128), "expected inked pixels for 'R'");
+    }
+}

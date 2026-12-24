@@ -1,0 +1,11 @@
+[package]
+name = "renku-blade-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 0B.2 Blade WGSL GPU render-to-BWindow demo for RenkuOS over Reverse Venus / Vulkan"
+
+[dependencies]
+blade-graphics = "0.7"
+bytemuck = { version = "1", features = ["derive"] }
+renku-window = { path = "../renku-window" }

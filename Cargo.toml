@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/renku-vulkan-smoke",
+    "crates/renku-blade-smoke",
+    "crates/renku-window",
+    "crates/renku-blade-window",
+    "crates/gpui-renku",
+    "crates/renku-gpui-demo",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"

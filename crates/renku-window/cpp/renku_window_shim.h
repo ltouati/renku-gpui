@@ -1,0 +1,68 @@
+/*
+ * Copyright 2026, RenkuOS Contributors.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef RENKU_WINDOW_SHIM_H
+#define RENKU_WINDOW_SHIM_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RenkuWindowHandle RenkuWindowHandle;
+
+enum RenkuWindowFlags {
+	RENKU_WINDOW_FLAG_TITLED     = 0,
+	RENKU_WINDOW_FLAG_BORDERLESS = 1 << 0,
+	RENKU_WINDOW_FLAG_FLOATING   = 1 << 1,
+};
+
+enum RenkuEventKind {
+	RENKU_EVENT_NONE        = 0,
+	RENKU_EVENT_QUIT        = 1,
+	RENKU_EVENT_RESIZED     = 2,
+	RENKU_EVENT_MOUSE_MOVED = 3,
+	RENKU_EVENT_MOUSE_DOWN  = 4,
+	RENKU_EVENT_MOUSE_UP    = 5,
+	RENKU_EVENT_MOUSE_WHEEL = 6,
+	RENKU_EVENT_KEY_DOWN    = 7,
+	RENKU_EVENT_KEY_UP      = 8,
+};
+
+typedef struct RenkuEvent {
+	uint32_t kind;
+	float    x;
+	float    y;
+	uint32_t width;
+	uint32_t height;
+	uint32_t buttons;
+	uint32_t modifiers;
+	uint32_t key_code;
+	char     utf8[8];
+} RenkuEvent;
+
+int32_t renku_app_init(const char* signature);
+void    renku_app_shutdown(void);
+
+RenkuWindowHandle* renku_window_create(const char* title, uint32_t width,
+	uint32_t height, uint32_t flags);
+void    renku_window_destroy(RenkuWindowHandle* handle);
+
+int32_t renku_window_present_bgra(RenkuWindowHandle* handle,
+	const uint8_t* pixels, uint32_t width, uint32_t height,
+	uint32_t row_stride_bytes);
+
+int32_t renku_window_set_3d_overlay(RenkuWindowHandle* handle,
+	uint32_t scanout_token, uint32_t src_width, uint32_t src_height,
+	uint32_t flags, int32_t* out_active);
+
+int32_t renku_window_poll_event(RenkuWindowHandle* handle,
+	RenkuEvent* out_event);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RENKU_WINDOW_SHIM_H */

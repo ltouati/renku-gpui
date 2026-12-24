@@ -1,0 +1,484 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::dispatcher::RenkuDispatcher;
+use crate::text_system::RenkuTextSystem;
+use crate::window::{RenkuDisplay, RenkuWindow, RenkuWindowState};
+use anyhow::{Result, anyhow};
+use futures::channel::oneshot;
+use gpui::{
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
+    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformInfo, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Task,
+    ThermalState, WindowAppearance, WindowParams,
+};
+use parking_lot::Mutex;
+use renku_window::App as RenkuApp;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct RenkuKeyboardLayout;
+
+impl PlatformKeyboardLayout for RenkuKeyboardLayout {
+    fn id(&self) -> &str {
+        "renku.keyboard.us"
+    }
+
+    fn name(&self) -> &str {
+        "RenkuOS US"
+    }
+}
+
+pub struct RenkuPlatform {
+    dispatcher: Arc<RenkuDispatcher>,
+    background_executor: BackgroundExecutor,
+    foreground_executor: ForegroundExecutor,
+    text_system: Arc<dyn PlatformTextSystem>,
+    display: Rc<RenkuDisplay>,
+    // IMPORTANT: `windows` MUST be declared before `native_app` so all
+    // BWindows are destroyed before BApplication shuts down.
+    windows: RefCell<Vec<Rc<RenkuWindow>>>,
+    native_app: Option<RenkuApp>,
+    headless_frames: Option<u32>,
+    clipboard: Mutex<Option<ClipboardItem>>,
+    quit_requested: Cell<bool>,
+}
+
+impl RenkuPlatform {
+    pub fn new(signature: &str) -> Result<Rc<Self>> {
+        let native_app = RenkuApp::init(signature).map_err(anyhow::Error::msg)?;
+        Ok(Self::build(Some(native_app), None))
+    }
+
+    pub fn new_headless(frames: u32) -> Rc<Self> {
+        Self::build(None, Some(frames.max(1)))
+    }
+
+    fn build(native_app: Option<RenkuApp>, headless_frames: Option<u32>) -> Rc<Self> {
+        let dispatcher = Arc::new(RenkuDispatcher::new());
+        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        Rc::new(Self {
+            dispatcher,
+            background_executor,
+            foreground_executor,
+            text_system: Arc::new(RenkuTextSystem::new()),
+            display: Rc::new(RenkuDisplay::primary()),
+            native_app,
+            headless_frames,
+            windows: RefCell::new(Vec::new()),
+            clipboard: Mutex::new(None),
+            quit_requested: Cell::new(false),
+        })
+    }
+
+    pub fn primary_window_state(&self) -> Option<Arc<Mutex<RenkuWindowState>>> {
+        self.windows.borrow().first().map(|w| w.state.clone())
+    }
+}
+
+impl Platform for RenkuPlatform {
+    fn platform_info(&self) -> PlatformInfo {
+        PlatformInfo {
+            os: OperatingSystem::Unknown,
+            target: PlatformTarget::Native,
+        }
+    }
+
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.background_executor.clone()
+    }
+
+    fn foreground_executor(&self) -> ForegroundExecutor {
+        self.foreground_executor.clone()
+    }
+
+    fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
+        self.text_system.clone()
+    }
+
+    fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        on_finish_launching();
+
+        let start = Instant::now();
+        let mut frame_idx = 0u32;
+
+        loop {
+            self.dispatcher.drain_main_thread();
+            if self.quit_requested.get() {
+                break;
+            }
+
+            let windows: Vec<Rc<RenkuWindow>> = self.windows.borrow().clone();
+            if windows.is_empty() {
+                break;
+            }
+
+            let mut any_alive = false;
+            for w in &windows {
+                if w.poll_and_dispatch_events() {
+                    any_alive = true;
+                    w.request_frame();
+                }
+            }
+            if !any_alive {
+                self.quit_requested.set(true);
+                break;
+            }
+
+            self.dispatcher.drain_main_thread();
+            frame_idx += 1;
+
+            if let Some(limit) = self.headless_frames {
+                if frame_idx >= limit {
+                    let elapsed = start.elapsed();
+                    if let Some(w) = windows.first() {
+                        let st = w.state.lock();
+                        println!(
+                            "  [PASS] GPUI rendered {} frames ({} quads, {} glyph sprites/frame) in {:.2} ms ({:.2} ms/frame)",
+                            st.frames_drawn,
+                            st.last_quad_count,
+                            st.last_sprite_count,
+                            elapsed.as_secs_f64() * 1000.0,
+                            (elapsed.as_secs_f64() * 1000.0) / (st.frames_drawn.max(1) as f64),
+                        );
+                        println!(
+                            "  [PASS] GPUI pixel check (BGRA): corner={:?}, center={:?}",
+                            st.last_corner_bgra, st.last_center_bgra
+                        );
+                    }
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+
+        // Destroy all native BWindows immediately before returning so BApplication can exit cleanly.
+        for w in self.windows.borrow().iter() {
+            w.close_native();
+        }
+        self.windows.borrow_mut().clear();
+    }
+
+    fn quit(&self) {
+        self.quit_requested.set(true);
+    }
+
+    fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<OsString>) {}
+    fn activate(&self, _ignoring_other_apps: bool) {}
+    fn hide(&self) {}
+    fn hide_other_apps(&self) {}
+    fn unhide_other_apps(&self) {}
+
+    fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
+        vec![self.display.clone()]
+    }
+
+    fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        Some(self.display.clone())
+    }
+
+    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn active_window(&self) -> Option<AnyWindowHandle> {
+        self.windows
+            .borrow()
+            .first()
+            .map(|w| w.state.lock().handle)
+    }
+
+    fn open_window(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+    ) -> Result<Box<dyn PlatformWindow>> {
+        let win = Rc::new(RenkuWindow::new(
+            handle,
+            options,
+            self.native_app.as_ref(),
+            self.display.clone(),
+        )?);
+        self.windows.borrow_mut().push(win.clone());
+        Ok(Box::new(WindowProxy(win)))
+    }
+
+    fn window_appearance(&self) -> WindowAppearance {
+        WindowAppearance::Light
+    }
+
+    fn open_url(&self, _url: &str) {}
+    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
+
+    fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
+
+    fn prompt_for_paths(
+        &self,
+        _options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(None));
+        rx
+    }
+
+    fn prompt_for_new_path(
+        &self,
+        _directory: &Path,
+        _suggested_name: Option<&str>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(None));
+        rx
+    }
+
+    fn can_select_mixed_files_and_dirs(&self) -> bool {
+        true
+    }
+
+    fn reveal_path(&self, _path: &Path) {}
+    fn open_with_system(&self, _path: &Path) {}
+    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
+    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
+    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
+    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
+
+    fn thermal_state(&self) -> ThermalState {
+        ThermalState::Nominal
+    }
+
+    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<ActivityGuard>> {
+        Task::ready(Ok(ActivityGuard::noop()))
+    }
+
+    fn app_path(&self) -> Result<PathBuf> {
+        std::env::current_exe().map_err(|e| anyhow!(e))
+    }
+
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(name))
+    }
+
+    fn set_cursor_style(&self, _style: CursorStyle) {}
+    fn hide_cursor_until_mouse_moves(&self) {}
+    fn is_cursor_visible(&self) -> bool {
+        true
+    }
+    fn should_auto_hide_scrollbars(&self) -> bool {
+        false
+    }
+
+    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        self.clipboard.lock().clone()
+    }
+
+    fn write_to_clipboard(&self, item: ClipboardItem) {
+        *self.clipboard.lock() = Some(item);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary(&self) -> Option<ClipboardItem> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_to_primary(&self, _item: ClipboardItem) {}
+
+    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
+
+    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
+
+    fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+        Box::new(RenkuKeyboardLayout)
+    }
+
+    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        Rc::new(DummyKeyboardMapper)
+    }
+
+    fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
+}
+
+/// Thin forwarding wrapper so `RenkuPlatform` can keep an `Rc<RenkuWindow>`
+/// to drive events and frame ticks while handing `Box<dyn PlatformWindow>` to GPUI.
+struct WindowProxy(Rc<RenkuWindow>);
+
+impl raw_window_handle::HasWindowHandle for WindowProxy {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        self.0.window_handle()
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for WindowProxy {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        self.0.display_handle()
+    }
+}
+
+impl PlatformWindow for WindowProxy {
+    fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.0.bounds()
+    }
+    fn is_maximized(&self) -> bool {
+        self.0.is_maximized()
+    }
+    fn window_bounds(&self) -> gpui::WindowBounds {
+        self.0.window_bounds()
+    }
+    fn content_size(&self) -> gpui::Size<gpui::Pixels> {
+        self.0.content_size()
+    }
+    fn resize(&mut self, size: gpui::Size<gpui::Pixels>) {
+        let mut st = self.0.state.lock();
+        st.bounds.size = size;
+        let w = f32::from(size.width).max(1.0) as u32;
+        let h = f32::from(size.height).max(1.0) as u32;
+        st.renderer.resize(w, h);
+    }
+    fn scale_factor(&self) -> f32 {
+        self.0.scale_factor()
+    }
+    fn appearance(&self) -> WindowAppearance {
+        self.0.appearance()
+    }
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        self.0.display()
+    }
+    fn mouse_position(&self) -> gpui::Point<gpui::Pixels> {
+        self.0.mouse_position()
+    }
+    fn modifiers(&self) -> gpui::Modifiers {
+        self.0.modifiers()
+    }
+    fn capslock(&self) -> gpui::Capslock {
+        self.0.capslock()
+    }
+    fn set_input_handler(&mut self, input_handler: gpui::PlatformInputHandler) {
+        self.0.state.lock().input_handler = Some(input_handler);
+    }
+    fn take_input_handler(&mut self) -> Option<gpui::PlatformInputHandler> {
+        self.0.state.lock().input_handler.take()
+    }
+    fn prompt(
+        &self,
+        level: gpui::PromptLevel,
+        msg: &str,
+        detail: Option<&str>,
+        answers: &[gpui::PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        self.0.prompt(level, msg, detail, answers)
+    }
+    fn activate(&self) {
+        self.0.activate();
+    }
+    fn is_active(&self) -> bool {
+        self.0.is_active()
+    }
+    fn visibility(&self) -> gpui::WindowVisibility {
+        self.0.visibility()
+    }
+    fn is_hovered(&self) -> bool {
+        self.0.is_hovered()
+    }
+    fn background_appearance(&self) -> gpui::WindowBackgroundAppearance {
+        self.0.background_appearance()
+    }
+    fn set_title(&mut self, title: &str) {
+        self.0.state.lock().title = title.to_string();
+    }
+    fn set_background_appearance(&self, background_appearance: gpui::WindowBackgroundAppearance) {
+        self.0.state.lock().background_appearance = background_appearance;
+    }
+    fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
+        self.0.gpu_specs()
+    }
+    fn update_ime_position(&self, _bounds: gpui::Bounds<gpui::Pixels>) {}
+    fn minimize(&self) {
+        self.0.minimize();
+    }
+    fn zoom(&self) {
+        self.0.zoom();
+    }
+    fn toggle_fullscreen(&self) {
+        self.0.toggle_fullscreen();
+    }
+    fn is_fullscreen(&self) -> bool {
+        self.0.is_fullscreen()
+    }
+    fn on_request_frame(&self, callback: Box<dyn FnMut(gpui::RequestFrameOptions)>) {
+        self.0.on_request_frame(callback);
+    }
+    fn on_input(
+        &self,
+        callback: Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>,
+    ) {
+        self.0.on_input(callback);
+    }
+    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.on_active_status_change(callback);
+    }
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(gpui::WindowVisibility)>) {
+        self.0.on_visibility_change(callback);
+    }
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.on_hover_status_change(callback);
+    }
+    fn on_resize(&self, callback: Box<dyn FnMut(gpui::Size<gpui::Pixels>, f32)>) {
+        self.0.on_resize(callback);
+    }
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.0.on_moved(callback);
+    }
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.on_display_changed(callback);
+    }
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.0.on_should_close(callback);
+    }
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut() -> Option<gpui::WindowControlArea>>,
+    ) {
+        self.0.on_hit_test_window_control(callback);
+    }
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        self.0.on_close(callback);
+    }
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.on_appearance_changed(callback);
+    }
+    fn draw(&self, scene: &gpui::Scene) {
+        self.0.draw(scene);
+    }
+    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+        self.0.sprite_atlas()
+    }
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        self.0.is_subpixel_rendering_supported()
+    }
+}

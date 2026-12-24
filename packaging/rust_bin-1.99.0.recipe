@@ -1,0 +1,97 @@
+SUMMARY="Modern and safe systems programming language"
+DESCRIPTION="Rust is a systems programming language that runs blazingly fast, \
+prevents almost all crashes*, and eliminates data races."
+HOMEPAGE="https://www.rust-lang.org/"
+COPYRIGHT="2026 The Rust Project Developers"
+LICENSE="MIT"
+REVISION="1"
+
+SOURCE_URI="https://github.com/duncanmcqueen/rust-on-haiku/releases/download/$portVersion/rust-$portVersion-x86_64-unknown-haiku.tar.xz"
+CHECKSUM_SHA256="b7bf61492da5da972c081e77625e2ea7f9cbbf9c761553b84014be9543fa8006"
+SOURCE_DIR="rust-$portVersion-x86_64-unknown-haiku"
+
+ARCHITECTURES="!x86_gcc2 !x86 x86_64"
+DISABLE_SOURCE_PACKAGE=yes
+
+cargoVersion="0.99.0"
+rustfmtVersion="1.8.0"
+clippyVersion="0.1.99"
+
+PROVIDES="
+	rust_bin = $portVersion
+	cmd:rustc = $portVersion
+	cmd:rustdoc = $portVersion
+	cmd:rustfmt = $portVersion
+	cmd:rust_demangler = $portVersion
+	cmd:cargo = $cargoVersion
+	cmd:cargo_clippy = $clippyVersion
+	cmd:cargo_fmt = $cargoVersion
+	cmd:clippy_driver = $clippyVersion
+	"
+
+REQUIRES="
+	haiku
+	lib:libcrypto >= 3
+	lib:libcurl
+	lib:libssh2
+	lib:libssl >= 3
+	lib:libz
+	"
+CONFLICTS="
+	rust
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	"
+
+relativeInstallDir="develop/tools/rust"
+installDir="$prefix/$relativeInstallDir"
+
+INSTALL()
+{
+	./install.sh \
+		--prefix=$installDir \
+		--docdir=$developDocDir \
+		--mandir=$manDir \
+		--sysconfdir=$dataDir \
+		--disable-ldconfig
+
+	# move zsh completions if present
+	if [ -d "$installDir/share/zsh" ]; then
+		mv $installDir/share/zsh $dataDir
+	fi
+	rm -rf $installDir/share
+
+	# clean out unnecessary installer metadata
+	rm -f $installDir/lib/rustlib/components
+	rm -f $installDir/lib/rustlib/install.log
+	rm -f $installDir/lib/rustlib/manifest-*
+	rm -f $installDir/lib/rustlib/rust-installer-version
+	rm -f $installDir/lib/rustlib/uninstall.sh
+
+	# link the binaries in $binDir
+	mkdir -p $binDir
+	for f in cargo-clippy cargo-fmt clippy-driver rust-analyzer \
+	         rust-demangler rust-gdb rust-gdbgui rust-lldb rustc rustdoc \
+	         rustfmt; do
+		if [ -e "$installDir/bin/$f" ]; then
+			symlinkRelative -sfn $installDir/bin/$f $binDir
+		fi
+	done
+
+	# Wrap cargo so that when LIBRARY_PATH is unset (e.g., over SSH),
+	# Haiku's default system library paths remain searchable when cargo
+	# prepends Rust's lib directory (fixes RenkuOS/Source#97).
+	cat > $binDir/cargo << 'EOF'
+#!/bin/sh
+if [ -z "$LIBRARY_PATH" ]; then
+	export LIBRARY_PATH="/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib:/boot/system/lib"
+fi
+exec /boot/system/develop/tools/rust/bin/cargo "$@"
+EOF
+	chmod 755 $binDir/cargo
+
+	# make sure runtime_loader can find libraries relative to the binaries
+	symlinkRelative -sfn $installDir/lib $installDir/bin/lib
+}

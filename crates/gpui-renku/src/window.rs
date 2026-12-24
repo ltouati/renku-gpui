@@ -1,0 +1,583 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::atlas::RenkuAtlas;
+use crate::present::{PresentController, PresentPath, UnderlaySink};
+use crate::renderer::RenkuBladeRenderer;
+use futures::channel::oneshot;
+use gpui::{
+    AnyWindowHandle, Bounds, Capslock, DispatchEventResult, DisplayId, KeyDownEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowParams, WindowVisibility, px, size,
+};
+use parking_lot::Mutex;
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use renku_window::{App as RenkuApp, Event as RenkuEvent, Window as NativeWindow, WindowFlags};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub struct RenkuDisplay {
+    pub id: DisplayId,
+    pub bounds: Bounds<Pixels>,
+}
+
+impl RenkuDisplay {
+    pub fn primary() -> Self {
+        Self {
+            id: DisplayId::new(1),
+            bounds: Bounds {
+                origin: Point::default(),
+                size: size(px(1920.0), px(1080.0)),
+            },
+        }
+    }
+}
+
+impl PlatformDisplay for RenkuDisplay {
+    fn id(&self) -> DisplayId {
+        self.id
+    }
+
+    fn uuid(&self) -> anyhow::Result<Uuid> {
+        Ok(Uuid::from_u128(1))
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_micros(16_667))
+    }
+}
+
+pub(crate) struct WindowCallbacks {
+    pub request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    pub resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    pub close: Option<Box<dyn FnOnce()>>,
+    pub should_close: Option<Box<dyn FnMut() -> bool>>,
+    pub active_status_change: Option<Box<dyn FnMut(bool)>>,
+    pub hover_status_change: Option<Box<dyn FnMut(bool)>>,
+    pub visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
+    pub moved: Option<Box<dyn FnMut()>>,
+    pub display_changed: Option<Box<dyn FnMut()>>,
+    pub appearance_changed: Option<Box<dyn FnMut()>>,
+    pub hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+}
+
+impl Default for WindowCallbacks {
+    fn default() -> Self {
+        Self {
+            request_frame: None,
+            input: None,
+            resize: None,
+            close: None,
+            should_close: None,
+            active_status_change: None,
+            hover_status_change: None,
+            visibility_change: None,
+            moved: None,
+            display_changed: None,
+            appearance_changed: None,
+            hit_test_window_control: None,
+        }
+    }
+}
+
+pub struct RenkuWindowState {
+    pub handle: AnyWindowHandle,
+    pub bounds: Bounds<Pixels>,
+    pub scale_factor: f32,
+    pub title: String,
+    pub mouse_position: Point<Pixels>,
+    pub modifiers: Modifiers,
+    pub active: bool,
+    pub hovered: bool,
+    pub background_appearance: WindowBackgroundAppearance,
+    pub input_handler: Option<PlatformInputHandler>,
+    pub native: Option<NativeWindow>,
+    pub present: PresentController,
+    pub last_present_path: PresentPath,
+    pub renderer: RenkuBladeRenderer,
+    pub atlas: Arc<RenkuAtlas>,
+    pub last_quad_count: usize,
+    pub last_sprite_count: usize,
+    pub last_corner_bgra: [u8; 4],
+    pub last_center_bgra: [u8; 4],
+    pub frames_drawn: u32,
+    pub closed: bool,
+}
+
+pub struct RenkuWindow {
+    pub(crate) state: Arc<Mutex<RenkuWindowState>>,
+    pub(crate) callbacks: Rc<RefCell<WindowCallbacks>>,
+    display: Rc<RenkuDisplay>,
+}
+
+impl RenkuWindow {
+    pub fn new(
+        handle: AnyWindowHandle,
+        params: WindowParams,
+        native_app: Option<&RenkuApp>,
+        display: Rc<RenkuDisplay>,
+    ) -> anyhow::Result<Self> {
+        let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&s| s >= 1.0 && s <= 4.0)
+            .unwrap_or(1.0);
+        let width = (f32::from(params.bounds.size.width) * scale_factor).round().max(1.0) as u32;
+        let height = (f32::from(params.bounds.size.height) * scale_factor).round().max(1.0) as u32;
+        let title = params
+            .titlebar
+            .as_ref()
+            .and_then(|t| t.title.as_ref())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "RenkuOS GPUI".to_string());
+
+        let renderer = RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?;
+        println!("  [gpui-renku] Blade GPU initialized: {}", renderer.device_name());
+
+        let native = if let Some(app) = native_app {
+            let flags = if params.titlebar.is_none() {
+                WindowFlags::BORDERLESS
+            } else {
+                WindowFlags::TITLED
+            };
+            Some(
+                NativeWindow::create(app, &title, width, height, flags)
+                    .map_err(anyhow::Error::msg)?,
+            )
+        } else {
+            None
+        };
+
+        let state = RenkuWindowState {
+            handle,
+            bounds: params.bounds,
+            scale_factor,
+            title,
+            mouse_position: Point::default(),
+            modifiers: Modifiers::default(),
+            active: true,
+            hovered: true,
+            background_appearance: WindowBackgroundAppearance::Opaque,
+            input_handler: None,
+            native,
+            present: PresentController::new(),
+            last_present_path: PresentPath::DirectBitmapFallback,
+            renderer,
+            atlas: Arc::new(RenkuAtlas::new()),
+            last_quad_count: 0,
+            last_sprite_count: 0,
+            last_corner_bgra: [0; 4],
+            last_center_bgra: [0; 4],
+            frames_drawn: 0,
+            closed: false,
+        };
+
+        Ok(Self {
+            state: Arc::new(Mutex::new(state)),
+            callbacks: Rc::new(RefCell::new(WindowCallbacks::default())),
+            display,
+        })
+    }
+
+    pub fn set_scale_factor(&self, new_scale: f32) {
+        let clamped = new_scale.clamp(0.5, 4.0);
+        let (logical, changed) = {
+            let mut st = self.state.lock();
+            if (st.scale_factor - clamped).abs() < 0.001 {
+                return;
+            }
+            st.scale_factor = clamped;
+            let phys_w = (f32::from(st.bounds.size.width) * clamped).round().max(1.0) as u32;
+            let phys_h = (f32::from(st.bounds.size.height) * clamped).round().max(1.0) as u32;
+            st.renderer.resize(phys_w, phys_h);
+            (st.bounds.size, true)
+        };
+        if changed {
+            if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
+                cb(logical, clamped);
+            }
+        }
+    }
+
+    pub fn close_native(&self) {
+        let mut st = self.state.lock();
+        st.closed = true;
+        if let Some(mut native) = st.native.take() {
+            let mut sink = NativeSink(&mut native);
+            st.present.clear_underlay(&mut sink);
+        }
+    }
+
+    pub fn poll_and_dispatch_events(&self) -> bool {
+        let mut events = Vec::new();
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                return false;
+            }
+            if let Some(native) = st.native.as_mut() {
+                while let Some(ev) = native.poll_event() {
+                    events.push(ev);
+                }
+            }
+        }
+
+        for ev in events {
+            match ev {
+                RenkuEvent::Quit => {
+                    self.close_native();
+                    if let Some(cb) = self.callbacks.borrow_mut().close.take() {
+                        cb();
+                    }
+                    return false;
+                }
+                RenkuEvent::Resized { width, height } => {
+                    let (new_size, scale) = {
+                        let mut st = self.state.lock();
+                        let s = st.scale_factor;
+                        let logical = size(px(width as f32 / s), px(height as f32 / s));
+                        st.bounds.size = logical;
+                        st.renderer.resize(width, height);
+                        (logical, s)
+                    };
+                    if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
+                        cb(new_size, scale);
+                    }
+                }
+                RenkuEvent::MouseMoved { x, y } => {
+                    let (pos, mods) = {
+                        let mut st = self.state.lock();
+                        let s = st.scale_factor;
+                        let p = Point::new(px(x / s), px(y / s));
+                        st.mouse_position = p;
+                        (p, st.modifiers)
+                    };
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::MouseMove(MouseMoveEvent {
+                            position: pos,
+                            pressed_button: None,
+                            modifiers: mods,
+                        }));
+                    }
+                }
+                RenkuEvent::MouseDown { x, y, buttons } => {
+                    let (pos, mods) = {
+                        let mut st = self.state.lock();
+                        let s = st.scale_factor;
+                        let p = Point::new(px(x / s), px(y / s));
+                        st.mouse_position = p;
+                        (p, st.modifiers)
+                    };
+                    let button = if (buttons & 2) != 0 {
+                        MouseButton::Right
+                    } else if (buttons & 4) != 0 {
+                        MouseButton::Middle
+                    } else {
+                        MouseButton::Left
+                    };
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::MouseDown(MouseDownEvent {
+                            button,
+                            position: pos,
+                            modifiers: mods,
+                            click_count: 1,
+                            first_mouse: false,
+                        }));
+                    }
+                }
+                RenkuEvent::MouseUp { x, y } => {
+                    let (pos, mods) = {
+                        let st = self.state.lock();
+                        let s = st.scale_factor;
+                        (Point::new(px(x / s), px(y / s)), st.modifiers)
+                    };
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers: mods,
+                            click_count: 1,
+                        }));
+                    }
+                }
+                RenkuEvent::KeyDown { utf8, .. } => {
+                    if utf8 == "\x1b" {
+                        self.close_native();
+                        return false;
+                    }
+                    let mods = self.state.lock().modifiers;
+                    let key_char = if utf8.is_empty() { None } else { Some(utf8.clone()) };
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke {
+                                modifiers: mods,
+                                key: utf8,
+                                key_char,
+                            },
+                            is_held: false,
+                            prefer_character_input: false,
+                        }));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn request_frame(&self) {
+        if let Some(cb) = self.callbacks.borrow_mut().request_frame.as_mut() {
+            cb(RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+impl HasWindowHandle for RenkuWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Err(HandleError::NotSupported)
+    }
+}
+
+impl HasDisplayHandle for RenkuWindow {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Err(HandleError::NotSupported)
+    }
+}
+
+impl PlatformWindow for RenkuWindow {
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.state.lock().bounds
+    }
+
+    fn is_maximized(&self) -> bool {
+        false
+    }
+
+    fn window_bounds(&self) -> WindowBounds {
+        WindowBounds::Windowed(self.state.lock().bounds)
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.state.lock().bounds.size
+    }
+
+    fn resize(&mut self, size: Size<Pixels>) {
+        let mut st = self.state.lock();
+        st.bounds.size = size;
+        let w = f32::from(size.width).max(1.0) as u32;
+        let h = f32::from(size.height).max(1.0) as u32;
+        st.renderer.resize(w, h);
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.state.lock().scale_factor
+    }
+
+    fn appearance(&self) -> WindowAppearance {
+        WindowAppearance::Light
+    }
+
+    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+        Some(self.display.clone())
+    }
+
+    fn mouse_position(&self) -> Point<Pixels> {
+        self.state.lock().mouse_position
+    }
+
+    fn modifiers(&self) -> Modifiers {
+        self.state.lock().modifiers
+    }
+
+    fn capslock(&self) -> Capslock {
+        Capslock::default()
+    }
+
+    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.state.lock().input_handler = Some(input_handler);
+    }
+
+    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        self.state.lock().input_handler.take()
+    }
+
+    fn prompt(
+        &self,
+        _level: PromptLevel,
+        _msg: &str,
+        _detail: Option<&str>,
+        _answers: &[PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        None
+    }
+
+    fn activate(&self) {
+        self.state.lock().active = true;
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.lock().active
+    }
+
+    fn visibility(&self) -> WindowVisibility {
+        WindowVisibility::Visible
+    }
+
+    fn is_hovered(&self) -> bool {
+        self.state.lock().hovered
+    }
+
+    fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.state.lock().background_appearance
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.state.lock().title = title.to_string();
+    }
+
+    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        self.state.lock().background_appearance = background_appearance;
+    }
+
+    fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
+        None
+    }
+
+    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+
+    fn minimize(&self) {}
+    fn zoom(&self) {}
+    fn toggle_fullscreen(&self) {}
+    fn is_fullscreen(&self) -> bool {
+        false
+    }
+
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.callbacks.borrow_mut().request_frame = Some(callback);
+    }
+
+    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+        self.callbacks.borrow_mut().input = Some(callback);
+    }
+
+    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks.borrow_mut().active_status_change = Some(callback);
+    }
+
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
+        self.callbacks.borrow_mut().visibility_change = Some(callback);
+    }
+
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks.borrow_mut().hover_status_change = Some(callback);
+    }
+
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.callbacks.borrow_mut().resize = Some(callback);
+    }
+
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks.borrow_mut().moved = Some(callback);
+    }
+
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks.borrow_mut().display_changed = Some(callback);
+    }
+
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.callbacks.borrow_mut().should_close = Some(callback);
+    }
+
+    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+        self.callbacks.borrow_mut().hit_test_window_control = Some(callback);
+    }
+
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        self.callbacks.borrow_mut().close = Some(callback);
+    }
+
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks.borrow_mut().appearance_changed = Some(callback);
+    }
+
+    fn draw(&self, scene: &Scene) {
+        let mut st = self.state.lock();
+        st.last_quad_count = scene.quads.len();
+        st.last_sprite_count = scene.monochrome_sprites.len();
+        let w = st.renderer.width();
+        let h = st.renderer.height();
+        let stride = st.renderer.bytes_per_row();
+        // Zero-allocation borrow: split borrows via destructuring so we never `.to_vec()` the framebuffer.
+        let RenkuWindowState {
+            renderer,
+            atlas,
+            native,
+            present,
+            last_present_path,
+            last_corner_bgra,
+            last_center_bgra,
+            frames_drawn,
+            ..
+        } = &mut *st;
+        let pixels = renderer.draw_scene(scene, atlas);
+        if pixels.len() >= 4 {
+            last_corner_bgra.copy_from_slice(&pixels[0..4]);
+            let mid = (h as usize / 2) * (stride as usize) + (w as usize / 2) * 4;
+            if mid + 4 <= pixels.len() {
+                last_center_bgra.copy_from_slice(&pixels[mid..mid + 4]);
+            }
+        }
+        *frames_drawn += 1;
+        if let Some(native_win) = native.as_mut() {
+            let mut sink = NativeSink(native_win);
+            if let Ok(path) = present.present_frame(&mut sink, None, pixels, w, h, stride) {
+                *last_present_path = path;
+            }
+        }
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.state.lock().atlas.clone()
+    }
+
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        false
+    }
+}
+
+struct NativeSink<'a>(&'a mut NativeWindow);
+
+impl UnderlaySink for NativeSink<'_> {
+    fn set_underlay(
+        &mut self,
+        scanout_token: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, String> {
+        self.0.set_3d_overlay(scanout_token, width, height, 0)
+    }
+
+    fn present_bgra(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        row_stride_bytes: u32,
+    ) -> Result<(), String> {
+        self.0.present_bgra(pixels, width, height, row_stride_bytes)
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "renku-vulkan-smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 0B.1 headless Vulkan (ash) loader & device probe for RenkuOS (generic local Vulkan / Lavapipe & Reverse Venus)"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }

@@ -1,0 +1,10 @@
+[package]
+name = "renku-gpui-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "First real GPUI (gpui.rs) application running on RenkuOS via gpui-renku + Blade/Reverse Venus"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { path = "../gpui-renku" }

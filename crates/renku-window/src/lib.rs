@@ -1,0 +1,307 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Safe Rust wrapper around the RenkuOS `BApplication`/`BWindow`/`BBitmap`
+//! C-ABI shim. Used as the windowing substrate for `gpui_renku`.
+
+#[cfg(target_os = "haiku")]
+use std::ffi::CString;
+#[cfg(target_os = "haiku")]
+use std::os::raw::c_char;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFlags(pub u32);
+
+impl WindowFlags {
+    pub const TITLED: Self = Self(0);
+    pub const BORDERLESS: Self = Self(1 << 0);
+    pub const FLOATING: Self = Self(1 << 1);
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Quit,
+    Resized { width: u32, height: u32 },
+    MouseMoved { x: f32, y: f32 },
+    MouseDown { x: f32, y: f32, buttons: u32 },
+    MouseUp { x: f32, y: f32 },
+    KeyDown { key_code: u32, modifiers: u32, utf8: String },
+}
+
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RawEvent {
+    kind: u32,
+    x: f32,
+    y: f32,
+    width: u32,
+    height: u32,
+    buttons: u32,
+    modifiers: u32,
+    key_code: u32,
+    utf8: [u8; 8],
+}
+
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
+    match raw.kind {
+        1 => Some(Event::Quit),
+        2 => Some(Event::Resized {
+            width: raw.width,
+            height: raw.height,
+        }),
+        3 => Some(Event::MouseMoved { x: raw.x, y: raw.y }),
+        4 => Some(Event::MouseDown {
+            x: raw.x,
+            y: raw.y,
+            buttons: raw.buttons,
+        }),
+        5 => Some(Event::MouseUp { x: raw.x, y: raw.y }),
+        7 => {
+            let end = raw.utf8.iter().position(|&b| b == 0).unwrap_or(raw.utf8.len());
+            let utf8 = String::from_utf8_lossy(&raw.utf8[..end]).into_owned();
+            Some(Event::KeyDown {
+                key_code: raw.key_code,
+                modifiers: raw.modifiers,
+                utf8,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    use super::*;
+
+    #[repr(C)]
+    pub struct RenkuWindowHandle {
+        _private: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        pub fn renku_app_init(signature: *const c_char) -> i32;
+        pub fn renku_app_shutdown();
+        pub fn renku_window_create(
+            title: *const c_char,
+            width: u32,
+            height: u32,
+            flags: u32,
+        ) -> *mut RenkuWindowHandle;
+        pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
+        pub fn renku_window_present_bgra(
+            handle: *mut RenkuWindowHandle,
+            pixels: *const u8,
+            width: u32,
+            height: u32,
+            row_stride_bytes: u32,
+        ) -> i32;
+        pub fn renku_window_set_3d_overlay(
+            handle: *mut RenkuWindowHandle,
+            scanout_token: u32,
+            src_width: u32,
+            src_height: u32,
+            flags: u32,
+            out_active: *mut i32,
+        ) -> i32;
+        pub fn renku_window_poll_event(
+            handle: *mut RenkuWindowHandle,
+            out_event: *mut RawEvent,
+        ) -> i32;
+    }
+}
+
+pub struct App {
+    _private: (),
+}
+
+impl App {
+    pub fn init(signature: &str) -> Result<Self, String> {
+        #[cfg(target_os = "haiku")]
+        {
+            let csig = CString::new(signature).map_err(|e| e.to_string())?;
+            let rc = unsafe { sys::renku_app_init(csig.as_ptr()) };
+            if rc != 0 {
+                return Err(format!("renku_app_init failed with {rc}"));
+            }
+            Ok(Self { _private: () })
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = signature;
+            Ok(Self { _private: () })
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_app_shutdown();
+        }
+    }
+}
+
+pub struct Window {
+    #[cfg(target_os = "haiku")]
+    raw: *mut sys::RenkuWindowHandle,
+    #[cfg(not(target_os = "haiku"))]
+    _stub: (),
+}
+
+impl Window {
+    pub fn create(
+        _app: &App,
+        title: &str,
+        width: u32,
+        height: u32,
+        flags: WindowFlags,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("window dimensions must be non-zero".to_string());
+        }
+        #[cfg(target_os = "haiku")]
+        {
+            let ctitle = CString::new(title).map_err(|e| e.to_string())?;
+            let raw = unsafe { sys::renku_window_create(ctitle.as_ptr(), width, height, flags.0) };
+            if raw.is_null() {
+                return Err("renku_window_create returned null".to_string());
+            }
+            Ok(Self { raw })
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (title, flags);
+            Ok(Self { _stub: () })
+        }
+    }
+
+    pub fn present_bgra(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        row_stride_bytes: u32,
+    ) -> Result<(), String> {
+        let min_bytes = (row_stride_bytes as usize).saturating_mul(height as usize);
+        if pixels.len() < min_bytes || row_stride_bytes < width.saturating_mul(4) {
+            return Err("pixel buffer too small for dimensions/stride".to_string());
+        }
+        #[cfg(target_os = "haiku")]
+        {
+            let rc = unsafe {
+                sys::renku_window_present_bgra(
+                    self.raw,
+                    pixels.as_ptr(),
+                    width,
+                    height,
+                    row_stride_bytes,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("renku_window_present_bgra failed with {rc}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_3d_overlay(
+        &mut self,
+        scanout_token: u32,
+        src_width: u32,
+        src_height: u32,
+        flags: u32,
+    ) -> Result<bool, String> {
+        #[cfg(target_os = "haiku")]
+        {
+            let mut active: i32 = 0;
+            let rc = unsafe {
+                sys::renku_window_set_3d_overlay(
+                    self.raw,
+                    scanout_token,
+                    src_width,
+                    src_height,
+                    flags,
+                    &mut active,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("renku_window_set_3d_overlay failed with {rc}"));
+            }
+            return Ok(active != 0);
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (scanout_token, src_width, src_height, flags);
+            Ok(false)
+        }
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        #[cfg(target_os = "haiku")]
+        {
+            let mut raw = RawEvent::default();
+            let got = unsafe { sys::renku_window_poll_event(self.raw, &mut raw) };
+            if got != 0 {
+                return decode_raw_event(&raw);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_window_destroy(self.raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_key_down_utf8_and_resize_events() {
+        let mut raw = RawEvent {
+            kind: 7,
+            key_code: 42,
+            modifiers: 1,
+            ..Default::default()
+        };
+        raw.utf8[0] = b'a';
+        assert_eq!(
+            decode_raw_event(&raw),
+            Some(Event::KeyDown {
+                key_code: 42,
+                modifiers: 1,
+                utf8: "a".to_string(),
+            })
+        );
+
+        let resize = RawEvent {
+            kind: 2,
+            width: 780,
+            height: 480,
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_raw_event(&resize),
+            Some(Event::Resized {
+                width: 780,
+                height: 480
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_undersized_pixel_buffer() {
+        let app = App::init("application/x-vnd.RenkuOS-Test").unwrap();
+        let mut win = Window::create(&app, "test", 64, 64, WindowFlags::TITLED).unwrap();
+        assert!(win.present_bgra(&[0u8; 16], 64, 64, 256).is_err());
+    }
+}

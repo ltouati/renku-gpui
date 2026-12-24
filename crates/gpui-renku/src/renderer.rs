@@ -1,0 +1,863 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Blade (Vulkan) GPU renderer for `gpui::Scene` primitives on RenkuOS.
+//! Renders GPUI `Quad`s (rounded corners, solid fills, borders, clipping)
+//! and `MonochromeSprite`s (antialiased text glyphs from `RenkuAtlas`)
+//! directly on the GPU via Reverse Venus or Lavapipe.
+
+use crate::atlas::{ATLAS_DIM, RenkuAtlas};
+use blade_graphics as gpu;
+use bytemuck::{Pod, Zeroable};
+use gpui::{Hsla, MonochromeSprite, Quad, Rgba, Scene};
+
+const MAX_QUADS: usize = 2048;
+const MAX_SPRITES: usize = 4096;
+
+const QUAD_WGSL: &str = r#"
+struct Viewport {
+    size: vec2<f32>,
+    atlas_size: vec2<f32>,
+    gamma_dark: f32,
+    gamma_light: f32,
+    _pad: vec2<f32>,
+}
+
+struct GpuQuad {
+    bounds: vec4<f32>,      // x, y, w, h
+    clip: vec4<f32>,        // x, y, w, h
+    bg_rgba: vec4<f32>,     // r, g, b, a
+    border_rgba: vec4<f32>, // r, g, b, a
+    radii: vec4<f32>,       // tl, tr, br, bl
+    borders: vec4<f32>,     // top, right, bottom, left
+}
+
+var<uniform> viewport: Viewport;
+var<storage, read> quads: array<GpuQuad>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) screen_px: vec2<f32>,
+    @location(2) @interpolate(flat) instance_id: u32,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> VsOut {
+    let q = quads[ii];
+    var corner = vec2<f32>(0.0, 0.0);
+    switch vi {
+        case 0u: { corner = vec2<f32>(0.0, 0.0); }
+        case 1u: { corner = vec2<f32>(1.0, 0.0); }
+        case 2u: { corner = vec2<f32>(0.0, 1.0); }
+        case 3u: { corner = vec2<f32>(1.0, 0.0); }
+        case 4u: { corner = vec2<f32>(1.0, 1.0); }
+        default: { corner = vec2<f32>(0.0, 1.0); }
+    }
+
+    let px = q.bounds.xy + corner * q.bounds.zw;
+    let ndc = vec2<f32>(
+        (px.x / viewport.size.x) * 2.0 - 1.0,
+        1.0 - (px.y / viewport.size.y) * 2.0,
+    );
+
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.local_px = corner * q.bounds.zw;
+    out.screen_px = px;
+    out.instance_id = ii;
+    return out;
+}
+
+fn sdf_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_size + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let q = quads[in.instance_id];
+
+    if (in.screen_px.x < q.clip.x || in.screen_px.y < q.clip.y ||
+        in.screen_px.x > q.clip.x + q.clip.z || in.screen_px.y > q.clip.y + q.clip.w) {
+        discard;
+    }
+
+    let half_size = q.bounds.zw * 0.5;
+    let p = in.local_px - half_size;
+
+    var r = q.radii.x;
+    if (p.x > 0.0 && p.y <= 0.0) { r = q.radii.y; }
+    else if (p.x > 0.0 && p.y > 0.0) { r = q.radii.z; }
+    else if (p.x <= 0.0 && p.y > 0.0) { r = q.radii.w; }
+    r = min(r, min(half_size.x, half_size.y));
+
+    let d_outer = sdf_rounded_rect(p, half_size, r);
+    let alpha_outer = clamp(0.5 - d_outer, 0.0, 1.0);
+    if (alpha_outer <= 0.001) {
+        discard;
+    }
+
+    var color = q.bg_rgba;
+
+    let max_b = max(max(q.borders.x, q.borders.y), max(q.borders.z, q.borders.w));
+    if (max_b > 0.0 && q.border_rgba.a > 0.0) {
+        let inner_half = max(half_size - vec2<f32>(max_b, max_b), vec2<f32>(0.0, 0.0));
+        let d_inner = sdf_rounded_rect(p, inner_half, max(r - max_b, 0.0));
+        let border_mix = clamp(d_inner + 0.5, 0.0, 1.0);
+        color = mix(color, q.border_rgba, border_mix * q.border_rgba.a);
+    }
+
+    return vec4<f32>(color.rgb, color.a * alpha_outer);
+}
+"#;
+
+const SPRITE_WGSL: &str = r#"
+struct Viewport {
+    size: vec2<f32>,
+    atlas_size: vec2<f32>,
+    gamma_dark: f32,
+    gamma_light: f32,
+    _pad: vec2<f32>,
+}
+
+struct GpuSprite {
+    bounds: vec4<f32>,    // x, y, w, h in screen px
+    clip: vec4<f32>,      // x, y, w, h in screen px
+    uv_bounds: vec4<f32>, // x, y, w, h in atlas px
+    color_rgba: vec4<f32>,
+}
+
+var<uniform> viewport: Viewport;
+var<storage, read> sprites: array<GpuSprite>;
+var atlas_tex: texture_2d<f32>;
+var atlas_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) screen_px: vec2<f32>,
+    @location(2) @interpolate(flat) instance_id: u32,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> VsOut {
+    let s = sprites[ii];
+    var corner = vec2<f32>(0.0, 0.0);
+    switch vi {
+        case 0u: { corner = vec2<f32>(0.0, 0.0); }
+        case 1u: { corner = vec2<f32>(1.0, 0.0); }
+        case 2u: { corner = vec2<f32>(0.0, 1.0); }
+        case 3u: { corner = vec2<f32>(1.0, 0.0); }
+        case 4u: { corner = vec2<f32>(1.0, 1.0); }
+        default: { corner = vec2<f32>(0.0, 1.0); }
+    }
+
+    let px = s.bounds.xy + corner * s.bounds.zw;
+    let ndc = vec2<f32>(
+        (px.x / viewport.size.x) * 2.0 - 1.0,
+        1.0 - (px.y / viewport.size.y) * 2.0,
+    );
+    let uv = (s.uv_bounds.xy + corner * s.uv_bounds.zw) / viewport.atlas_size;
+
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
+    out.screen_px = px;
+    out.instance_id = ii;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let s = sprites[in.instance_id];
+    if (in.screen_px.x < s.clip.x || in.screen_px.y < s.clip.y ||
+        in.screen_px.x > s.clip.x + s.clip.z || in.screen_px.y > s.clip.y + s.clip.w) {
+        discard;
+    }
+    let cov = textureSample(atlas_tex, atlas_samp, in.uv).r;
+    if (cov <= 0.001) {
+        discard;
+    }
+    // Perceptual stem darkening: slightly strengthen dark-on-light glyphs
+    // and keep light-on-dark glyphs clean without bloating.
+    let lum = dot(s.color_rgba.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let gamma = mix(viewport.gamma_dark, viewport.gamma_light, lum);
+    let alpha = pow(cov, gamma);
+    return vec4<f32>(s.color_rgba.rgb, s.color_rgba.a * alpha);
+}
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextRenderConfig {
+    /// Gamma exponent applied to dark-on-light glyph coverage (lower = crisper/heavier strokes).
+    pub gamma_dark: f32,
+    /// Gamma exponent applied to light-on-dark glyph coverage.
+    pub gamma_light: f32,
+    /// Snap glyph origins to integer physical pixels.
+    pub snap_to_pixels: bool,
+}
+
+impl Default for TextRenderConfig {
+    fn default() -> Self {
+        Self {
+            gamma_dark: 0.78,
+            gamma_light: 1.05,
+            snap_to_pixels: true,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Viewport {
+    size: [f32; 2],
+    atlas_size: [f32; 2],
+    gamma_dark: f32,
+    gamma_light: f32,
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuQuad {
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    bg_rgba: [f32; 4],
+    border_rgba: [f32; 4],
+    radii: [f32; 4],
+    borders: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GpuSprite {
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    uv_bounds: [f32; 4],
+    color_rgba: [f32; 4],
+}
+
+struct QuadShaderData {
+    viewport: Viewport,
+    quads: gpu::BufferPiece,
+}
+
+impl gpu::ShaderData for QuadShaderData {
+    fn layout() -> gpu::ShaderDataLayout {
+        gpu::ShaderDataLayout {
+            bindings: vec![
+                (
+                    "viewport",
+                    gpu::ShaderBinding::Plain {
+                        size: std::mem::size_of::<Viewport>() as u32,
+                    },
+                ),
+                ("quads", gpu::ShaderBinding::Buffer),
+            ],
+        }
+    }
+
+    fn fill(&self, mut context: gpu::PipelineContext) {
+        use gpu::ShaderBindable as _;
+        self.viewport.bind_to(&mut context, 0);
+        self.quads.bind_to(&mut context, 1);
+    }
+}
+
+struct SpriteShaderData {
+    viewport: Viewport,
+    sprites: gpu::BufferPiece,
+    atlas_tex: gpu::TextureView,
+    atlas_samp: gpu::Sampler,
+}
+
+impl gpu::ShaderData for SpriteShaderData {
+    fn layout() -> gpu::ShaderDataLayout {
+        gpu::ShaderDataLayout {
+            bindings: vec![
+                (
+                    "viewport",
+                    gpu::ShaderBinding::Plain {
+                        size: std::mem::size_of::<Viewport>() as u32,
+                    },
+                ),
+                ("sprites", gpu::ShaderBinding::Buffer),
+                ("atlas_tex", gpu::ShaderBinding::Texture),
+                ("atlas_samp", gpu::ShaderBinding::Sampler),
+            ],
+        }
+    }
+
+    fn fill(&self, mut context: gpu::PipelineContext) {
+        use gpu::ShaderBindable as _;
+        self.viewport.bind_to(&mut context, 0);
+        self.sprites.bind_to(&mut context, 1);
+        self.atlas_tex.bind_to(&mut context, 2);
+        self.atlas_samp.bind_to(&mut context, 3);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawBackground {
+    tag: u32,
+    color_space: u32,
+    solid: Hsla,
+    _rest: [u32; 12],
+}
+
+fn extract_solid_rgba(quad: &Quad) -> [f32; 4] {
+    let raw: RawBackground =
+        unsafe { std::ptr::read((&quad.background as *const gpui::Background).cast()) };
+    let rgba: Rgba = raw.solid.into();
+    [rgba.r, rgba.g, rgba.b, rgba.a]
+}
+
+fn sp_f32(v: gpui::ScaledPixels) -> f32 {
+    unsafe { std::mem::transmute::<gpui::ScaledPixels, f32>(v) }
+}
+
+pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
+    let border_rgba: Rgba = quad.border_color.into();
+    GpuQuad {
+        bounds: [
+            sp_f32(quad.bounds.origin.x),
+            sp_f32(quad.bounds.origin.y),
+            sp_f32(quad.bounds.size.width),
+            sp_f32(quad.bounds.size.height),
+        ],
+        clip: [
+            sp_f32(quad.content_mask.bounds.origin.x),
+            sp_f32(quad.content_mask.bounds.origin.y),
+            sp_f32(quad.content_mask.bounds.size.width),
+            sp_f32(quad.content_mask.bounds.size.height),
+        ],
+        bg_rgba: extract_solid_rgba(quad),
+        border_rgba: [border_rgba.r, border_rgba.g, border_rgba.b, border_rgba.a],
+        radii: [
+            sp_f32(quad.corner_radii.top_left),
+            sp_f32(quad.corner_radii.top_right),
+            sp_f32(quad.corner_radii.bottom_right),
+            sp_f32(quad.corner_radii.bottom_left),
+        ],
+        borders: [
+            sp_f32(quad.border_widths.top),
+            sp_f32(quad.border_widths.right),
+            sp_f32(quad.border_widths.bottom),
+            sp_f32(quad.border_widths.left),
+        ],
+    }
+}
+
+pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSprite {
+    let rgba: Rgba = sprite.color.into();
+    let snap = |v: f32| if snap_to_pixels { v.round() } else { v };
+    GpuSprite {
+        bounds: [
+            snap(sp_f32(sprite.bounds.origin.x)),
+            snap(sp_f32(sprite.bounds.origin.y)),
+            snap(sp_f32(sprite.bounds.size.width)),
+            snap(sp_f32(sprite.bounds.size.height)),
+        ],
+        clip: [
+            sp_f32(sprite.content_mask.bounds.origin.x),
+            sp_f32(sprite.content_mask.bounds.origin.y),
+            sp_f32(sprite.content_mask.bounds.size.width),
+            sp_f32(sprite.content_mask.bounds.size.height),
+        ],
+        uv_bounds: [
+            sprite.tile.bounds.origin.x.0 as f32,
+            sprite.tile.bounds.origin.y.0 as f32,
+            sprite.tile.bounds.size.width.0 as f32,
+            sprite.tile.bounds.size.height.0 as f32,
+        ],
+        color_rgba: [rgba.r, rgba.g, rgba.b, rgba.a],
+    }
+}
+
+fn align_up(v: u32, align: u32) -> u32 {
+    (v + align - 1) & !(align - 1)
+}
+
+pub struct RenkuBladeRenderer {
+    context: gpu::Context,
+    quad_pipeline: gpu::RenderPipeline,
+    sprite_pipeline: gpu::RenderPipeline,
+    encoder: gpu::CommandEncoder,
+    quad_buffer: gpu::Buffer,
+    sprite_buffer: gpu::Buffer,
+    atlas_staging: gpu::Buffer,
+    atlas_texture: gpu::Texture,
+    atlas_view: gpu::TextureView,
+    atlas_sampler: gpu::Sampler,
+    atlas_initialized: bool,
+    target: gpu::Texture,
+    target_view: gpu::TextureView,
+    readback: gpu::Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    text_config: TextRenderConfig,
+}
+
+impl RenkuBladeRenderer {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let context = unsafe {
+            gpu::Context::init(gpu::ContextDesc {
+                presentation: false,
+                validation: false,
+                timing: false,
+                capture: false,
+                overlay: false,
+                device_id: 0,
+            })
+        }
+        .map_err(|e| format!("blade Context::init failed: {e:?}"))?;
+
+        let quad_shader = context.create_shader(gpu::ShaderDesc { source: QUAD_WGSL });
+        let quad_layout = <QuadShaderData as gpu::ShaderData>::layout();
+        let quad_pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "gpui-renku-quads",
+            data_layouts: &[&quad_layout],
+            vertex: quad_shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            fragment: Some(quad_shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: gpu::TextureFormat::Bgra8Unorm,
+                blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+
+        let sprite_shader = context.create_shader(gpu::ShaderDesc {
+            source: SPRITE_WGSL,
+        });
+        let sprite_layout = <SpriteShaderData as gpu::ShaderData>::layout();
+        let sprite_pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "gpui-renku-sprites",
+            data_layouts: &[&sprite_layout],
+            vertex: sprite_shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            fragment: Some(sprite_shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: gpu::TextureFormat::Bgra8Unorm,
+                blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+
+        let encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
+            name: "gpui-renku-encoder",
+            buffer_count: 1,
+        });
+
+        let quad_buffer = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-quads-buf",
+            size: (MAX_QUADS * std::mem::size_of::<GpuQuad>()) as u64,
+            memory: gpu::Memory::Shared,
+        });
+
+        let sprite_buffer = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-sprites-buf",
+            size: (MAX_SPRITES * std::mem::size_of::<GpuSprite>()) as u64,
+            memory: gpu::Memory::Shared,
+        });
+
+        let atlas_staging = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-atlas-staging",
+            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64),
+            memory: gpu::Memory::Shared,
+        });
+
+        let atlas_texture = context.create_texture(gpu::TextureDesc {
+            name: "gpui-renku-atlas-tex",
+            format: gpu::TextureFormat::R8Unorm,
+            size: gpu::Extent {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth: 1,
+            },
+            array_layer_count: 1,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::COPY,
+            external: None,
+        });
+
+        let atlas_view = context.create_texture_view(
+            atlas_texture,
+            gpu::TextureViewDesc {
+                name: "gpui-renku-atlas-view",
+                format: gpu::TextureFormat::R8Unorm,
+                dimension: gpu::ViewDimension::D2,
+                subresources: &gpu::TextureSubresources::default(),
+            },
+        );
+
+        let atlas_sampler = context.create_sampler(gpu::SamplerDesc {
+            name: "gpui-renku-atlas-samp",
+            mag_filter: gpu::FilterMode::Nearest,
+            min_filter: gpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let (target, target_view, readback, bytes_per_row) =
+            Self::alloc_targets(&context, width.max(1), height.max(1));
+
+        Ok(Self {
+            context,
+            quad_pipeline,
+            sprite_pipeline,
+            encoder,
+            quad_buffer,
+            sprite_buffer,
+            atlas_staging,
+            atlas_texture,
+            atlas_view,
+            atlas_sampler,
+            atlas_initialized: false,
+            target,
+            target_view,
+            readback,
+            width: width.max(1),
+            height: height.max(1),
+            bytes_per_row,
+            text_config: TextRenderConfig::default(),
+        })
+    }
+
+    pub fn set_text_config(&mut self, config: TextRenderConfig) {
+        self.text_config = config;
+    }
+
+    pub fn text_config(&self) -> TextRenderConfig {
+        self.text_config
+    }
+
+    pub fn device_name(&self) -> String {
+        let info = self.context.device_information();
+        format!("{} ({})", info.device_name, info.driver_name)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn bytes_per_row(&self) -> u32 {
+        self.bytes_per_row
+    }
+
+    fn alloc_targets(
+        context: &gpu::Context,
+        width: u32,
+        height: u32,
+    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32) {
+        let bytes_per_row = align_up(width * 4, 256);
+        let target = context.create_texture(gpu::TextureDesc {
+            name: "gpui-renku-target",
+            format: gpu::TextureFormat::Bgra8Unorm,
+            size: gpu::Extent {
+                width,
+                height,
+                depth: 1,
+            },
+            array_layer_count: 1,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            usage: gpu::TextureUsage::TARGET | gpu::TextureUsage::COPY,
+            external: None,
+        });
+        let target_view = context.create_texture_view(
+            target,
+            gpu::TextureViewDesc {
+                name: "gpui-renku-target-view",
+                format: gpu::TextureFormat::Bgra8Unorm,
+                dimension: gpu::ViewDimension::D2,
+                subresources: &gpu::TextureSubresources::default(),
+            },
+        );
+        let readback = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-readback",
+            size: (bytes_per_row as u64) * (height as u64),
+            memory: gpu::Memory::Shared,
+        });
+        (target, target_view, readback, bytes_per_row)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if w == self.width && h == self.height {
+            return;
+        }
+        self.context.destroy_texture_view(self.target_view);
+        self.context.destroy_texture(self.target);
+        self.context.destroy_buffer(self.readback);
+        let (target, target_view, readback, bytes_per_row) =
+            Self::alloc_targets(&self.context, w, h);
+        self.target = target;
+        self.target_view = target_view;
+        self.readback = readback;
+        self.width = w;
+        self.height = h;
+        self.bytes_per_row = bytes_per_row;
+    }
+
+    pub fn draw_scene(&mut self, scene: &Scene, atlas: &RenkuAtlas) -> &[u8] {
+        let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
+            .quads
+            .iter()
+            .take(MAX_QUADS)
+            .map(|q| (q.order, quad_to_gpu(q)))
+            .collect();
+        order_and_quad.sort_by_key(|(order, _)| *order);
+        let quads: Vec<GpuQuad> = order_and_quad.into_iter().map(|(_, q)| q).collect();
+
+        if !quads.is_empty() {
+            let bytes = bytemuck::cast_slice(&quads);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.quad_buffer.data(), bytes.len());
+            }
+            self.context.sync_buffer(self.quad_buffer);
+        }
+
+        let snap = self.text_config.snap_to_pixels;
+        let mut order_and_sprite: Vec<(u32, GpuSprite)> = scene
+            .monochrome_sprites
+            .iter()
+            .take(MAX_SPRITES)
+            .map(|s| (s.order, sprite_to_gpu(s, snap)))
+            .collect();
+        order_and_sprite.sort_by_key(|(order, _)| *order);
+        let sprites: Vec<GpuSprite> = order_and_sprite.into_iter().map(|(_, s)| s).collect();
+
+        if !sprites.is_empty() {
+            let bytes = bytemuck::cast_slice(&sprites);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.sprite_buffer.data(),
+                    bytes.len(),
+                );
+            }
+            self.context.sync_buffer(self.sprite_buffer);
+        }
+
+        let mut upload_atlas = false;
+        atlas.upload_if_dirty(|pixels| {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    self.atlas_staging.data(),
+                    pixels.len(),
+                );
+            }
+            self.context.sync_buffer(self.atlas_staging);
+            upload_atlas = true;
+        });
+
+        self.encoder.start();
+        self.encoder.init_texture(self.target);
+        if !self.atlas_initialized {
+            self.encoder.init_texture(self.atlas_texture);
+            self.atlas_initialized = true;
+        }
+        if upload_atlas {
+            let mut transfer = self.encoder.transfer("gpui-atlas-upload");
+            transfer.copy_buffer_to_texture(
+                self.atlas_staging.at(0),
+                ATLAS_DIM,
+                gpu::TexturePiece {
+                    texture: self.atlas_texture,
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: [0, 0, 0],
+                },
+                gpu::Extent {
+                    width: ATLAS_DIM,
+                    height: ATLAS_DIM,
+                    depth: 1,
+                },
+            );
+        }
+
+        let vp = Viewport {
+            size: [self.width as f32, self.height as f32],
+            atlas_size: [ATLAS_DIM as f32, ATLAS_DIM as f32],
+            gamma_dark: self.text_config.gamma_dark,
+            gamma_light: self.text_config.gamma_light,
+            _pad: [0.0, 0.0],
+        };
+
+        {
+            let mut pass = self.encoder.render(
+                "gpui-renku-pass",
+                gpu::RenderTargetSet {
+                    colors: &[gpu::RenderTarget {
+                        view: self.target_view,
+                        init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
+                        finish_op: gpu::FinishOp::Store,
+                    }],
+                    depth_stencil: None,
+                },
+            );
+            if !quads.is_empty() {
+                let mut rc = pass.with(&self.quad_pipeline);
+                rc.bind(
+                    0,
+                    &QuadShaderData {
+                        viewport: vp,
+                        quads: self.quad_buffer.at(0),
+                    },
+                );
+                rc.draw(0, 6, 0, quads.len() as u32);
+            }
+            if !sprites.is_empty() {
+                let mut rc = pass.with(&self.sprite_pipeline);
+                rc.bind(
+                    0,
+                    &SpriteShaderData {
+                        viewport: vp,
+                        sprites: self.sprite_buffer.at(0),
+                        atlas_tex: self.atlas_view,
+                        atlas_samp: self.atlas_sampler,
+                    },
+                );
+                rc.draw(0, 6, 0, sprites.len() as u32);
+            }
+        }
+        {
+            let mut transfer = self.encoder.transfer("gpui-renku-readback");
+            transfer.copy_texture_to_buffer(
+                gpu::TexturePiece {
+                    texture: self.target,
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: [0, 0, 0],
+                },
+                gpu::BufferPiece {
+                    buffer: self.readback,
+                    offset: 0,
+                },
+                self.bytes_per_row,
+                gpu::Extent {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                },
+            );
+        }
+        let sp = self.context.submit(&mut self.encoder);
+        let ok = self.context.wait_for(&sp, 5000);
+        assert!(ok, "GPUI Blade frame wait timed out");
+
+        let total = (self.bytes_per_row as usize) * (self.height as usize);
+        unsafe { std::slice::from_raw_parts(self.readback.data(), total) }
+    }
+}
+
+impl Drop for RenkuBladeRenderer {
+    fn drop(&mut self) {
+        self.context.destroy_texture_view(self.target_view);
+        self.context.destroy_texture(self.target);
+        self.context.destroy_buffer(self.readback);
+        self.context.destroy_sampler(self.atlas_sampler);
+        self.context.destroy_texture_view(self.atlas_view);
+        self.context.destroy_texture(self.atlas_texture);
+        self.context.destroy_buffer(self.atlas_staging);
+        self.context.destroy_buffer(self.sprite_buffer);
+        self.context.destroy_buffer(self.quad_buffer);
+        self.context.destroy_command_encoder(&mut self.encoder);
+        self.context.destroy_render_pipeline(&mut self.sprite_pipeline);
+        self.context.destroy_render_pipeline(&mut self.quad_pipeline);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels, Point,
+        ScaledPixels, Size, TileId, TransformationMatrix,
+    };
+
+    #[test]
+    fn sprite_to_gpu_snaps_fractional_glyph_bounds_to_integers() {
+        let sp = |v: f32| unsafe { std::mem::transmute::<f32, ScaledPixels>(v) };
+        let sprite = MonochromeSprite {
+            order: 1,
+            animation: Default::default(),
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(1),
+                padding: 0,
+                bounds: Bounds {
+                    origin: Point {
+                        x: DevicePixels(4),
+                        y: DevicePixels(8),
+                    },
+                    size: Size {
+                        width: DevicePixels(10),
+                        height: DevicePixels(14),
+                    },
+                },
+            },
+            bounds: Bounds {
+                origin: Point {
+                    x: sp(12.4),
+                    y: sp(20.6),
+                },
+                size: Size {
+                    width: sp(10.2),
+                    height: sp(13.8),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point {
+                        x: sp(0.0),
+                        y: sp(0.0),
+                    },
+                    size: Size {
+                        width: sp(640.0),
+                        height: sp(400.0),
+                    },
+                },
+            },
+            color: Hsla::black(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let gpu_snapped = sprite_to_gpu(&sprite, true);
+        assert_eq!(gpu_snapped.bounds, [12.0, 21.0, 10.0, 14.0]);
+        let gpu_unsnapped = sprite_to_gpu(&sprite, false);
+        assert_eq!(gpu_unsnapped.bounds, [12.4, 20.6, 10.2, 13.8]);
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "renku-blade-smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 0B.1 headless blade-graphics (GPUI Vulkan renderer) smoke test for RenkuOS"
+
+[dependencies]
+blade-graphics = "0.7"

@@ -1,0 +1,18 @@
+[package]
+name = "gpui-renku"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RenkuOS Platform backend for GPUI (gpui.rs) over blade-graphics / Reverse Venus and renku-window"
+
+[dependencies]
+anyhow = "1.0"
+blade-graphics = "0.7"
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+futures = "0.3"
+gpui = { version = "0.3.0", default-features = false }
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+renku-window = { path = "../renku-window" }
+uuid = "1"

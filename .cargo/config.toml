@@ -1,0 +1,11 @@
+[build]
+target = "x86_64-unknown-haiku"
+
+[target.x86_64-unknown-haiku]
+linker = "/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc"
+ar = "/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc-ar"
+rustflags = [
+    "--cfg", "vulkan",
+    "-C", "link-arg=--sysroot=/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot",
+    "-C", "link-arg=-L/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot/boot/system/develop/lib",
+]
