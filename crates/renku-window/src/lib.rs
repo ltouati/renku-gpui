@@ -23,8 +23,9 @@ pub enum Event {
     Quit,
     Resized { width: u32, height: u32 },
     MouseMoved { x: f32, y: f32 },
-    MouseDown { x: f32, y: f32, buttons: u32 },
+    MouseDown { x: f32, y: f32, buttons: u32, click_count: u32 },
     MouseUp { x: f32, y: f32 },
+    MouseWheel { delta_x: f32, delta_y: f32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
 }
 
@@ -56,8 +57,13 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
             x: raw.x,
             y: raw.y,
             buttons: raw.buttons,
+            click_count: raw.key_code.max(1),
         }),
         5 => Some(Event::MouseUp { x: raw.x, y: raw.y }),
+        6 => Some(Event::MouseWheel {
+            delta_x: raw.x,
+            delta_y: raw.y,
+        }),
         7 => {
             let end = raw.utf8.iter().position(|&b| b == 0).unwrap_or(raw.utf8.len());
             let utf8 = String::from_utf8_lossy(&raw.utf8[..end]).into_owned();

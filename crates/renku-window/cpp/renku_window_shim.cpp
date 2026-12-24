@@ -42,13 +42,16 @@ app_looper_entry(void* /*arg*/)
 
 class RenkuSurfaceView : public BView {
 public:
-	RenkuSurfaceView(BRect frame, std::deque<RenkuEvent>* queue, BLocker* lock)
+	RenkuSurfaceView(BRect frame, bool borderless,
+		std::deque<RenkuEvent>* queue, BLocker* lock)
 		:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
 			B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 		fBitmap(nullptr),
 		fQueue(queue),
-		fQueueLock(lock)
+		fQueueLock(lock),
+		fBorderless(borderless),
+		fDragMode(0)
 	{
 		SetViewColor(B_TRANSPARENT_COLOR);
 	}
@@ -110,8 +113,39 @@ public:
 		_PushEvent(ev);
 	}
 
+	void MessageReceived(BMessage* message) override
+	{
+		if (message->what == B_MOUSE_WHEEL_CHANGED) {
+			float dx = 0.0f;
+			float dy = 0.0f;
+			message->FindFloat("be:wheel_delta_x", &dx);
+			message->FindFloat("be:wheel_delta_y", &dy);
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_MOUSE_WHEEL;
+			ev.x = dx;
+			ev.y = dy;
+			_PushEvent(ev);
+			return;
+		}
+		BView::MessageReceived(message);
+	}
+
 	void MouseMoved(BPoint where, uint32 /*code*/, const BMessage* /*drag*/) override
 	{
+		if (fDragMode != 0 && Window() != nullptr) {
+			BPoint screenPt = ConvertToScreen(where);
+			float dx = screenPt.x - fDragStartScreen.x;
+			float dy = screenPt.y - fDragStartScreen.y;
+			if (fDragMode == 1) {
+				Window()->MoveTo(fDragStartFrame.left + dx,
+					fDragStartFrame.top + dy);
+			} else if (fDragMode == 2) {
+				float newW = std::max(560.0f, fDragStartFrame.Width() + dx);
+				float newH = std::max(360.0f, fDragStartFrame.Height() + dy);
+				Window()->ResizeTo(newW, newH);
+			}
+			return;
+		}
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_MOVED;
 		ev.x = where.x;
@@ -122,20 +156,57 @@ public:
 	void MouseDown(BPoint where) override
 	{
 		MakeFocus(true);
+		int32 buttons = 0;
+		int32 clicks = 1;
+		int32 mods = 0;
+		if (Window() != nullptr && Window()->CurrentMessage() != nullptr) {
+			Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+			Window()->CurrentMessage()->FindInt32("clicks", &clicks);
+			Window()->CurrentMessage()->FindInt32("modifiers", &mods);
+		}
+
+		if (fBorderless && (buttons & B_PRIMARY_MOUSE_BUTTON) != 0
+			&& Window() != nullptr) {
+			BRect b = Bounds();
+			bool inResizeGrip = where.x >= b.right - 20.0f
+				&& where.y >= b.bottom - 20.0f;
+			bool inTopDragBar = where.y <= 14.0f;
+			bool inBottomDragArea = where.y >= b.bottom - 32.0f
+				&& where.x >= b.right - 160.0f && !inResizeGrip;
+			bool altHeld = (mods & (B_COMMAND_KEY | B_OPTION_KEY)) != 0;
+
+			if (inResizeGrip) {
+				fDragMode = 2;
+				fDragStartScreen = ConvertToScreen(where);
+				fDragStartFrame = Window()->Frame();
+				SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+				return;
+			}
+			if (inTopDragBar || inBottomDragArea || altHeld) {
+				fDragMode = 1;
+				fDragStartScreen = ConvertToScreen(where);
+				fDragStartFrame = Window()->Frame();
+				SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+				return;
+			}
+		}
+
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_DOWN;
 		ev.x = where.x;
 		ev.y = where.y;
-		if (Window() != nullptr && Window()->CurrentMessage() != nullptr) {
-			int32 buttons = 0;
-			Window()->CurrentMessage()->FindInt32("buttons", &buttons);
-			ev.buttons = static_cast<uint32_t>(buttons);
-		}
+		ev.buttons = static_cast<uint32_t>(buttons);
+		ev.modifiers = static_cast<uint32_t>(mods);
+		ev.key_code = static_cast<uint32_t>(clicks > 0 ? clicks : 1);
 		_PushEvent(ev);
 	}
 
 	void MouseUp(BPoint where) override
 	{
+		if (fDragMode != 0) {
+			fDragMode = 0;
+			return;
+		}
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_UP;
 		ev.x = where.x;
@@ -176,6 +247,10 @@ private:
 	BBitmap* fBitmap;
 	std::deque<RenkuEvent>* fQueue;
 	BLocker* fQueueLock;
+	bool fBorderless;
+	int fDragMode;
+	BPoint fDragStartScreen;
+	BRect fDragStartFrame;
 };
 
 class RenkuHostWindow : public BWindow {
@@ -187,7 +262,8 @@ public:
 		fQueue(queue),
 		fQueueLock(lock)
 	{
-		fView = new RenkuSurfaceView(Bounds(), queue, lock);
+		bool borderless = (look == B_NO_BORDER_WINDOW_LOOK);
+		fView = new RenkuSurfaceView(Bounds(), borderless, queue, lock);
 		AddChild(fView);
 		fView->MakeFocus(true);
 	}

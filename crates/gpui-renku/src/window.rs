@@ -9,8 +9,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, DispatchEventResult, DisplayId, KeyDownEvent, Keystroke,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowParams, WindowVisibility, px, size,
+    PromptLevel, RequestFrameOptions, Scene, ScrollDelta, ScrollEvent, ScrollSource, Size,
+    TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowParams, WindowVisibility, point, px, size,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
@@ -271,7 +272,12 @@ impl RenkuWindow {
                         }));
                     }
                 }
-                RenkuEvent::MouseDown { x, y, buttons } => {
+                RenkuEvent::MouseDown {
+                    x,
+                    y,
+                    buttons,
+                    click_count,
+                } => {
                     let (pos, mods) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
@@ -291,7 +297,7 @@ impl RenkuWindow {
                             button,
                             position: pos,
                             modifiers: mods,
-                            click_count: 1,
+                            click_count: click_count as usize,
                             first_mouse: false,
                         }));
                     }
@@ -308,6 +314,21 @@ impl RenkuWindow {
                             position: pos,
                             modifiers: mods,
                             click_count: 1,
+                        }));
+                    }
+                }
+                RenkuEvent::MouseWheel { delta_x, delta_y } => {
+                    let (pos, mods) = {
+                        let st = self.state.lock();
+                        (st.mouse_position, st.modifiers)
+                    };
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::Scroll(ScrollEvent {
+                            position: pos,
+                            delta: ScrollDelta::Lines(point(-delta_x, -delta_y)),
+                            modifiers: mods,
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::default(),
                         }));
                     }
                 }
