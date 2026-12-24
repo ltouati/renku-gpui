@@ -10,6 +10,7 @@
 #include <Locker.h>
 #include <Message.h>
 #include <OS.h>
+#include <Screen.h>
 #include <View.h>
 #include <Window.h>
 
@@ -277,8 +278,21 @@ renku_window_create(const char* title, uint32_t width, uint32_t height,
 		? B_FLOATING_ALL_WINDOW_FEEL
 		: B_NORMAL_WINDOW_FEEL;
 
-	BRect frame(120, 100, 120 + static_cast<float>(width) - 1.0f,
-		100 + static_cast<float>(height) - 1.0f);
+	float left = 120.0f;
+	float top = 100.0f;
+	if ((flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0) {
+		BScreen screen(B_MAIN_SCREEN_ID);
+		if (screen.IsValid()) {
+			BRect sf = screen.Frame();
+			float sw = sf.Width() + 1.0f;
+			float sh = sf.Height() + 1.0f;
+			left = std::max(0.0f, sf.left + (sw - static_cast<float>(width)) * 0.5f);
+			top = std::max(0.0f, sf.top + sh * 0.21f);
+		}
+	}
+
+	BRect frame(left, top, left + static_cast<float>(width) - 1.0f,
+		top + static_cast<float>(height) - 1.0f);
 	handle->window = new RenkuHostWindow(frame,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel,
 		&handle->events, &handle->eventLock);
