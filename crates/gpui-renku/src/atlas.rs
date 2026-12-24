@@ -16,7 +16,8 @@ const TILE_PAD: u32 = 1;
 
 struct AtlasStorage {
     tiles: HashMap<AtlasKey, AtlasTile>,
-    pixels: Vec<u8>, // ATLAS_DIM * ATLAS_DIM R8Unorm monochrome coverage
+    pixels: Vec<u8>,
+    bpp: u32,
     cursor_x: u32,
     cursor_y: u32,
     shelf_h: u32,
@@ -24,10 +25,11 @@ struct AtlasStorage {
 }
 
 impl AtlasStorage {
-    fn new() -> Self {
+    fn new(bpp: u32) -> Self {
         Self {
             tiles: HashMap::new(),
-            pixels: vec![0u8; (ATLAS_DIM * ATLAS_DIM) as usize],
+            pixels: vec![0u8; (ATLAS_DIM * ATLAS_DIM * bpp) as usize],
+            bpp,
             cursor_x: TILE_PAD,
             cursor_y: TILE_PAD,
             shelf_h: 0,
@@ -45,7 +47,7 @@ impl AtlasStorage {
             self.shelf_h = 0;
         }
         if self.cursor_y + h + TILE_PAD > ATLAS_DIM {
-            return Err(anyhow!("RenkuAtlas monochrome texture full"));
+            return Err(anyhow!("RenkuAtlas texture full"));
         }
         let pos = (self.cursor_x, self.cursor_y);
         self.cursor_x += w + TILE_PAD;
@@ -53,11 +55,13 @@ impl AtlasStorage {
         Ok(pos)
     }
 
-    fn blit_r8(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+    fn blit(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        let row_bytes = (w * self.bpp) as usize;
+        let atlas_stride = (ATLAS_DIM * self.bpp) as usize;
         for row in 0..h {
-            let dst_off = ((y + row) * ATLAS_DIM + x) as usize;
-            let src_off = (row * w) as usize;
-            let len = (w as usize).min(src.len().saturating_sub(src_off));
+            let dst_off = ((y + row) as usize) * atlas_stride + (x * self.bpp) as usize;
+            let src_off = (row as usize) * row_bytes;
+            let len = row_bytes.min(src.len().saturating_sub(src_off));
             if len > 0 && dst_off + len <= self.pixels.len() {
                 self.pixels[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
             }
@@ -67,7 +71,8 @@ impl AtlasStorage {
 }
 
 pub struct RenkuAtlas {
-    storage: Mutex<AtlasStorage>,
+    mono: Mutex<AtlasStorage>,
+    poly: Mutex<AtlasStorage>,
     next_id: AtomicU32,
     glyphs_invalidated: AtomicBool,
 }
@@ -75,16 +80,25 @@ pub struct RenkuAtlas {
 impl RenkuAtlas {
     pub fn new() -> Self {
         Self {
-            storage: Mutex::new(AtlasStorage::new()),
+            mono: Mutex::new(AtlasStorage::new(1)),
+            poly: Mutex::new(AtlasStorage::new(4)),
             next_id: AtomicU32::new(1),
             glyphs_invalidated: AtomicBool::new(false),
         }
     }
 
-    /// If the atlas has been modified since the last GPU upload, invokes `upload`
-    /// with the full `ATLAS_DIM × ATLAS_DIM` `R8Unorm` pixel buffer and clears dirty.
+    /// If the monochrome glyph atlas was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM` R8 bytes.
     pub fn upload_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
-        let mut st = self.storage.lock();
+        let mut st = self.mono.lock();
+        if st.dirty {
+            upload(&st.pixels);
+            st.dirty = false;
+        }
+    }
+
+    /// If the polychrome icon/image atlas was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM × 4` BGRA bytes.
+    pub fn upload_polychrome_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
+        let mut st = self.poly.lock();
         if st.dirty {
             upload(&st.pixels);
             st.dirty = false;
@@ -98,7 +112,12 @@ impl PlatformAtlas for RenkuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        let mut st = self.storage.lock();
+        let kind = key.texture_kind();
+        let storage_lock = match kind {
+            AtlasTextureKind::Monochrome => &self.mono,
+            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => &self.poly,
+        };
+        let mut st = storage_lock.lock();
         if let Some(tile) = st.tiles.get(&key) {
             return Ok(Some(tile.clone()));
         }
@@ -109,13 +128,13 @@ impl PlatformAtlas for RenkuAtlas {
         let h = size.height.0.max(0) as u32;
         let (x, y) = st.allocate(w, h)?;
         if w > 0 && h > 0 {
-            st.blit_r8(x, y, w, h, bytes.as_ref());
+            st.blit(x, y, w, h, bytes.as_ref());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let tile = AtlasTile {
             texture_id: AtlasTextureId {
-                index: 0,
-                kind: AtlasTextureKind::Monochrome,
+                index: if kind == AtlasTextureKind::Monochrome { 0 } else { 1 },
+                kind,
             },
             tile_id: TileId(id),
             padding: 0,
@@ -132,22 +151,35 @@ impl PlatformAtlas for RenkuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        if self.storage.lock().tiles.remove(key).is_some() {
+        let removed_mono = self.mono.lock().tiles.remove(key).is_some();
+        let removed_poly = self.poly.lock().tiles.remove(key).is_some();
+        if removed_mono || removed_poly {
             self.glyphs_invalidated.store(true, Ordering::Release);
         }
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        let mut st = self.storage.lock();
-        let before = st.tiles.len();
-        st.tiles.retain(|k, _| !predicate(k));
-        if st.tiles.len() != before {
+        let mut changed = false;
+        {
+            let mut st = self.mono.lock();
+            let before = st.tiles.len();
+            st.tiles.retain(|k, _| !predicate(k));
+            changed |= st.tiles.len() != before;
+        }
+        {
+            let mut st = self.poly.lock();
+            let before = st.tiles.len();
+            st.tiles.retain(|k, _| !predicate(k));
+            changed |= st.tiles.len() != before;
+        }
+        if changed {
             self.glyphs_invalidated.store(true, Ordering::Release);
         }
     }
 
-    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
-        (ATLAS_DIM * ATLAS_DIM) as usize
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        let bpp = if texture_id.kind == AtlasTextureKind::Monochrome { 1 } else { 4 };
+        (ATLAS_DIM * ATLAS_DIM * bpp) as usize
     }
 
     fn take_glyphs_invalidated(&self) -> bool {

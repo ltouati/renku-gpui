@@ -9,10 +9,86 @@
 use crate::atlas::{ATLAS_DIM, RenkuAtlas};
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
-use gpui::{Hsla, MonochromeSprite, Quad, Rgba, Scene};
+use gpui::{Hsla, MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
 
 const MAX_QUADS: usize = 2048;
 const MAX_SPRITES: usize = 4096;
+const MAX_POLY_SPRITES: usize = 512;
+
+const POLYCHROME_WGSL: &str = r#"
+struct Viewport {
+    size: vec2<f32>,
+    atlas_size: vec2<f32>,
+    gamma_dark: f32,
+    gamma_light: f32,
+    _pad: vec2<f32>,
+}
+
+struct GpuSprite {
+    bounds: vec4<f32>,
+    clip: vec4<f32>,
+    uv_bounds: vec4<f32>,
+    color_rgba: vec4<f32>,
+}
+
+var<uniform> viewport: Viewport;
+var<storage, read> sprites: array<GpuSprite>;
+var atlas_tex: texture_2d<f32>;
+var atlas_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) screen_px: vec2<f32>,
+    @location(2) @interpolate(flat) instance_id: u32,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> VsOut {
+    let s = sprites[ii];
+    var corner = vec2<f32>(0.0, 0.0);
+    switch vi {
+        case 0u: { corner = vec2<f32>(0.0, 0.0); }
+        case 1u: { corner = vec2<f32>(1.0, 0.0); }
+        case 2u: { corner = vec2<f32>(0.0, 1.0); }
+        case 3u: { corner = vec2<f32>(1.0, 0.0); }
+        case 4u: { corner = vec2<f32>(1.0, 1.0); }
+        default: { corner = vec2<f32>(0.0, 1.0); }
+    }
+
+    let px = s.bounds.xy + corner * s.bounds.zw;
+    let ndc = vec2<f32>(
+        (px.x / viewport.size.x) * 2.0 - 1.0,
+        1.0 - (px.y / viewport.size.y) * 2.0,
+    );
+    let uv = (s.uv_bounds.xy + corner * s.uv_bounds.zw) / viewport.atlas_size;
+
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
+    out.screen_px = px;
+    out.instance_id = ii;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let s = sprites[in.instance_id];
+    if (in.screen_px.x < s.clip.x || in.screen_px.y < s.clip.y ||
+        in.screen_px.x > s.clip.x + s.clip.z || in.screen_px.y > s.clip.y + s.clip.w) {
+        discard;
+    }
+    let sample = textureSample(atlas_tex, atlas_samp, in.uv);
+    let alpha = sample.a * s.color_rgba.a;
+    if (alpha <= 0.002) {
+        discard;
+    }
+    return vec4<f32>(sample.rgb, alpha);
+}
+"#;
 
 const QUAD_WGSL: &str = r#"
 struct Viewport {
@@ -382,6 +458,30 @@ pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSpri
     }
 }
 
+pub fn poly_sprite_to_gpu(sprite: &PolychromeSprite) -> GpuSprite {
+    GpuSprite {
+        bounds: [
+            sp_f32(sprite.bounds.origin.x).round(),
+            sp_f32(sprite.bounds.origin.y).round(),
+            sp_f32(sprite.bounds.size.width).round(),
+            sp_f32(sprite.bounds.size.height).round(),
+        ],
+        clip: [
+            sp_f32(sprite.content_mask.bounds.origin.x),
+            sp_f32(sprite.content_mask.bounds.origin.y),
+            sp_f32(sprite.content_mask.bounds.size.width),
+            sp_f32(sprite.content_mask.bounds.size.height),
+        ],
+        uv_bounds: [
+            sprite.tile.bounds.origin.x.0 as f32,
+            sprite.tile.bounds.origin.y.0 as f32,
+            sprite.tile.bounds.size.width.0 as f32,
+            sprite.tile.bounds.size.height.0 as f32,
+        ],
+        color_rgba: [1.0, 1.0, 1.0, sprite.opacity],
+    }
+}
+
 fn align_up(v: u32, align: u32) -> u32 {
     (v + align - 1) & !(align - 1)
 }
@@ -390,13 +490,19 @@ pub struct RenkuBladeRenderer {
     context: gpu::Context,
     quad_pipeline: gpu::RenderPipeline,
     sprite_pipeline: gpu::RenderPipeline,
+    poly_pipeline: gpu::RenderPipeline,
     encoder: gpu::CommandEncoder,
     quad_buffer: gpu::Buffer,
     sprite_buffer: gpu::Buffer,
+    poly_buffer: gpu::Buffer,
     atlas_staging: gpu::Buffer,
     atlas_texture: gpu::Texture,
     atlas_view: gpu::TextureView,
     atlas_sampler: gpu::Sampler,
+    poly_staging: gpu::Buffer,
+    poly_texture: gpu::Texture,
+    poly_view: gpu::TextureView,
+    poly_sampler: gpu::Sampler,
     atlas_initialized: bool,
     target: gpu::Texture,
     target_view: gpu::TextureView,
@@ -465,6 +571,28 @@ impl RenkuBladeRenderer {
             multisample_state: gpu::MultisampleState::default(),
         });
 
+        let poly_shader = context.create_shader(gpu::ShaderDesc {
+            source: POLYCHROME_WGSL,
+        });
+        let poly_pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "gpui-renku-polychrome",
+            data_layouts: &[&sprite_layout],
+            vertex: poly_shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            fragment: Some(poly_shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: gpu::TextureFormat::Bgra8Unorm,
+                blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+
         let encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
             name: "gpui-renku-encoder",
             buffer_count: 1,
@@ -482,9 +610,21 @@ impl RenkuBladeRenderer {
             memory: gpu::Memory::Shared,
         });
 
+        let poly_buffer = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-poly-buf",
+            size: (MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>()) as u64,
+            memory: gpu::Memory::Shared,
+        });
+
         let atlas_staging = context.create_buffer(gpu::BufferDesc {
             name: "gpui-renku-atlas-staging",
             size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64),
+            memory: gpu::Memory::Shared,
+        });
+
+        let poly_staging = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-poly-staging",
+            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64) * 4,
             memory: gpu::Memory::Shared,
         });
 
@@ -521,6 +661,39 @@ impl RenkuBladeRenderer {
             ..Default::default()
         });
 
+        let poly_texture = context.create_texture(gpu::TextureDesc {
+            name: "gpui-renku-poly-tex",
+            format: gpu::TextureFormat::Bgra8Unorm,
+            size: gpu::Extent {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth: 1,
+            },
+            array_layer_count: 1,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::COPY,
+            external: None,
+        });
+
+        let poly_view = context.create_texture_view(
+            poly_texture,
+            gpu::TextureViewDesc {
+                name: "gpui-renku-poly-view",
+                format: gpu::TextureFormat::Bgra8Unorm,
+                dimension: gpu::ViewDimension::D2,
+                subresources: &gpu::TextureSubresources::default(),
+            },
+        );
+
+        let poly_sampler = context.create_sampler(gpu::SamplerDesc {
+            name: "gpui-renku-poly-samp",
+            mag_filter: gpu::FilterMode::Linear,
+            min_filter: gpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let (target, target_view, readback, bytes_per_row) =
             Self::alloc_targets(&context, width.max(1), height.max(1));
 
@@ -528,13 +701,19 @@ impl RenkuBladeRenderer {
             context,
             quad_pipeline,
             sprite_pipeline,
+            poly_pipeline,
             encoder,
             quad_buffer,
             sprite_buffer,
+            poly_buffer,
             atlas_staging,
             atlas_texture,
             atlas_view,
             atlas_sampler,
+            poly_staging,
+            poly_texture,
+            poly_view,
+            poly_sampler,
             atlas_initialized: false,
             target,
             target_view,
@@ -668,6 +847,27 @@ impl RenkuBladeRenderer {
             self.context.sync_buffer(self.sprite_buffer);
         }
 
+        let mut order_and_poly: Vec<(u32, GpuSprite)> = scene
+            .polychrome_sprites
+            .iter()
+            .take(MAX_POLY_SPRITES)
+            .map(|s| (s.order, poly_sprite_to_gpu(s)))
+            .collect();
+        order_and_poly.sort_by_key(|(order, _)| *order);
+        let poly_sprites: Vec<GpuSprite> = order_and_poly.into_iter().map(|(_, s)| s).collect();
+
+        if !poly_sprites.is_empty() {
+            let bytes = bytemuck::cast_slice(&poly_sprites);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.poly_buffer.data(),
+                    bytes.len(),
+                );
+            }
+            self.context.sync_buffer(self.poly_buffer);
+        }
+
         let mut upload_atlas = false;
         atlas.upload_if_dirty(|pixels| {
             unsafe {
@@ -681,10 +881,24 @@ impl RenkuBladeRenderer {
             upload_atlas = true;
         });
 
+        let mut upload_poly = false;
+        atlas.upload_polychrome_if_dirty(|pixels| {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    self.poly_staging.data(),
+                    pixels.len(),
+                );
+            }
+            self.context.sync_buffer(self.poly_staging);
+            upload_poly = true;
+        });
+
         self.encoder.start();
         self.encoder.init_texture(self.target);
         if !self.atlas_initialized {
             self.encoder.init_texture(self.atlas_texture);
+            self.encoder.init_texture(self.poly_texture);
             self.atlas_initialized = true;
         }
         if upload_atlas {
@@ -694,6 +908,24 @@ impl RenkuBladeRenderer {
                 ATLAS_DIM,
                 gpu::TexturePiece {
                     texture: self.atlas_texture,
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: [0, 0, 0],
+                },
+                gpu::Extent {
+                    width: ATLAS_DIM,
+                    height: ATLAS_DIM,
+                    depth: 1,
+                },
+            );
+        }
+        if upload_poly {
+            let mut transfer = self.encoder.transfer("gpui-poly-upload");
+            transfer.copy_buffer_to_texture(
+                self.poly_staging.at(0),
+                ATLAS_DIM * 4,
+                gpu::TexturePiece {
+                    texture: self.poly_texture,
                     mip_level: 0,
                     array_layer: 0,
                     origin: [0, 0, 0],
@@ -736,6 +968,19 @@ impl RenkuBladeRenderer {
                     },
                 );
                 rc.draw(0, 6, 0, quads.len() as u32);
+            }
+            if !poly_sprites.is_empty() {
+                let mut rc = pass.with(&self.poly_pipeline);
+                rc.bind(
+                    0,
+                    &SpriteShaderData {
+                        viewport: vp,
+                        sprites: self.poly_buffer.at(0),
+                        atlas_tex: self.poly_view,
+                        atlas_samp: self.poly_sampler,
+                    },
+                );
+                rc.draw(0, 6, 0, poly_sprites.len() as u32);
             }
             if !sprites.is_empty() {
                 let mut rc = pass.with(&self.sprite_pipeline);
@@ -786,6 +1031,11 @@ impl Drop for RenkuBladeRenderer {
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
+        self.context.destroy_sampler(self.poly_sampler);
+        self.context.destroy_texture_view(self.poly_view);
+        self.context.destroy_texture(self.poly_texture);
+        self.context.destroy_buffer(self.poly_staging);
+        self.context.destroy_buffer(self.poly_buffer);
         self.context.destroy_sampler(self.atlas_sampler);
         self.context.destroy_texture_view(self.atlas_view);
         self.context.destroy_texture(self.atlas_texture);
@@ -793,6 +1043,7 @@ impl Drop for RenkuBladeRenderer {
         self.context.destroy_buffer(self.sprite_buffer);
         self.context.destroy_buffer(self.quad_buffer);
         self.context.destroy_command_encoder(&mut self.encoder);
+        self.context.destroy_render_pipeline(&mut self.poly_pipeline);
         self.context.destroy_render_pipeline(&mut self.sprite_pipeline);
         self.context.destroy_render_pipeline(&mut self.quad_pipeline);
     }
