@@ -270,6 +270,33 @@ public:
 
 	RenkuSurfaceView* SurfaceView() const { return fView; }
 
+	void WindowActivated(bool active) override
+	{
+		BWindow::WindowActivated(active);
+		if (active && fView != nullptr)
+			fView->MakeFocus(true);
+	}
+
+	void DispatchMessage(BMessage* message, BHandler* handler) override
+	{
+		if (message != nullptr && message->what == B_KEY_DOWN) {
+			int32 key = 0;
+			const char* bytes = nullptr;
+			message->FindInt32("key", &key);
+			message->FindString("bytes", &bytes);
+			if (key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE)) {
+				RenkuEvent ev = {};
+				ev.kind = RENKU_EVENT_QUIT;
+				if (fQueueLock->Lock()) {
+					fQueue->push_back(ev);
+					fQueueLock->Unlock();
+				}
+				return;
+			}
+		}
+		BWindow::DispatchMessage(message, handler);
+	}
+
 	bool QuitRequested() override
 	{
 		RenkuEvent ev = {};
@@ -373,6 +400,11 @@ renku_window_create(const char* title, uint32_t width, uint32_t height,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel,
 		&handle->events, &handle->eventLock);
 	handle->window->Show();
+	if (handle->window->Lock()) {
+		handle->window->Activate(true);
+		handle->window->SurfaceView()->MakeFocus(true);
+		handle->window->Unlock();
+	}
 	return handle;
 }
 

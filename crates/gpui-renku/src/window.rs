@@ -333,10 +333,15 @@ impl RenkuWindow {
                     }
                 }
                 RenkuEvent::KeyDown {
-                    utf8, modifiers, ..
+                    key_code,
+                    modifiers,
+                    utf8,
                 } => {
-                    if utf8 == "\x1b" {
+                    if is_escape_key(&utf8, key_code) {
                         self.close_native();
+                        if let Some(cb) = self.callbacks.borrow_mut().close.take() {
+                            cb();
+                        }
                         return false;
                     }
                     let mods = decode_haiku_modifiers(modifiers);
@@ -602,6 +607,11 @@ impl UnderlaySink for NativeSink<'_> {
     }
 }
 
+/// Returns true when a Haiku key event represents Escape (`B_ESCAPE = 0x1b` or raw keycode `0x01`).
+pub fn is_escape_key(utf8: &str, key_code: u32) -> bool {
+    utf8 == "\x1b" || key_code == 0x01
+}
+
 /// Decode Haiku `B_SHIFT_KEY`, `B_COMMAND_KEY`, `B_CONTROL_KEY`, `B_OPTION_KEY` bitmasks.
 pub fn decode_haiku_modifiers(bits: u32) -> Modifiers {
     Modifiers {
@@ -656,5 +666,9 @@ mod tests {
         let ch = translate_haiku_keystroke("a", Modifiers::default());
         assert_eq!(ch.key, "a");
         assert_eq!(ch.key_char.as_deref(), Some("a"));
+
+        assert!(is_escape_key("\x1b", 0));
+        assert!(is_escape_key("", 0x01));
+        assert!(!is_escape_key("a", 0x3c));
     }
 }
