@@ -240,7 +240,7 @@ impl AaCanvas {
     }
 
     /// Render a 6px-tall horizontal Haiku `BSlider` pill bar with 4×4
-    /// supersampled rounded end caps and optional colored left fill.
+    /// supersampled rounded corners (`r = 2.0px`) and optional colored left fill.
     pub fn draw_slider_pill_bar(
         &mut self,
         bar_rows: [u32; 6],
@@ -249,10 +249,11 @@ impl AaCanvas {
     ) {
         let w = self.width as f32;
         let h = self.height as f32;
-        let r = h * 0.5;
-        let left_cx = r;
-        let right_cx = (w - r).max(r);
-        let cy = r;
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+        let r = 2.0f32.min(half_h);
+        let qx_base = half_w - r;
+        let qy_base = half_h - r;
 
         for y in 0..self.height {
             let base_col = bar_rows[(y as usize).min(5)];
@@ -262,15 +263,16 @@ impl AaCanvas {
                 let mut fill_hits = 0u32;
                 for sy in 0..SS {
                     let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let dy = (py - half_h).abs() - qy_base;
                     for sx in 0..SS {
                         let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                        let cx = px.clamp(left_cx, right_cx);
-                        let dx = px - cx;
-                        let dy = py - cy;
-                        let dist = (dx * dx + dy * dy).sqrt();
-                        if dist <= r {
+                        let dx = (px - half_w).abs() - qx_base;
+                        let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                        let inside = dx.max(dy).min(0.0);
+                        let sdf = outside + inside - r;
+                        if sdf <= 0.0 {
                             hits += 1;
-                            if dist >= r - 1.25 && (px < left_cx || px > right_cx) {
+                            if sdf >= -1.15 && (px < r || px > w - r) {
                                 border_hits += 1;
                             }
                             if let Some((_, fill_end_x)) = fill_rows {
