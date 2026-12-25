@@ -11,11 +11,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-pub const ATLAS_DIM: u32 = 1024;
+pub const ATLAS_DIM: u32 = 2048;
 const TILE_PAD: u32 = 1;
 
 struct AtlasStorage {
     tiles: HashMap<AtlasKey, AtlasTile>,
+    free_rects: Vec<(u32, u32, u32, u32)>,
     pixels: Vec<u8>,
     bpp: u32,
     cursor_x: u32,
@@ -28,6 +29,7 @@ impl AtlasStorage {
     fn new(bpp: u32) -> Self {
         Self {
             tiles: HashMap::new(),
+            free_rects: Vec::new(),
             pixels: vec![0u8; (ATLAS_DIM * ATLAS_DIM * bpp) as usize],
             bpp,
             cursor_x: TILE_PAD,
@@ -37,10 +39,66 @@ impl AtlasStorage {
         }
     }
 
+    fn reclaim_tail(&mut self) {
+        let max_live_y = self
+            .tiles
+            .values()
+            .map(|t| {
+                let y = t.bounds.origin.y.0.max(0) as u32;
+                let h = t.bounds.size.height.0.max(0) as u32;
+                y + h + TILE_PAD
+            })
+            .max()
+            .unwrap_or(TILE_PAD);
+
+        if max_live_y <= self.cursor_y {
+            self.cursor_y = max_live_y;
+            self.cursor_x = TILE_PAD;
+            self.shelf_h = 0;
+            self.free_rects.retain(|&(_, ry, _, rh)| ry + rh <= max_live_y);
+        } else if self.tiles.is_empty() {
+            self.cursor_x = TILE_PAD;
+            self.cursor_y = TILE_PAD;
+            self.shelf_h = 0;
+            self.free_rects.clear();
+        }
+    }
+
+    fn record_freed(&mut self, tile: AtlasTile) {
+        let x = tile.bounds.origin.x.0.max(0) as u32;
+        let y = tile.bounds.origin.y.0.max(0) as u32;
+        let w = tile.bounds.size.width.0.max(0) as u32;
+        let h = tile.bounds.size.height.0.max(0) as u32;
+        if w > 0 && h > 0 {
+            self.free_rects.push((x, y, w, h));
+        }
+    }
+
     fn allocate(&mut self, w: u32, h: u32) -> Result<(u32, u32)> {
         if w == 0 || h == 0 {
             return Ok((0, 0));
         }
+        // Best-fit reuse of previously freed rectangles before advancing shelf.
+        let mut best_idx: Option<usize> = None;
+        let mut best_area = u64::MAX;
+        for (i, &(_, _, rw, rh)) in self.free_rects.iter().enumerate() {
+            if rw >= w && rh >= h {
+                let area = u64::from(rw) * u64::from(rh);
+                if area < best_area {
+                    best_area = area;
+                    best_idx = Some(i);
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            let (rx, ry, rw, rh) = self.free_rects.swap_remove(idx);
+            if rw > w + TILE_PAD + 32 {
+                self.free_rects
+                    .push((rx + w + TILE_PAD, ry, rw - w - TILE_PAD, rh));
+            }
+            return Ok((rx, ry));
+        }
+
         if self.cursor_x + w + TILE_PAD > ATLAS_DIM {
             self.cursor_x = TILE_PAD;
             self.cursor_y += self.shelf_h + TILE_PAD;
@@ -157,8 +215,26 @@ impl PlatformAtlas for RenkuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        let removed_mono = self.mono.lock().tiles.remove(key).is_some();
-        let removed_poly = self.poly.lock().tiles.remove(key).is_some();
+        let removed_mono = {
+            let mut st = self.mono.lock();
+            if let Some(tile) = st.tiles.remove(key) {
+                st.record_freed(tile);
+                st.reclaim_tail();
+                true
+            } else {
+                false
+            }
+        };
+        let removed_poly = {
+            let mut st = self.poly.lock();
+            if let Some(tile) = st.tiles.remove(key) {
+                st.record_freed(tile);
+                st.reclaim_tail();
+                true
+            } else {
+                false
+            }
+        };
         if removed_mono || removed_poly {
             self.glyphs_invalidated.store(true, Ordering::Release);
         }
@@ -166,17 +242,24 @@ impl PlatformAtlas for RenkuAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         let mut changed = false;
-        {
-            let mut st = self.mono.lock();
-            let before = st.tiles.len();
-            st.tiles.retain(|k, _| !predicate(k));
-            changed |= st.tiles.len() != before;
-        }
-        {
-            let mut st = self.poly.lock();
-            let before = st.tiles.len();
-            st.tiles.retain(|k, _| !predicate(k));
-            changed |= st.tiles.len() != before;
+        for lock in [&self.mono, &self.poly] {
+            let mut st = lock.lock();
+            let mut freed = Vec::new();
+            st.tiles.retain(|k, tile| {
+                if predicate(k) {
+                    freed.push(*tile);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !freed.is_empty() {
+                changed = true;
+                for tile in freed {
+                    st.record_freed(tile);
+                }
+                st.reclaim_tail();
+            }
         }
         if changed {
             self.glyphs_invalidated.store(true, Ordering::Release);
@@ -329,15 +412,18 @@ mod tests {
                 dilation: 0,
             })
         };
-        // Two 600px-wide tiles force a shelf wrap to a second row
+        let tile_w = (ATLAS_DIM / 2 + 100) as i32;
+        let tile_h = (ATLAS_DIM / 2 - 20) as i32;
+        let tile_bytes = (tile_w as usize) * (tile_h as usize);
+        // Two tiles wider than half ATLAS_DIM force a shelf wrap to a second row
         let t1 = atlas
             .get_or_insert_with(make_key(10), &mut || {
                 Ok(Some((
                     Size {
-                        width: DevicePixels(600),
-                        height: DevicePixels(500),
+                        width: DevicePixels(tile_w),
+                        height: DevicePixels(tile_h),
                     },
-                    Cow::Owned(vec![1u8; 600 * 500]),
+                    Cow::Owned(vec![1u8; tile_bytes]),
                 )))
             })
             .unwrap()
@@ -346,24 +432,24 @@ mod tests {
             .get_or_insert_with(make_key(11), &mut || {
                 Ok(Some((
                     Size {
-                        width: DevicePixels(600),
-                        height: DevicePixels(500),
+                        width: DevicePixels(tile_w),
+                        height: DevicePixels(tile_h),
                     },
-                    Cow::Owned(vec![1u8; 600 * 500]),
+                    Cow::Owned(vec![1u8; tile_bytes]),
                 )))
             })
             .unwrap()
             .unwrap();
         assert!(t2.bounds.origin.y.0 > t1.bounds.origin.y.0);
 
-        // Third 500px-tall tile exceeds 1024px height -> clean error
+        // Third tall tile exceeds ATLAS_DIM height -> clean error
         let overflow = atlas.get_or_insert_with(make_key(12), &mut || {
             Ok(Some((
                 Size {
-                    width: DevicePixels(600),
-                    height: DevicePixels(500),
+                    width: DevicePixels(tile_w),
+                    height: DevicePixels(tile_h),
                 },
-                Cow::Owned(vec![1u8; 600 * 500]),
+                Cow::Owned(vec![1u8; tile_bytes]),
             )))
         });
         assert!(overflow.is_err());
@@ -371,5 +457,60 @@ mod tests {
         // remove_where clears matching tiles
         atlas.remove_where(&mut |k| matches!(k, AtlasKey::Glyph(_)));
         assert!(atlas.take_glyphs_invalidated());
+    }
+
+    #[test]
+    fn reuses_freed_polychrome_space_for_1024px_image_sequence() {
+        let atlas = RenkuAtlas::new();
+        // Keep a persistent 24x24 toolbar icon live at the top of the polychrome atlas.
+        let icon_key = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(1),
+            frame_index: 0,
+        });
+        atlas
+            .get_or_insert_with(icon_key.clone(), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![0xffu8; 24 * 24 * 4]),
+                )))
+            })
+            .expect("toolbar icon must fit");
+
+        // Step through 10 consecutive 1024x872 preview images, dropping each before inserting next.
+        let mut prev_key: Option<AtlasKey> = None;
+        for idx in 0..10usize {
+            if let Some(old) = prev_key.take() {
+                atlas.remove(&old);
+            }
+            let key = AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(100 + idx),
+                frame_index: 0,
+            });
+            let tile = atlas
+                .get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(1024),
+                            height: DevicePixels(872),
+                        },
+                        Cow::Owned(vec![0x7fu8; 1024 * 872 * 4]),
+                    )))
+                })
+                .expect("1024x872 image must fit after dropping previous preview")
+                .expect("tile must be returned");
+            assert_eq!(tile.bounds.size.width.0, 1024);
+            assert_eq!(tile.bounds.size.height.0, 872);
+            prev_key = Some(key);
+        }
+
+        // Toolbar icon stayed live and untouched at its original coordinates.
+        let icon_still_live = atlas
+            .get_or_insert_with(icon_key, &mut || panic!("live icon must remain cached"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(icon_still_live.bounds.size.width.0, 24);
     }
 }
