@@ -130,10 +130,11 @@ where
 
     let grad_rows = (h as usize).saturating_sub(6).max(8);
     let grad_colors = if state.pressed && state.enabled {
-        haiku_vertical_gradient(
+        let full = haiku_vertical_gradient(
             &[(tint_color(base, 1.135), 0.0), (tint_color(base, 1.105), 255.0)],
-            grad_rows,
-        )
+            (h as usize).saturating_sub(4).max(8),
+        );
+        full.get(2..).unwrap_or(&full).to_vec()
     } else {
         haiku_vertical_gradient(
             &[
