@@ -599,26 +599,32 @@ pub fn renku_slider_full(
             0xa2a2a2,
             theme.panel_bg,
         ]
-    } else if fill_color.is_some() {
-        [0xc8c8c8, 0x6c6c6c, 0xd1d1d1, 0xdfdfdf, 0x818181, 0xe5e5e5]
     } else {
         [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
     };
-    let bar_pad = 3.0f32;
-    let bar_w = (width_px - bar_pad * 2.0).max(6.0);
-    let bar_w_u32 = bar_w as u32;
+    let bar_w_u32 = (width_px.max(6.0)) as u32;
+    let split_x = (2.0 + (width_px - 3.0).max(0.0) * frac).floor();
     let fill_spec = fill_color.map(|fc| {
+        let fc_eff = if state.enabled {
+            fc
+        } else {
+            lerp_color(fc, theme.panel_bg, 0.60)
+        };
+        let fill_top = tint_color(fc_eff, if state.enabled { 1.10 } else { 1.05 });
+        let fill_bot = tint_color(fc_eff, if state.enabled { 0.80 } else { 0.90 });
+        let fill_grad = haiku_vertical_gradient(&[(fill_top, 0.0), (fill_bot, 255.0)], 2);
         (
             [
-                tint_color(fc, 1.50),
-                0x4499f2,
-                0x5babff,
-                tint_color(fc, 1.40),
+                bar_rows[0],
+                tint_color(fc_eff, if state.enabled { 1.50 } else { 1.25 }),
+                fill_grad[0],
+                fill_grad[1],
+                tint_color(fc_eff, if state.enabled { 1.40 } else { 1.20 }),
+                bar_rows[5],
             ],
-            (thumb_x + thumb_w * 0.5 - bar_pad).clamp(0.0, bar_w),
+            split_x,
         )
     });
-    let end_border_col = if state.enabled { 0x777777 } else { 0xa6a6a6 };
     let bar_key = 0x534c_4944_0000_0000u64
         ^ ((bar_w_u32 as u64) << 24)
         ^ ((state.enabled as u64) << 23)
@@ -628,16 +634,16 @@ pub fn renku_slider_full(
     let panel_bg = theme.panel_bg;
     let bar_sprite = cached_aa_image(bar_key, move || {
         let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
-        c.draw_slider_pill_bar(bar_rows, fill_spec, end_border_col);
+        c.draw_slider_pill_bar(bar_rows, fill_spec);
         c
     });
     let bar_groove = div()
         .absolute()
         .top(px(4.0))
-        .left(px(bar_pad))
-        .w(px(bar_w))
+        .left(px(0.0))
+        .w(px(width_px))
         .h(px(6.0))
-        .child(img(bar_sprite).w(px(bar_w)).h(px(6.0)));
+        .child(img(bar_sprite).w(px(width_px)).h(px(6.0)));
 
     let thumb = match thumb_style {
         SliderThumbStyle::Block => {

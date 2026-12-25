@@ -139,18 +139,17 @@ main(int argc, char** argv)
 	});
 
 	// ---- BSlider states ----
-	auto drawSlider = [&](BView* v, BRect b, float frac, uint32 fl) {
+	auto drawSlider = [&](BView* v, BRect b, float frac, uint32 fl,
+		bool useFill, rgb_color fillCol) {
 		float thumbW = 17.0f;
 		float thumbH = 14.0f;
 		float barY = floorf((thumbH - 6.0f) * 0.5f);
 		BRect barRect(0.0f, barY, b.right, barY + 5.0f);
 		float thumbX = floorf((b.Width() - thumbW) * frac);
-		rgb_color leftFill = { 0, 0, 0, 255 };
 		rgb_color rightFill = tint_color(panelBg, B_DARKEN_1_TINT);
-		BRect leftUpd(barRect.left, barRect.top, thumbX + thumbW * 0.5f, barRect.bottom);
-		BRect rightUpd(thumbX + thumbW * 0.5f, barRect.top, barRect.right, barRect.bottom);
-		be_control_look->DrawSliderBar(v, barRect, leftUpd, panelBg, leftFill, fl, B_HORIZONTAL);
-		be_control_look->DrawSliderBar(v, barRect, rightUpd, panelBg, rightFill, fl, B_HORIZONTAL);
+		rgb_color leftFill = useFill ? fillCol : rightFill;
+		be_control_look->DrawSliderBar(v, barRect, b, panelBg, leftFill,
+			rightFill, frac, fl, B_HORIZONTAL);
 		BRect hashRect(barRect.left + 4.0f, thumbH + 2.0f, barRect.right - 4.0f, b.bottom);
 		be_control_look->DrawSliderHashMarks(v, hashRect, b, panelBg, 11,
 			B_HASH_MARKS_BOTTOM, fl, B_HORIZONTAL);
@@ -158,10 +157,10 @@ main(int argc, char** argv)
 		be_control_look->DrawSliderThumb(v, thumbRect, b, ctrlBg, fl, B_HORIZONTAL);
 	};
 	RenderWidget(outDir, "slider_65", 300, 24, [&](BView* v, BRect b) {
-		drawSlider(v, b, 0.65f, 0);
+		drawSlider(v, b, 0.65f, 0, false, panelBg);
 	});
 	RenderWidget(outDir, "slider_disabled", 300, 24, [&](BView* v, BRect b) {
-		drawSlider(v, b, 0.65f, BControlLook::B_DISABLED);
+		drawSlider(v, b, 0.65f, BControlLook::B_DISABLED, false, panelBg);
 	});
 
 	// ---- BStatusBar states (0%, 68%, 100%) ----
@@ -279,18 +278,7 @@ main(int argc, char** argv)
 
 	// ---- BSlider with fill color ----
 	RenderWidget(outDir, "slider_fill_blue", 300, 24, [&](BView* v, BRect b) {
-		float thumbW = 17.0f;
-		float thumbH = 14.0f;
-		float barY = floorf((thumbH - 6.0f) * 0.5f);
-		BRect barRect(0.0f, barY, b.right, barY + 5.0f);
-		float thumbX = floorf((b.Width() - thumbW) * 0.65f);
-		be_control_look->DrawSliderBar(v, barRect, b, panelBg, barCol, panelBg,
-			0.65f, 0, B_HORIZONTAL);
-		BRect hashRect(barRect.left + 4.0f, thumbH + 2.0f, barRect.right - 4.0f, b.bottom);
-		be_control_look->DrawSliderHashMarks(v, hashRect, b, panelBg, 11,
-			B_HASH_MARKS_BOTTOM, 0, B_HORIZONTAL);
-		BRect thumbRect(thumbX, 0.0f, thumbX + thumbW - 1.0f, thumbH - 1.0f);
-		be_control_look->DrawSliderThumb(v, thumbRect, b, ctrlBg, 0, B_HORIZONTAL);
+		drawSlider(v, b, 0.65f, 0, true, barCol);
 	});
 
 	return 0;

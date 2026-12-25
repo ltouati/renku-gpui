@@ -243,65 +243,88 @@ impl AaCanvas {
         }
     }
 
-    /// Render a 6px-tall horizontal Haiku `BSlider` pill bar with 4×4
-    /// supersampled rounded corners (`r = 2.0px`) and optional colored left fill.
+    /// Render a 6px-tall horizontal Haiku `BSlider` bar matching
+    /// `HaikuControlLook::DrawSliderBar` & `_DrawRoundBarCorner`:
+    /// 3 concentric vertical-gradient ellipses at left (`x=0..5`) and right
+    /// (`x=w-6..w-1`) caps (`edge` -> `frame` -> `fill`) joined by 6 straight
+    /// horizontal rows in the middle (`x=3..w-4`).
     pub fn draw_slider_pill_bar(
         &mut self,
-        bar_rows: [u32; 6],
-        fill_rows: Option<([u32; 4], f32)>,
-        end_border_col: u32,
+        right_rows: [u32; 6],
+        left_fill: Option<([u32; 6], f32)>,
     ) {
         let w = self.width as f32;
-        let h = self.height as f32;
-        let half_w = w * 0.5;
-        let half_h = h * 0.5;
-        let r = 2.0f32.min(half_h);
-        let qx_base = half_w - r;
-        let qy_base = half_h - r;
+        let fill_split = left_fill.map(|(_, sx)| sx).unwrap_or(0.0);
+        let left_rows = left_fill.map(|(r, _)| r).unwrap_or(right_rows);
 
-        for y in 0..self.height {
-            let base_col = bar_rows[(y as usize).min(5)];
-            for x in 0..self.width {
-                let mut hits = 0u32;
-                let mut border_hits = 0u32;
-                let mut fill_hits = 0u32;
-                for sy in 0..SS {
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                    let dy = (py - half_h).abs() - qy_base;
-                    for sx in 0..SS {
-                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                        let dx = (px - half_w).abs() - qx_base;
-                        let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-                        let inside = dx.max(dy).min(0.0);
-                        let sdf = outside + inside - r;
-                        if sdf <= 0.0 {
-                            hits += 1;
-                            if sdf >= -1.15 && (px < r || px > w - r) {
-                                border_hits += 1;
-                            }
-                            if let Some((_, fill_end_x)) = fill_rows {
-                                if px <= fill_end_x && y >= 1 && y <= 4 {
-                                    fill_hits += 1;
+        // Helper: paint 3 concentric Haiku _DrawRoundBarCorner ellipses inside
+        // a 6x6 corner rect (clipped to left half x < cx or right half x > cx).
+        let paint_cap = |canvas: &mut Self, cx: f32, is_left: bool, rows: [u32; 6]| {
+            let x_start = if is_left { 0u32 } else { (cx.floor() as u32).min(canvas.width) };
+            let x_end = if is_left {
+                (cx.ceil() as u32).min(canvas.width)
+            } else {
+                canvas.width
+            };
+            // Exact _DrawRoundBarCorner 3 concentric ellipses:
+            // Layer 0 (edge):  (cx, 3.0), rx=3.0, ry=3.0, grad rows[0] -> rows[5]
+            // Layer 1 (frame): left: (cx+0.5, 3.0) rx=2.5, ry=2.0; right: (cx-0.5, 3.0) rx=2.5, ry=2.0
+            // Layer 2 (fill):  left: (cx+1.0, 3.0) rx=2.0, ry=1.0; right: (cx-1.0, 3.0) rx=2.0, ry=1.0
+            let sign = if is_left { 1.0f32 } else { -1.0f32 };
+            let layers = [
+                (cx, 3.0f32, 3.0f32, 3.0f32, rows[0], rows[5]),
+                (cx + 0.5 * sign, 3.0f32, 2.5f32, 2.0f32, rows[1], rows[4]),
+                (cx + 1.0 * sign, 3.0f32, 2.0f32, 1.0f32, rows[2], rows[3]),
+            ];
+            for (lcx, lcy, rx, ry, top_c, bot_c) in layers {
+                let tr = ((top_c >> 16) & 0xff) as f32;
+                let tg = ((top_c >> 8) & 0xff) as f32;
+                let tb = (top_c & 0xff) as f32;
+                let br = ((bot_c >> 16) & 0xff) as f32;
+                let bg = ((bot_c >> 8) & 0xff) as f32;
+                let bb = (bot_c & 0xff) as f32;
+                let y_min = lcy - ry;
+                let y_span = (2.0 * ry).max(1e-4);
+                for y in 0..canvas.height {
+                    let t = (((y as f32 + 0.5) - y_min) / y_span).clamp(0.0, 1.0);
+                    let r = (tr + (br - tr) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let g = (tg + (bg - tg) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let b = (tb + (bb - tb) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let col = (r << 16) | (g << 8) | b;
+                    for x in x_start..x_end {
+                        let mut hits = 0u32;
+                        for sy in 0..SS {
+                            let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                            let ny = (py - lcy) / ry;
+                            for sx in 0..SS {
+                                let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                                let nx = (px - lcx) / rx;
+                                if nx * nx + ny * ny <= 1.0 {
+                                    hits += 1;
                                 }
                             }
                         }
+                        if hits > 0 {
+                            canvas.blend_pixel(x, y, col, hits as f32 / (SS * SS) as f32);
+                        }
                     }
                 }
-                if hits > 0 {
-                    let cov = hits as f32 / (SS * SS) as f32;
-                    let col = if border_hits * 2 >= hits {
-                        end_border_col
-                    } else if let Some((frows, _)) = fill_rows {
-                        if fill_hits * 2 >= hits && y >= 1 && y <= 4 {
-                            frows[(y - 1) as usize]
-                        } else {
-                            base_col
-                        }
-                    } else {
-                        base_col
-                    };
-                    self.blend_pixel(x, y, col, cov);
-                }
+            }
+        };
+
+        // 1. Left & right 3-layer concentric rounded caps
+        paint_cap(self, 3.0, true, left_rows);
+        paint_cap(self, (w - 3.0).max(3.0), false, right_rows);
+
+        // 2. Straight middle bar (x = 3 .. w - 3)
+        let mid_start = 3u32.min(self.width);
+        let mid_end = self.width.saturating_sub(3).max(mid_start);
+        for y in 0..self.height.min(6) {
+            let rc = right_rows[y as usize];
+            let lc = left_rows[y as usize];
+            for x in mid_start..mid_end {
+                let col = if (x as f32) < fill_split { lc } else { rc };
+                self.blend_pixel(x, y, col, 1.0);
             }
         }
     }
