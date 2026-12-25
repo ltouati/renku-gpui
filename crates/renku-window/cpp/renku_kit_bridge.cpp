@@ -8,6 +8,7 @@
  * - Loads native HVIF icons via BNodeInfo::GetTrackerIcon() into BGRA32.
  */
 
+#include <Application.h>
 #include <Bitmap.h>
 #include <Entry.h>
 #include <Font.h>
@@ -68,6 +69,8 @@ u32_to_rgb(uint32_t c)
 extern "C" int32_t
 renku_kit_is_dark(void)
 {
+	if (be_app == nullptr)
+		return 0;
 	rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
 	rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
 	return (text.Brightness() > bg.Brightness()) ? 1 : 0;
@@ -76,7 +79,7 @@ renku_kit_is_dark(void)
 extern "C" int32_t
 renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
 {
-	if (theme == nullptr)
+	if (theme == nullptr || be_app == nullptr)
 		return -1;
 
 	BMessage colors;
@@ -157,7 +160,7 @@ renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
 extern "C" int32_t
 renku_kit_query_theme(RenkuKitThemeRaw* out)
 {
-	if (out == nullptr)
+	if (out == nullptr || be_app == nullptr)
 		return -1;
 
 	out->panel_bg = rgb_to_u32(ui_color(B_PANEL_BACKGROUND_COLOR));
@@ -200,8 +203,8 @@ static bool
 validate_icon_args(const char* name_or_path, uint32_t size, uint8_t* out_bgra,
 	uint32_t out_len)
 {
-	if (name_or_path == nullptr || out_bgra == nullptr || size == 0
-		|| size > kMaxIconSize) {
+	if (be_app == nullptr || name_or_path == nullptr || out_bgra == nullptr
+		|| size == 0 || size > kMaxIconSize) {
 		return false;
 	}
 	uint64_t required = static_cast<uint64_t>(size) * static_cast<uint64_t>(size) * 4ULL;
