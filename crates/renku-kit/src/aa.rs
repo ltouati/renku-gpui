@@ -110,6 +110,18 @@ impl AaCanvas {
         (start, end)
     }
 
+    #[inline]
+    fn circle_hits(x: u32, cx: f32, py2: &[f32; 4], r2_v: f32x4) -> u32 {
+        let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
+        let dx2 = dx * dx;
+        let mut hits = 0u32;
+        for &dy2 in py2 {
+            let mask = (dx2 + f32x4::splat(dy2)).simd_le(r2_v);
+            hits += mask.to_bitmask().count_ones();
+        }
+        hits
+    }
+
     /// Fill a circle with a vertical Haiku gradient (`Painter::_MakeGradient` rows)
     /// spanning `[grad_y0..=grad_y1]` using `f32x4` SIMD 4×4 supersampled coverage.
     pub fn fill_circle_vertical_gradient(
@@ -119,7 +131,7 @@ impl AaCanvas {
         radius: f32,
         stops: &[(u32, f32)],
     ) {
-        if radius <= 0.0 {
+        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return;
         }
         let y0 = (cy - radius).floor().max(0.0) as usize;
@@ -142,13 +154,7 @@ impl AaCanvas {
                 py2[i] = dy * dy;
             }
             for x in x_start..x_end {
-                let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
-                let dx2 = dx * dx;
-                let mut hits = 0u32;
-                for &dy2 in &py2 {
-                    let mask = (dx2 + f32x4::splat(dy2)).simd_le(r2_v);
-                    hits += mask.to_bitmask().count_ones();
-                }
+                let hits = Self::circle_hits(x, cx, &py2, r2_v);
                 if hits > 0 {
                     self.blend_pixel(x, y, row_col, hits as f32 * INV_SAMPLES);
                 }
@@ -158,7 +164,7 @@ impl AaCanvas {
 
     /// Fill a solid antialiased circle using `f32x4` SIMD 4×4 supersampling.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        if radius <= 0.0 {
+        if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return;
         }
         let (x_start, x_end) = Self::bbox_range(cx - radius, cx + radius, self.width);
@@ -172,13 +178,7 @@ impl AaCanvas {
                 py2[i] = dy * dy;
             }
             for x in x_start..x_end {
-                let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
-                let dx2 = dx * dx;
-                let mut hits = 0u32;
-                for &dy2 in &py2 {
-                    let mask = (dx2 + f32x4::splat(dy2)).simd_le(r2_v);
-                    hits += mask.to_bitmask().count_ones();
-                }
+                let hits = Self::circle_hits(x, cx, &py2, r2_v);
                 if hits > 0 {
                     self.blend_pixel(x, y, color, hits as f32 * INV_SAMPLES);
                 }
@@ -198,7 +198,16 @@ impl AaCanvas {
         tl_color: u32,
         br_color: u32,
     ) {
-        if r_outer <= 0.0 || r_outer < r_inner {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !r_inner.is_finite()
+            || !r_outer.is_finite()
+            || r_outer <= 0.0
+        {
+            return;
+        }
+        let r_inner = r_inner.max(0.0);
+        if r_outer < r_inner {
             return;
         }
         let (x_start, x_end) = Self::bbox_range(cx - r_outer, cx + r_outer, self.width);
@@ -259,6 +268,15 @@ impl AaCanvas {
 
     /// Draw an antialiased line segment with rounded caps using `f32x4` SIMD 4×4 supersampling.
     pub fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32) {
+        if !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || !width.is_finite()
+            || width <= 0.0
+        {
+            return;
+        }
         let half = width * 0.5;
         let half2 = f32x4::splat(half * half);
         let vx = x1 - x0;
@@ -299,7 +317,19 @@ impl AaCanvas {
 
     /// Fill an antialiased triangle using `f32x4` SIMD 4×4 supersampled edge functions.
     pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: u32) {
+        if !p0.0.is_finite()
+            || !p0.1.is_finite()
+            || !p1.0.is_finite()
+            || !p1.1.is_finite()
+            || !p2.0.is_finite()
+            || !p2.1.is_finite()
+        {
+            return;
+        }
         let area = (p2.0 - p0.0) * (p1.1 - p0.1) - (p2.1 - p0.1) * (p1.0 - p0.0);
+        if area == 0.0 {
+            return;
+        }
         let sign = f32x4::splat(if area >= 0.0 { 1.0 } else { -1.0 });
         let zero = f32x4::splat(0.0);
 
@@ -660,5 +690,25 @@ mod tests {
         // Clipped endpoints outside canvas never panic
         c.stroke_line(-20.0, -20.0, 40.0, 40.0, 2.0, 0xff0000);
         assert_eq!(c.pixel(0, 0)[0], 255);
+    }
+
+    #[test]
+    fn aa_rasterizers_handle_negative_width_negative_r_inner_and_non_finite_inputs() {
+        // Negative line width must be a no-op (not draw via (-w)^2 > 0)
+        let mut line_c = AaCanvas::new(12, 12, 0xffffff, 255);
+        line_c.stroke_line(2.0, 6.0, 10.0, 6.0, -1.5, 0x000000);
+        assert_eq!(line_c.pixel(6, 6), [255, 255, 255, 255]);
+
+        // Negative r_inner clamps to 0.0 (filled disc, not a hole from (-6)^2 = 36)
+        let mut ring_c = AaCanvas::new(20, 20, 0xffffff, 255);
+        ring_c.stroke_circle_directional(10.0, 10.0, -6.0, 8.0, 0x000000, 0x000000);
+        assert_eq!(ring_c.pixel(10, 10), [0, 0, 0, 255]);
+
+        // Non-finite coords/radii must be safe no-ops
+        let mut nan_c = AaCanvas::new(12, 12, 0xd8d8d8, 255);
+        nan_c.fill_circle(f32::NAN, 6.0, 4.0, 0x000000);
+        nan_c.stroke_line(0.0, 0.0, f32::INFINITY, 6.0, 2.0, 0x000000);
+        nan_c.fill_triangle((f32::NAN, 0.0), (5.0, 0.0), (2.0, 5.0), 0x000000);
+        assert_eq!(nan_c.pixel(6, 6), [0xd8, 0xd8, 0xd8, 255]);
     }
 }

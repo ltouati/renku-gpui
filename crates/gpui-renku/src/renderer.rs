@@ -578,16 +578,6 @@ fn write_shared_buffer(
     context.sync_buffer(buf);
 }
 
-/// Bounds-checked read from a completed Blade `Memory::Shared` readback buffer.
-fn read_shared_buffer<'a>(buf: gpu::Buffer, capacity_bytes: usize, len: usize) -> &'a [u8] {
-    let n = len.min(capacity_bytes);
-    let ptr = buf.data();
-    assert!(!ptr.is_null(), "Blade readback GPU buffer pointer is null");
-    // SAFETY: `buf` is a live `Memory::Shared` buffer of `capacity_bytes` bytes
-    // whose GPU transfer completed (`wait_for` succeeded) before this read.
-    unsafe { std::slice::from_raw_parts(ptr, n) }
-}
-
 pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
     let border_rgba: Rgba = quad.border_color.into();
     GpuQuad {
@@ -703,6 +693,7 @@ pub struct RenkuBladeRenderer {
     target: gpu::Texture,
     target_view: gpu::TextureView,
     readback: gpu::Buffer,
+    readback_capacity: usize,
     width: u32,
     height: u32,
     bytes_per_row: u32,
@@ -946,7 +937,7 @@ impl RenkuBladeRenderer {
 
         let w = clamp_render_dim(width);
         let h = clamp_render_dim(height);
-        let (target, target_view, readback, bytes_per_row) =
+        let (target, target_view, readback, bytes_per_row, readback_capacity) =
             Self::alloc_targets(&context, w, h);
 
         Ok(Self {
@@ -970,6 +961,7 @@ impl RenkuBladeRenderer {
             target,
             target_view,
             readback,
+            readback_capacity,
             width: w,
             height: h,
             bytes_per_row,
@@ -1006,8 +998,9 @@ impl RenkuBladeRenderer {
         context: &gpu::Context,
         width: u32,
         height: u32,
-    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32) {
+    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32, usize) {
         let bytes_per_row = align_up(width * 4, 256);
+        let readback_capacity = (bytes_per_row as usize).saturating_mul(height as usize);
         let target = context.create_texture(gpu::TextureDesc {
             name: "gpui-renku-target",
             format: gpu::TextureFormat::Bgra8Unorm,
@@ -1034,10 +1027,22 @@ impl RenkuBladeRenderer {
         );
         let readback = context.create_buffer(gpu::BufferDesc {
             name: "gpui-renku-readback",
-            size: (bytes_per_row as u64) * (height as u64),
+            size: readback_capacity as u64,
             memory: gpu::Memory::Shared,
         });
-        (target, target_view, readback, bytes_per_row)
+        (target, target_view, readback, bytes_per_row, readback_capacity)
+    }
+
+    /// Lifetime-bound read from `self.readback` (cannot outlive `&self` or survive `resize()`).
+    fn readback_bytes(&self, len: usize) -> &[u8] {
+        let n = len.min(self.readback_capacity);
+        let ptr = self.readback.data();
+        assert!(!ptr.is_null(), "Blade readback GPU buffer pointer is null");
+        // SAFETY: `self.readback` is a live `Memory::Shared` buffer owned by
+        // `self` of `self.readback_capacity` bytes whose GPU transfer completed
+        // (`wait_for` succeeded) before this borrow; tying the lifetime to
+        // `&self` prevents `resize()` or `Drop` while the slice is borrowed.
+        unsafe { std::slice::from_raw_parts(ptr, n) }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1049,11 +1054,12 @@ impl RenkuBladeRenderer {
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
-        let (target, target_view, readback, bytes_per_row) =
+        let (target, target_view, readback, bytes_per_row, readback_capacity) =
             Self::alloc_targets(&self.context, w, h);
         self.target = target;
         self.target_view = target_view;
         self.readback = readback;
+        self.readback_capacity = readback_capacity;
         self.width = w;
         self.height = h;
         self.bytes_per_row = bytes_per_row;
@@ -1268,7 +1274,7 @@ impl RenkuBladeRenderer {
         assert!(ok, "GPUI Blade frame wait timed out");
 
         let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
-        read_shared_buffer(self.readback, total, total)
+        self.readback_bytes(total)
     }
 }
 

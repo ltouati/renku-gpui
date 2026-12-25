@@ -49,6 +49,9 @@ fn f32x4_to_rgb(v: f32x4) -> u32 {
 /// `LIGHTEN(x) = (uint8)(255.0f - (255.0f - x) * tint)`
 /// `DARKEN(x)  = (uint8)(x * (2.0f - tint))`
 pub fn tint_color(color: u32, tint: f32) -> u32 {
+    if tint.is_nan() {
+        return color;
+    }
     let c = rgb_to_f32x4(color);
     let out = if tint < 1.0 {
         let max_v = f32x4::splat(255.0);
@@ -62,6 +65,9 @@ pub fn tint_color(color: u32, tint: f32) -> u32 {
 /// Linearly interpolate between two `0xRRGGBB` colors (`t` in `0.0..=1.0`)
 /// using Haiku `BGradientLinear` integer truncation, vectorized across RGB via `f32x4`.
 pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    if t.is_nan() {
+        return a;
+    }
     let t_v = f32x4::splat(t.clamp(0.0, 1.0));
     let ca = rgb_to_f32x4(a);
     let cb = rgb_to_f32x4(b);
@@ -491,5 +497,11 @@ mod tests {
         let _ = cache.get_or_load(p, 32);
         assert_eq!(cache.len(), 1);
         assert!(!cache.is_empty());
+    }
+
+    #[test]
+    fn tint_and_lerp_handle_nan_deterministically() {
+        assert_eq!(tint_color(0x336698, f32::NAN), 0x336698);
+        assert_eq!(lerp_color(0x112233, 0x445566, f32::NAN), 0x112233);
     }
 }

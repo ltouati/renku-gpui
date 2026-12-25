@@ -68,6 +68,15 @@ pub fn recessed_outer_frame<C: IntoElement>(theme: &HaikuTheme, enabled: bool, i
     bevel_frame(FrameColors::outer_recessed(theme, enabled), inner)
 }
 
+#[inline]
+fn sanitize_stop_offset(off: f32) -> f32 {
+    if off.is_nan() {
+        0.0
+    } else {
+        off.clamp(0.0, 255.0)
+    }
+}
+
 /// Exact port of Haiku `Painter::_MakeGradient` (`Painter.cpp:2254`) for
 /// vertical `BGradientLinear` fills, vectorized 4 rows at a time via `f32x4`
 /// SIMD. Stop offsets are in `0.0..=255.0`.
@@ -75,12 +84,11 @@ pub fn haiku_vertical_gradient(stops: &[(u32, f32)], count: usize) -> Vec<u32> {
     if count == 0 || stops.is_empty() {
         return Vec::new();
     }
+    let count = count.min(i32::MAX as usize);
     let mut colors = vec![stops[0].0; count];
     let n = count as i32;
-    let mut index = ((count as f32) * stops[0].1 / 255.0 + 0.5).floor() as i32;
-    if index > n {
-        index = n;
-    }
+    let first_off = sanitize_stop_offset(stops[0].1);
+    let mut index = (((count as f32) * first_off / 255.0 + 0.5).floor() as i32).clamp(0, n);
     if index > 0 {
         for c in colors.iter_mut().take(index as usize) {
             *c = stops[0].0;
@@ -93,11 +101,10 @@ pub fn haiku_vertical_gradient(stops: &[(u32, f32)], count: usize) -> Vec<u32> {
     let lane_step = f32x4::from_array([0.0, 1.0, 2.0, 3.0]);
 
     let mut from_col = stops[0].0;
-    for &(to_col, to_off) in stops.iter().skip(1) {
-        let mut offset = (((count - 1) as f32) * to_off / 255.0 + 0.5).floor() as i32;
-        if offset > n - 1 {
-            offset = n - 1;
-        }
+    for &(to_col, raw_to_off) in stops.iter().skip(1) {
+        let to_off = sanitize_stop_offset(raw_to_off);
+        let offset =
+            ((((count - 1) as f32) * to_off / 255.0 + 0.5).floor() as i32).clamp(0, n - 1);
         let dist = offset - index;
         if dist >= 0 {
             let start = index.max(0);
@@ -285,5 +292,16 @@ mod tests {
         let _ = bevel_frame(fc, div());
         let _ = recessed_outer_frame(&dark, true, div());
         let _ = haiku_gradient_layer(vec![0x111111, 0x222222]);
+    }
+
+    #[test]
+    fn vertical_gradient_handles_nan_and_infinite_offsets_without_overflow() {
+        let g = haiku_vertical_gradient(
+            &[(0x000000, f32::NEG_INFINITY), (0xffffff, f32::INFINITY)],
+            12,
+        );
+        assert_eq!(g.len(), 12);
+        let g_nan = haiku_vertical_gradient(&[(0x112233, f32::NAN), (0x445566, f32::NAN)], 8);
+        assert_eq!(g_nan.len(), 8);
     }
 }

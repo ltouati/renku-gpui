@@ -605,14 +605,22 @@ impl UnderlaySink for NativeSink<'_> {
 /// Converts a strided BGRA8 framebuffer to tightly packed RGB24 bytes using
 /// `u8x16` SIMD `simd_swizzle!` (4 BGRA pixels -> 12 RGB bytes per vector op).
 pub fn bgra_rows_to_rgb24(pixels: &[u8], width: u32, height: u32, stride: u32) -> Vec<u8> {
-    let row_bytes = (width as usize).saturating_mul(4);
-    let mut rgb = Vec::with_capacity((width as usize).saturating_mul(height as usize).saturating_mul(3));
-    for y in 0..height as usize {
-        let start = y.saturating_mul(stride as usize);
-        let end = start.saturating_add(row_bytes);
-        if end > pixels.len() {
-            break;
-        }
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return Vec::new();
+    };
+    let stride_bytes = stride as usize;
+    if width == 0 || height == 0 || stride_bytes < row_bytes || pixels.len() < row_bytes {
+        return Vec::new();
+    }
+    // Bound pre-allocation strictly by the rows actually backed by `pixels`.
+    let avail_rows = (1 + (pixels.len() - row_bytes) / stride_bytes).min(height as usize);
+    let out_bytes = avail_rows
+        .saturating_mul(width as usize)
+        .saturating_mul(3);
+    let mut rgb = Vec::with_capacity(out_bytes);
+    for y in 0..avail_rows {
+        let start = y * stride_bytes;
+        let end = start + row_bytes;
         let row = &pixels[start..end];
         let (vec_chunks, tail) = row.as_chunks::<16>();
         for block in vec_chunks {
@@ -749,5 +757,14 @@ mod tests {
         assert_eq!(disp.id(), DisplayId::new(1));
         assert!(disp.uuid().is_ok());
         assert!(disp.refresh_interval().is_some());
+    }
+
+    #[test]
+    fn bgra_to_rgb24_rejects_undersized_stride_and_huge_dims_without_oom() {
+        // Stride smaller than width*4 must never amplify a small slice into huge output
+        assert!(bgra_rows_to_rgb24(&[0u8; 400], 100, 10_000, 0).is_empty());
+        assert!(bgra_rows_to_rgb24(&[0u8; 400], 100, 10_000, 200).is_empty());
+        // Huge declared dims on empty slice must return empty without pre-allocating gigabytes
+        assert!(bgra_rows_to_rgb24(&[], 50_000, 50_000, 200_000).is_empty());
     }
 }
