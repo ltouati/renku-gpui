@@ -108,4 +108,14 @@ mod tests {
         assert_eq!(Alignment::CENTER.horizontal, HAlignment::Center);
         assert_eq!(Alignment::FILL.vertical, VAlignment::UseFullHeight);
     }
+
+    #[test]
+    fn group_grid_and_spacers_build_for_empty_and_populated_layouts() {
+        let _ = renku_space_glue();
+        let _ = renku_space_strut(12.0, 8.0);
+        let _ = renku_group_view(Orientation::Horizontal, 6.0, [div(), div()]);
+        let _ = renku_group_view(Orientation::Vertical, 8.0, Vec::<Div>::new());
+        let _ = renku_grid_view(6.0, 4.0, vec![vec![div(), div()], vec![div()]]);
+        let _ = renku_grid_view::<Vec<Vec<Div>>, Div>(4.0, 4.0, vec![]);
+    }
 }

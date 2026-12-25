@@ -270,4 +270,42 @@ mod tests {
         assert_eq!(table.sort_order, SortOrder::Ascending);
         assert_eq!(table.rows[0][0], "alpha.txt");
     }
+
+    #[test]
+    fn column_list_handles_jagged_rows_oob_sort_selection_and_rendering() {
+        let mut table = ColumnListState::new(
+            vec![ColumnSpec::new("Name", 120.0), ColumnSpec::new("Type", 90.0)],
+            vec![
+                vec!["b.rs".into(), "Rust".into()],
+                vec!["a.rs".into()], // jagged row missing col 1
+                vec!["c.rs".into(), "App".into()],
+            ],
+            2,
+        );
+        table.sort_by(99); // OOB no-op
+        assert_eq!(table.sort_column, Some(0));
+
+        // Sort by column 1 where missing cell defaults to ""
+        table.sort_by(1);
+        assert_eq!(table.sort_column, Some(1));
+        assert_eq!(table.sort_order, SortOrder::Ascending);
+        assert_eq!(table.rows[0][0], "a.rs");
+
+        table.select(99); // OOB ignored
+        assert_eq!(table.selected_row, None);
+        table.select(2);
+        assert_eq!(table.selected_row, Some(2));
+        assert_eq!(table.scroll.offset, 1);
+
+        let t = HaikuTheme::default();
+        let _ = renku_column_list_view(
+            &t,
+            &table,
+            260.0,
+            120.0,
+            ControlState::NORMAL,
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+        );
+    }
 }

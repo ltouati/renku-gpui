@@ -268,4 +268,27 @@ mod tests {
         tree.select_prev();
         assert_eq!(tree.selected, Some(4));
     }
+
+    #[test]
+    fn outline_list_handles_empty_tree_leaf_toggles_subtitles_and_rendering() {
+        let mut empty = OutlineListState::new(vec![]);
+        assert_eq!(empty.selected, None);
+        assert!(empty.visible_indices().is_empty());
+        empty.select(0);
+        empty.select_next();
+        empty.select_prev();
+        empty.toggle_expand(0);
+        assert_eq!(empty.selected, None);
+
+        let mut tree = sample_tree();
+        tree.nodes[0] = tree.nodes[0].clone().with_subtitle("root");
+        // Leaf toggle & OOB toggle are no-ops
+        tree.toggle_expand(2);
+        tree.toggle_expand(999);
+        assert!(tree.nodes[2].expanded);
+        tree.select(999); // OOB ignored
+
+        let t = HaikuTheme::default();
+        let _ = renku_outline_list(&t, &tree, |_, _, _, _| {}, |_, _, _, _| {});
+    }
 }

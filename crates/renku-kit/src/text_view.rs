@@ -171,4 +171,30 @@ mod tests {
         tv.insert_newline();
         assert_eq!(tv.text(), "Safe\n");
     }
+
+    #[test]
+    fn text_view_respects_readonly_and_splits_multibyte_utf8_midline() {
+        let mut ro = TextViewState::new("Locked", 4);
+        ro.editable = false;
+        ro.insert_str("Nope");
+        ro.insert_newline();
+        assert_eq!(ro.text(), "Locked");
+
+        let mut utf8 = TextViewState::new("héllo", 4);
+        utf8.cursor_col = 2; // right after 'é'
+        utf8.insert_newline();
+        assert_eq!(utf8.lines, vec!["hé".to_string(), "llo".to_string()]);
+
+        let empty = TextViewState::new("", 4);
+        assert_eq!(empty.lines, vec![String::new()]);
+    }
+
+    #[test]
+    fn text_view_builds_with_and_without_scrollbar_and_disabled_state() {
+        let t = HaikuTheme::default();
+        let short = TextViewState::new("One\nTwo", 5);
+        let long = TextViewState::new("1\n2\n3\n4\n5\n6", 3);
+        let _ = renku_text_view(&t, &short, 240.0, 120.0, ControlState::NORMAL);
+        let _ = renku_text_view(&t, &long, 240.0, 120.0, ControlState::DISABLED);
+    }
 }

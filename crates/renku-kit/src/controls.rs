@@ -776,3 +776,90 @@ pub fn renku_arrow(direction: ArrowDirection, color: u32) -> Div {
         .flex_shrink_0()
         .child(img(sprite).w(px(w as f32)).h(px(h as f32)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separators_labels_boxes_tooltips_badges_and_keycaps_build_cleanly() {
+        let t = HaikuTheme::default();
+        let _ = renku_separator(&t);
+        let _ = renku_separator_vertical(&t);
+        for align in [
+            TextAlignment::Left,
+            TextAlignment::Center,
+            TextAlignment::Right,
+        ] {
+            let _ = renku_string_view(&t, "Status", align);
+        }
+        let _ = renku_tooltip(&t, "Helpful hint");
+        let _ = renku_group_frame(&t, div());
+        let _ = renku_box(&t);
+        let _ = renku_labeled_box(&t, Some("Appearance"), div());
+        let _ = renku_labeled_box(&t, None, div());
+        let _ = renku_badge(&t, "Application");
+        let _ = renku_keycap(&t, "Alt+Space");
+    }
+
+    #[test]
+    fn checkbox_and_radio_build_across_all_states_and_labels() {
+        let t = HaikuTheme::default();
+        let states = [
+            ControlState::NORMAL,
+            ControlState::FOCUSED,
+            ControlState::DISABLED,
+        ];
+        for state in states {
+            for checked in [false, true] {
+                let _ = renku_checkbox_with_state(&t, "Option", checked, state, |_, _, _| {});
+                let _ = renku_checkbox_with_state(&t, "", checked, state, |_, _, _| {});
+                let _ = renku_radio_button_with_state(&t, "Choice", checked, state, |_, _, _| {});
+                let _ = renku_radio_button_with_state(&t, "", checked, state, |_, _, _| {});
+            }
+        }
+        let _ = renku_checkbox(&t, "Default", true, |_, _, _| {});
+        let _ = renku_radio_button(&t, "Default", false, |_, _, _| {});
+    }
+
+    #[test]
+    fn slider_handles_extreme_fractions_widths_thumb_styles_and_fill_colors() {
+        let t = HaikuTheme::default();
+        for frac in [-5.0, 0.0, 0.5, 1.0, 99.0] {
+            for width in [0.0, 6.0, 240.0] {
+                for style in [SliderThumbStyle::Block, SliderThumbStyle::Triangle] {
+                    let _ = renku_slider_full(
+                        &t,
+                        frac,
+                        width,
+                        ControlState::NORMAL,
+                        style,
+                        Some(0x3296ff),
+                    );
+                    let _ = renku_slider_full(
+                        &t,
+                        frac,
+                        width,
+                        ControlState::DISABLED,
+                        style,
+                        None,
+                    );
+                }
+            }
+        }
+        let _ = renku_slider(&t, 0.42, 200.0);
+        let _ = renku_slider_with_state(&t, 0.42, 200.0, ControlState::DISABLED);
+    }
+
+    #[test]
+    fn arrows_render_for_all_four_directions() {
+        for dir in [
+            ArrowDirection::Up,
+            ArrowDirection::Down,
+            ArrowDirection::Left,
+            ArrowDirection::Right,
+        ] {
+            let _ = renku_arrow(dir, 0x333333);
+        }
+    }
+}

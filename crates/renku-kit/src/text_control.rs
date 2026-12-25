@@ -270,4 +270,53 @@ mod tests {
         s.backspace();
         assert_eq!(s.text(), "ell");
     }
+
+    #[test]
+    fn text_input_handles_multibyte_utf8_boundaries_and_empty_noop() {
+        let mut s = TextInputState::default();
+        assert!(s.is_empty());
+        assert!(!s.backspace());
+        assert!(!s.delete());
+        assert_eq!(s.split_at_cursor(), ("", ""));
+
+        s.insert_str("café 🚀");
+        assert_eq!(s.cursor_char_index(), 6);
+        assert!(s.caret_visible());
+
+        s.move_left();
+        assert_eq!(s.split_at_cursor(), ("café ", "🚀"));
+        assert!(s.delete());
+        assert_eq!(s.text(), "café ");
+
+        s.move_left();
+        assert!(s.backspace());
+        assert_eq!(s.text(), "caf ");
+        s.clear();
+        assert!(s.is_empty());
+        assert_eq!(s.cursor_char_index(), 0);
+    }
+
+    #[test]
+    fn text_control_builds_for_empty_populated_focused_disabled_and_trailing() {
+        let t = HaikuTheme::default();
+        let empty = TextInputState::new("");
+        let filled = TextInputState::new("hello world");
+        for state in [
+            ControlState::NORMAL,
+            ControlState::FOCUSED,
+            ControlState::DISABLED,
+        ] {
+            let _ = renku_text_control_with_state(&t, &empty, "Search...", 12.0, state, None);
+            let _ = renku_text_control_with_state(
+                &t,
+                &filled,
+                "Search...",
+                12.0,
+                state,
+                Some(div()),
+            );
+        }
+        let _ = renku_text_control(&t, &filled, "", 12.0, true, None);
+        let _ = renku_text_control(&t, &empty, "Hint", 12.0, false, None);
+    }
 }

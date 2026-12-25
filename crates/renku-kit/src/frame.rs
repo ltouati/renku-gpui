@@ -238,4 +238,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn vertical_gradient_handles_empty_single_leading_offset_and_clamped_stops() {
+        assert!(haiku_vertical_gradient(&[], 10).is_empty());
+        assert!(haiku_vertical_gradient(&[(0xffffff, 0.0)], 0).is_empty());
+
+        let single_row = haiku_vertical_gradient(&[(0x112233, 0.0), (0x445566, 255.0)], 1);
+        assert_eq!(single_row.len(), 1);
+
+        let single_stop = haiku_vertical_gradient(&[(0xabcdef, 0.0)], 5);
+        assert_eq!(single_stop, vec![0xabcdef; 5]);
+
+        // Non-zero leading stop fills preceding rows with stops[0]
+        let leading = haiku_vertical_gradient(&[(0xff0000, 128.0), (0x0000ff, 255.0)], 10);
+        assert_eq!(leading.len(), 10);
+        assert_eq!(leading[0], 0xff0000);
+        assert_eq!(leading[9], 0x0000ff);
+
+        // Out-of-range offsets (>255 or negative) never panic
+        let clamped = haiku_vertical_gradient(&[(0x000000, -50.0), (0xffffff, 500.0)], 8);
+        assert_eq!(clamped.len(), 8);
+    }
+
+    #[test]
+    fn vertical_gradient_is_monotonic_ascending_and_descending() {
+        let asc = haiku_vertical_gradient(&[(0x101010, 0.0), (0xf0f0f0, 255.0)], 16);
+        for pair in asc.windows(2) {
+            assert!((pair[0] & 0xff) <= (pair[1] & 0xff));
+        }
+        let desc = haiku_vertical_gradient(&[(0xf0f0f0, 0.0), (0x101010, 255.0)], 16);
+        for pair in desc.windows(2) {
+            assert!((pair[0] & 0xff) >= (pair[1] & 0xff));
+        }
+    }
+
+    #[test]
+    fn frame_helpers_build_for_light_and_dark_themes() {
+        let dark = HaikuTheme {
+            panel_bg: 0x2a2a2a,
+            ..Default::default()
+        };
+        let fc = FrameColors::outer_recessed(&dark, true);
+        assert_ne!(fc.top_left, fc.bottom_right);
+        assert_eq!(FrameColors::uniform(0x123456), FrameColors::new(0x123456, 0x123456));
+        let _ = bevel_frame(fc, div());
+        let _ = recessed_outer_frame(&dark, true, div());
+        let _ = haiku_gradient_layer(vec![0x111111, 0x222222]);
+    }
 }

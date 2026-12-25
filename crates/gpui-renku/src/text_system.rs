@@ -544,4 +544,34 @@ mod tests {
         );
         assert_eq!(layout.len, text.len());
     }
+
+    #[test]
+    fn text_system_metrics_advances_font_names_and_empty_line_layout() {
+        let ts = RenkuTextSystem::default();
+        let names = ts.all_font_names();
+        assert!(!names.is_empty());
+        // all_font_names must be sorted and deduplicated
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+        let metrics = ts.font_metrics(fid);
+        assert!(metrics.units_per_em > 0);
+        assert!(metrics.ascent > 0.0);
+
+        let gid = ts.glyph_for_char(fid, 'A').expect("missing 'A'");
+        let bounds = ts.typographic_bounds(fid, gid).unwrap();
+        let adv = ts.advance(fid, gid).unwrap();
+        assert!(bounds.size.width > 0.0 && bounds.size.height > 0.0);
+        assert!(adv.width > 0.0);
+        assert_eq!(ts.recommended_rendering_mode(fid, px(12.0)), TextRenderingMode::Grayscale);
+
+        // Empty string layout produces zero width and empty run
+        let empty = ts.layout_line("", px(12.0), &[FontRun { len: 0, font_id: fid }]);
+        assert_eq!(empty.width, px(0.0));
+        assert_eq!(empty.runs.len(), 1);
+        assert!(empty.runs[0].glyphs.is_empty());
+    }
 }

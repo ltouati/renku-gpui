@@ -70,3 +70,40 @@ impl PlatformDispatcher for RenkuDispatcher {
         thread::spawn(f);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn is_main_thread_distinguishes_creator_and_worker_threads() {
+        let disp = Arc::new(RenkuDispatcher::default());
+        assert!(disp.is_main_thread());
+
+        let disp_bg = Arc::clone(&disp);
+        let worker_saw_main = thread::spawn(move || disp_bg.is_main_thread())
+            .join()
+            .unwrap();
+        assert!(!worker_saw_main);
+    }
+
+    #[test]
+    fn drain_main_thread_returns_zero_when_queue_empty_and_spawn_realtime_runs() {
+        let disp = RenkuDispatcher::new();
+        assert_eq!(disp.drain_main_thread(), 0);
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = Arc::clone(&ran);
+        disp.spawn_realtime(Box::new(move || {
+            ran_bg.store(true, Ordering::Release);
+        }));
+        for _ in 0..100 {
+            if ran.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ran.load(Ordering::Acquire));
+    }
+}

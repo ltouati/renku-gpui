@@ -416,4 +416,41 @@ mod tests {
         assert_eq!(mf.selected_label(), "HiDPI (2x)");
         assert!(!mf.open);
     }
+
+    #[test]
+    fn menu_field_handles_empty_oob_close_and_renders_open_and_disabled() {
+        let mut empty = MenuFieldState::new(vec![]);
+        assert_eq!(empty.selected_label(), "");
+        assert!(!empty.select(0));
+        empty.toggle();
+        assert!(empty.open);
+        empty.close();
+        assert!(!empty.open);
+
+        let mut mf = MenuFieldState::new(vec![
+            MenuItem::action("Light"),
+            MenuItem::Separator,
+            MenuItem::disabled("Dark"),
+        ]);
+        assert!(!mf.select(99));
+        mf.toggle();
+
+        let t = HaikuTheme::default();
+        for state in [
+            ControlState::NORMAL,
+            ControlState::FOCUSED,
+            ControlState::DISABLED,
+        ] {
+            let _ = renku_menu_field_with_state(
+                &t,
+                Some("Theme:"),
+                &mf,
+                180.0,
+                state,
+                |_, _, _| {},
+                |_, _, _, _| {},
+            );
+        }
+        let _ = renku_menu_field(&t, None, &mf, 160.0, |_, _, _| {}, |_, _, _, _| {});
+    }
 }

@@ -194,4 +194,22 @@ mod tests {
         bar.toggle(99);
         assert_eq!(bar.open_menu, None);
     }
+
+    #[test]
+    fn menu_bar_close_oob_hover_and_rendering_open_dropdown() {
+        let mut bar = MenuBarState::new(vec![
+            TopMenu::new("File", vec![MenuItem::action("Open"), MenuItem::Separator]),
+            TopMenu::new("Help", vec![MenuItem::action("About")]),
+        ]);
+        bar.toggle(0);
+        bar.hover_switch(99); // OOB ignored, menu 0 stays open
+        assert_eq!(bar.open_menu, Some(0));
+
+        let t = HaikuTheme::default();
+        let _ = renku_menu_bar(&t, &bar, |_, _, _, _| {}, |_, _, _, _, _| {});
+
+        bar.close();
+        assert_eq!(bar.open_menu, None);
+        let _ = renku_menu_bar(&t, &bar, |_, _, _, _| {}, |_, _, _, _, _| {});
+    }
 }

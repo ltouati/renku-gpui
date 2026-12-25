@@ -242,4 +242,134 @@ mod tests {
             "two distinct glyphs must not overlap at origin"
         );
     }
+
+    #[test]
+    fn atlas_caches_tiles_and_tracks_dirty_uploads_and_invalidation() {
+        let atlas = RenkuAtlas::default();
+        let key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(42),
+            font_size: px(14.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+
+        let mut build_calls = 0usize;
+        let first = atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                build_calls += 1;
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(6),
+                        height: DevicePixels(8),
+                    },
+                    Cow::Owned(vec![0xaa; 48]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let second = atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                build_calls += 1;
+                Ok(None)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(build_calls, 1, "second lookup must hit cache");
+        assert_eq!(first.tile_id, second.tile_id);
+
+        // Dirty upload fires once and resets dirty flag
+        let mut uploads = 0usize;
+        atlas.upload_if_dirty(|buf| {
+            uploads += 1;
+            assert_eq!(buf.len(), (ATLAS_DIM * ATLAS_DIM) as usize);
+        });
+        atlas.upload_if_dirty(|_| uploads += 1);
+        assert_eq!(uploads, 1);
+
+        // Polychrome texture reports 4 BPP and uploads independently
+        let poly_id = AtlasTextureId {
+            index: 1,
+            kind: AtlasTextureKind::Polychrome,
+        };
+        assert_eq!(
+            atlas.texture_bytes(poly_id),
+            (ATLAS_DIM * ATLAS_DIM * 4) as usize
+        );
+        let mut poly_uploads = 0usize;
+        atlas.upload_polychrome_if_dirty(|buf| {
+            poly_uploads += 1;
+            assert_eq!(buf.len(), (ATLAS_DIM * ATLAS_DIM * 4) as usize);
+        });
+        atlas.upload_polychrome_if_dirty(|_| poly_uploads += 1);
+        assert_eq!(poly_uploads, 1);
+
+        // Removal sets glyphs_invalidated once
+        assert!(!atlas.take_glyphs_invalidated());
+        atlas.remove(&key);
+        assert!(atlas.take_glyphs_invalidated());
+        assert!(!atlas.take_glyphs_invalidated());
+    }
+
+    #[test]
+    fn shelf_packer_wraps_rows_and_errors_when_atlas_is_full() {
+        let atlas = RenkuAtlas::new();
+        let make_key = |g: u32| {
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(g),
+                font_size: px(16.0),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            })
+        };
+        // Two 600px-wide tiles force a shelf wrap to a second row
+        let t1 = atlas
+            .get_or_insert_with(make_key(10), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(600),
+                        height: DevicePixels(500),
+                    },
+                    Cow::Owned(vec![1u8; 600 * 500]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let t2 = atlas
+            .get_or_insert_with(make_key(11), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(600),
+                        height: DevicePixels(500),
+                    },
+                    Cow::Owned(vec![1u8; 600 * 500]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(t2.bounds.origin.y.0 > t1.bounds.origin.y.0);
+
+        // Third 500px-tall tile exceeds 1024px height -> clean error
+        let overflow = atlas.get_or_insert_with(make_key(12), &mut || {
+            Ok(Some((
+                Size {
+                    width: DevicePixels(600),
+                    height: DevicePixels(500),
+                },
+                Cow::Owned(vec![1u8; 600 * 500]),
+            )))
+        });
+        assert!(overflow.is_err());
+
+        // remove_where clears matching tiles
+        atlas.remove_where(&mut |k| matches!(k, AtlasKey::Glyph(_)));
+        assert!(atlas.take_glyphs_invalidated());
+    }
 }

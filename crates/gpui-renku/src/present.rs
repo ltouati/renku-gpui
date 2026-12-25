@@ -204,4 +204,59 @@ mod tests {
         );
         assert_eq!(ctrl.active_path(), PresentPath::DirectBitmapFallback);
     }
+
+    #[test]
+    fn zero_or_none_token_clears_active_underlay_and_falls_back_to_bitmap() {
+        let mut ctrl = PresentController::default();
+        assert_eq!(ctrl.active_path(), PresentPath::DirectBitmapFallback);
+
+        let mut sink = MockSink::new(true);
+        let dummy = [0u8; 64];
+        ctrl.present_frame(&mut sink, Some(11), &dummy, 4, 4, 16)
+            .unwrap();
+        assert_eq!(
+            ctrl.active_path(),
+            PresentPath::ZeroCopyUnderlay { scanout_token: 11 }
+        );
+
+        // Passing Some(0) clears active underlay and falls back to bitmap
+        let p = ctrl
+            .present_frame(&mut sink, Some(0), &dummy, 4, 4, 16)
+            .unwrap();
+        assert_eq!(p, PresentPath::DirectBitmapFallback);
+        assert_eq!(sink.underlay_calls.last(), Some(&(0, 0, 0)));
+        assert_eq!(sink.bitmap_calls, 1);
+
+        // Clearing an already-cleared controller is a no-op
+        let calls_before = sink.underlay_calls.len();
+        ctrl.clear_underlay(&mut sink);
+        assert_eq!(sink.underlay_calls.len(), calls_before);
+    }
+
+    #[test]
+    fn propagates_underlay_and_bitmap_sink_errors() {
+        struct FailingSink {
+            fail_underlay: bool,
+        }
+        impl UnderlaySink for FailingSink {
+            fn set_underlay(&mut self, _: u32, _: u32, _: u32) -> Result<bool, String> {
+                if self.fail_underlay {
+                    Err("underlay ipc failed".into())
+                } else {
+                    Ok(false)
+                }
+            }
+            fn present_bgra(&mut self, _: &[u8], _: u32, _: u32, _: u32) -> Result<(), String> {
+                Err("bitmap write failed".into())
+            }
+        }
+
+        let mut ctrl = PresentController::new();
+        let dummy = [0u8; 16];
+        let mut s1 = FailingSink { fail_underlay: true };
+        assert!(ctrl.present_frame(&mut s1, Some(5), &dummy, 2, 2, 8).is_err());
+
+        let mut s2 = FailingSink { fail_underlay: false };
+        assert!(ctrl.present_frame(&mut s2, Some(5), &dummy, 2, 2, 8).is_err());
+    }
 }

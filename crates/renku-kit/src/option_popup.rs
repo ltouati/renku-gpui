@@ -10,8 +10,9 @@ use crate::theme::{ControlState, HaikuTheme};
 use gpui::{Div, MouseDownEvent, Window};
 
 /// Base contract for Haiku `BOptionControl` (`OptionControl.h`).
+/// Object-safe (`dyn OptionControl`).
 pub trait OptionControl: Control {
-    fn add_option(&mut self, name: impl Into<String>, value: i32);
+    fn add_option(&mut self, name: &str, value: i32);
     fn count_options(&self) -> usize;
     fn selected_option(&self) -> Option<(&str, i32)>;
     fn select_option_for(&mut self, value: i32) -> bool;
@@ -78,8 +79,8 @@ impl Control for OptionPopUpState {
         &self.label
     }
 
-    fn set_label(&mut self, label: impl Into<String>) {
-        self.label = label.into();
+    fn set_label(&mut self, label: &str) {
+        self.label = label.to_string();
     }
 
     fn value(&self) -> i32 {
@@ -103,9 +104,9 @@ impl Control for OptionPopUpState {
 }
 
 impl OptionControl for OptionPopUpState {
-    fn add_option(&mut self, name: impl Into<String>, value: i32) {
+    fn add_option(&mut self, name: &str, value: i32) {
         self.options.push(OptionEntry {
-            name: name.into(),
+            name: name.to_string(),
             value,
         });
         if self.selected_index.is_none() {
@@ -182,5 +183,31 @@ mod tests {
         assert!(!op.select_option_for(999));
         op.set_value(150);
         assert_eq!(op.selected_option(), Some(("150%", 150)));
+    }
+
+    #[test]
+    fn option_popup_empty_disable_closes_popup_and_renders() {
+        let mut op = OptionPopUpState::new("");
+        assert_eq!(op.selected_option(), None);
+        assert_eq!(op.value(), 0);
+        assert!(!op.select_index(0));
+
+        op.set_label("Refresh:");
+        assert_eq!(op.label(), "Refresh:");
+        op.add_option("60 Hz", 60);
+        op.add_option("120 Hz", 120);
+        assert!(op.select_index(1));
+        assert!(!op.select_index(99));
+
+        op.toggle();
+        assert!(op.open);
+        op.set_enabled(false);
+        assert!(!op.is_enabled());
+        assert!(!op.open);
+        op.toggle(); // disabled toggle is a no-op
+        assert!(!op.open);
+
+        let t = HaikuTheme::default();
+        let _ = renku_option_popup(&t, &op, 160.0, |_, _, _| {}, |_, _, _, _| {});
     }
 }

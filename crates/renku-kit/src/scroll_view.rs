@@ -114,4 +114,30 @@ mod tests {
         assert_ne!(BorderStyle::NoBorder, BorderStyle::Plain);
         assert_ne!(BorderStyle::Plain, BorderStyle::Fancy);
     }
+
+    #[test]
+    fn scroll_view_builds_with_all_border_styles_and_scrollbar_combinations() {
+        let t = HaikuTheme::default();
+        let vs = ScrollBarState::with_bounds(40, 10);
+        let hs = ScrollBarState::with_bounds(80, 20);
+        for style in [BorderStyle::NoBorder, BorderStyle::Plain, BorderStyle::Fancy] {
+            for state in [
+                ControlState::NORMAL,
+                ControlState::FOCUSED,
+                ControlState::DISABLED,
+            ] {
+                let _ = renku_scroll_view(&t, style, state, None, None, div());
+                let _ = renku_scroll_view(&t, style, state, Some((&vs, 160.0)), None, div());
+                let _ = renku_scroll_view(&t, style, state, None, Some((&hs, 220.0)), div());
+                let _ = renku_scroll_view(
+                    &t,
+                    style,
+                    state,
+                    Some((&vs, 160.0)),
+                    Some((&hs, 220.0)),
+                    div(),
+                );
+            }
+        }
+    }
 }

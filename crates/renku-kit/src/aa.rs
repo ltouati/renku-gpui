@@ -588,4 +588,77 @@ mod tests {
             assert_eq!(simd_out, scalar_out, "mismatch for count={count}");
         }
     }
+
+    #[test]
+    fn slider_pill_bar_renders_rounded_caps_and_colored_fill_split() {
+        let mut c = AaCanvas::new(40, 6, 0xd8d8d8, 255);
+        let right = [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5];
+        let left = [0xc8c8c8, 0x194b7f, 0x2c86e5, 0x45a0ff, 0x1e5a99, 0xe5e5e5];
+        c.draw_slider_pill_bar(right, Some((left, 20.0)));
+
+        // Left of split (x=10) uses left_rows; right of split (x=30) uses right_rows
+        assert_eq!(c.pixel(10, 2), [0x2c, 0x86, 0xe5, 255]);
+        assert_eq!(c.pixel(30, 2), [0xb6, 0xb6, 0xb6, 255]);
+        // Extreme outer corner pixel (0,0) is outside the rounded pill ellipse
+        assert_eq!(c.pixel(0, 0), [0xd8, 0xd8, 0xd8, 255]);
+        assert_eq!(c.pixel(39, 5), [0xd8, 0xd8, 0xd8, 255]);
+    }
+
+    #[test]
+    fn fill_circle_vertical_gradient_applies_stops_and_clips_outside_radius() {
+        let mut c = AaCanvas::new(20, 20, 0x101010, 255);
+        c.fill_circle_vertical_gradient(10.0, 10.0, 6.0, &[(0xff0000, 0.0), (0x0000ff, 255.0)]);
+        // Top of circle interior is red-dominant, bottom is blue-dominant
+        let top = c.pixel(10, 5);
+        let bot = c.pixel(10, 14);
+        assert!(top[0] > top[2], "expected red-dominant top, got {:?}", top);
+        assert!(bot[2] > bot[0], "expected blue-dominant bottom, got {:?}", bot);
+        // Corner well outside circle remains untouched background
+        assert_eq!(c.pixel(0, 0), [0x10, 0x10, 0x10, 255]);
+        // Non-positive radius is a safe no-op
+        c.fill_circle(10.0, 10.0, -3.0, 0x00ff00);
+        c.fill_circle_vertical_gradient(10.0, 10.0, 0.0, &[(0x00ff00, 0.0)]);
+        assert_eq!(c.pixel(0, 0), [0x10, 0x10, 0x10, 255]);
+    }
+
+    #[test]
+    fn stroke_circle_directional_gradients_from_tl_to_br_and_ignores_invalid_radii() {
+        let mut c = AaCanvas::new(20, 20, 0xd8d8d8, 255);
+        c.stroke_circle_directional(10.0, 10.0, 6.0, 8.0, 0x000000, 0xffffff);
+        let tl = c.pixel(5, 5);
+        let br = c.pixel(14, 14);
+        assert!(tl[0] < br[0], "expected TL darker than BR: tl={:?} br={:?}", tl, br);
+        // Invalid r_outer < r_inner is a no-op
+        let before = c.pixel(10, 10);
+        c.stroke_circle_directional(10.0, 10.0, 8.0, 4.0, 0xff0000, 0x00ff00);
+        assert_eq!(c.pixel(10, 10), before);
+    }
+
+    #[test]
+    fn fill_triangle_matches_cw_and_ccw_winding_and_handles_degenerate() {
+        let mut cw = AaCanvas::new(12, 12, 0x000000, 0);
+        cw.fill_triangle((1.0, 1.0), (11.0, 1.0), (6.0, 11.0), 0x336699);
+        let mut ccw = AaCanvas::new(12, 12, 0x000000, 0);
+        ccw.fill_triangle((1.0, 1.0), (6.0, 11.0), (11.0, 1.0), 0x336699);
+        for y in 0..12 {
+            for x in 0..12 {
+                assert_eq!(cw.pixel(x, y), ccw.pixel(x, y), "winding diff at ({x},{y})");
+            }
+        }
+        // Degenerate collinear triangle never panics
+        let mut deg = AaCanvas::new(8, 8, 0x000000, 0);
+        deg.fill_triangle((1.0, 1.0), (4.0, 4.0), (7.0, 7.0), 0xffffff);
+    }
+
+    #[test]
+    fn stroke_line_handles_zero_length_dot_and_out_of_bounds_endpoints() {
+        let mut c = AaCanvas::new(12, 12, 0xffffff, 255);
+        c.stroke_line(6.0, 6.0, 6.0, 6.0, 3.0, 0x000000);
+        assert_eq!(c.pixel(6, 6), [0, 0, 0, 255]);
+        assert_eq!(c.pixel(0, 0), [255, 255, 255, 255]);
+
+        // Clipped endpoints outside canvas never panic
+        c.stroke_line(-20.0, -20.0, 40.0, 40.0, 2.0, 0xff0000);
+        assert_eq!(c.pixel(0, 0)[0], 255);
+    }
 }

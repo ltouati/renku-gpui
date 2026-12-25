@@ -180,4 +180,17 @@ mod tests {
         assert_eq!(info.version, "0.1.0");
         assert_eq!(info.authors.len(), 1);
     }
+
+    #[test]
+    fn about_window_builds_for_minimal_and_complete_metadata() {
+        let t = HaikuTheme::default();
+        let minimal = AboutInfo::new("Minimal", "1.0");
+        let _ = renku_about_window::<Div, _>(&t, &minimal, None, |_, _, _| {});
+
+        let full = AboutInfo::new("Gallery", "0.2.0")
+            .with_copyright("Copyright 2026")
+            .with_description("Interface Kit showcase")
+            .with_authors(vec!["Alice".into(), "Bob".into()]);
+        let _ = renku_about_window(&t, &full, Some(div()), |_, _, _| {});
+    }
 }

@@ -196,4 +196,26 @@ mod tests {
         cs.set_limits(5.0, 5.0);
         assert_eq!(cs.normalized_value(0), 0.0);
     }
+
+    #[test]
+    fn channel_control_trait_inverted_limits_oob_and_rendering() {
+        let mut cs = ChannelSliderState::new(vec![0.2, 0.8], Orientation::Horizontal);
+        assert_eq!(cs.count_channels(), 2);
+        assert_eq!(cs.channel_value(99), None);
+        assert_eq!(cs.normalized_value(99), 0.0);
+        cs.set_channel_value(99, 0.5); // OOB no-op
+
+        // Inverted limits normalize to (lo, hi) and clamp channels into range
+        cs.set_limits(100.0, 20.0);
+        assert_eq!(cs.limits(), (20.0, 100.0));
+        assert_eq!(cs.channel_value(0), Some(20.0));
+        assert_eq!(cs.normalized_value(0), 0.0);
+
+        let t = HaikuTheme::default();
+        for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+            cs.orientation = orientation;
+            let _ = renku_channel_slider(&t, &cs, 120.0, ControlState::NORMAL);
+            let _ = renku_channel_slider(&t, &cs, 120.0, ControlState::DISABLED);
+        }
+    }
 }

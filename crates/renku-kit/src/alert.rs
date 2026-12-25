@@ -233,4 +233,26 @@ mod tests {
         assert!(!alert.visible);
         assert_eq!(alert.last_result, Some(0));
     }
+
+    #[test]
+    fn alert_empty_buttons_and_all_alert_types_render_cleanly() {
+        let mut empty = AlertState::new(AlertType::Empty, "", "Bare notice", vec![]);
+        assert_eq!(empty.default_button, 0);
+        empty.show();
+        empty.dismiss(2);
+        assert_eq!(empty.last_result, Some(2));
+        assert!(!empty.visible);
+
+        let t = HaikuTheme::default();
+        for kind in [
+            AlertType::Empty,
+            AlertType::Info,
+            AlertType::Idea,
+            AlertType::Warning,
+            AlertType::Stop,
+        ] {
+            let st = AlertState::new(kind, "Title", "Body text", vec!["Cancel".into(), "OK".into()]);
+            let _ = renku_alert_modal(&t, &st, |_, _, _, _| {});
+        }
+    }
 }

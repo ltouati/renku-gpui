@@ -482,3 +482,34 @@ impl PlatformWindow for WindowProxy {
         self.0.is_subpixel_rendering_supported()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_platform_clipboard_displays_and_keyboard_layout() {
+        let plat = RenkuPlatform::new_headless(0); // clamps 0 -> 1
+        assert_eq!(plat.headless_frames, Some(1));
+        assert!(plat.primary_window_state().is_none());
+        assert!(plat.active_window().is_none());
+        assert_eq!(plat.displays().len(), 1);
+        assert!(plat.primary_display().is_some());
+        assert_eq!(plat.window_appearance(), WindowAppearance::Light);
+        assert_eq!(plat.thermal_state(), ThermalState::Nominal);
+        assert!(plat.is_cursor_visible());
+        assert!(!plat.should_auto_hide_scrollbars());
+
+        let kb = plat.keyboard_layout();
+        assert_eq!(kb.id(), "renku.keyboard.us");
+        assert_eq!(kb.name(), "RenkuOS US");
+
+        assert!(plat.read_from_clipboard().is_none());
+        plat.write_to_clipboard(ClipboardItem::new_string("RenkuOS".into()));
+        let got = plat.read_from_clipboard().expect("clipboard item missing");
+        assert_eq!(got.text().as_deref(), Some("RenkuOS"));
+
+        plat.quit();
+        assert!(plat.quit_requested.get());
+    }
+}

@@ -1392,4 +1392,85 @@ mod tests {
         assert!((got[2] - expected.b).abs() < 1e-3);
         assert!((got[3] - expected.a).abs() < 1e-3);
     }
+
+    #[test]
+    fn build_draw_batches_handles_empty_coalescing_and_single_streams() {
+        assert!(build_draw_batches(&[], &[], &[]).is_empty());
+        assert_eq!(
+            build_draw_batches(&[1, 2, 3], &[], &[]),
+            vec![DrawBatch::Quads { start: 0, count: 3 }]
+        );
+        assert_eq!(
+            build_draw_batches(&[], &[4, 5], &[]),
+            vec![DrawBatch::Poly { start: 0, count: 2 }]
+        );
+        assert_eq!(
+            build_draw_batches(&[], &[], &[7, 8, 9]),
+            vec![DrawBatch::Sprites { start: 0, count: 3 }]
+        );
+        // Tie orders: quads <= poly <= sprites deterministic merge
+        assert_eq!(
+            build_draw_batches(&[5, 5], &[5], &[5]),
+            vec![
+                DrawBatch::Quads { start: 0, count: 2 },
+                DrawBatch::Poly { start: 0, count: 1 },
+                DrawBatch::Sprites { start: 0, count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn poly_sprite_to_gpu_rounds_bounds_and_preserves_opacity() {
+        let sprite = PolychromeSprite {
+            order: 3,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 1,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(7),
+                padding: 0,
+                bounds: Bounds {
+                    origin: Point {
+                        x: DevicePixels(10),
+                        y: DevicePixels(20),
+                    },
+                    size: Size {
+                        width: DevicePixels(16),
+                        height: DevicePixels(16),
+                    },
+                },
+            },
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(5.4),
+                    y: ScaledPixels(8.6),
+                },
+                size: Size {
+                    width: ScaledPixels(16.2),
+                    height: ScaledPixels(15.8),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(0.0),
+                        y: ScaledPixels(0.0),
+                    },
+                    size: Size {
+                        width: ScaledPixels(100.0),
+                        height: ScaledPixels(100.0),
+                    },
+                },
+            },
+            corner_radii: Default::default(),
+            grayscale: false.into(),
+            opacity: 0.75,
+        };
+        let gpu = poly_sprite_to_gpu(&sprite);
+        assert_eq!(gpu.bounds, [5.0, 9.0, 16.0, 16.0]);
+        assert_eq!(gpu.uv_bounds, [10.0, 20.0, 16.0, 16.0]);
+        assert_eq!(gpu.color_rgba, [1.0, 1.0, 1.0, 0.75]);
+    }
 }

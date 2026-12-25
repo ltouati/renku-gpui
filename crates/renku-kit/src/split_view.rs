@@ -206,4 +206,18 @@ mod tests {
         s.adjust(-10.0);
         assert!((s.ratio - 0.05).abs() < 1e-5);
     }
+
+    #[test]
+    fn split_view_and_splitter_build_for_both_orientations_and_pressed_states() {
+        let t = HaikuTheme::default();
+        for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+            let mut st = SplitViewState::new(orientation, 0.5);
+            st.set_ratio(0.3);
+            assert!((st.ratio - 0.3).abs() < 1e-5);
+            let _ = renku_split_view(&t, &st, 400.0, 200.0, div(), div());
+            st.pressed = true;
+            let _ = renku_splitter(&t, orientation, 0.0, 7.0, true);
+            let _ = renku_split_view(&t, &st, 4.0, 100.0, div(), div());
+        }
+    }
 }

@@ -341,4 +341,20 @@ mod tests {
         tv.select_prev();
         assert_eq!(tv.selected, 0);
     }
+
+    #[test]
+    fn single_tab_cycles_and_tab_bar_and_view_build_cleanly() {
+        let mut single = TabViewState::new(vec!["Only".into()]);
+        single.select_next();
+        assert_eq!(single.selected, 0);
+        single.select_prev();
+        assert_eq!(single.selected, 0);
+
+        let t = HaikuTheme::default();
+        let _ = renku_tab(&t, "Active", true, |_, _, _| {});
+        let _ = renku_tab(&t, "Inactive", false, |_, _, _| {});
+        let _ = renku_tab_view(&t, &single, |_, _, _, _| {}, div());
+        let empty = TabViewState::new(vec![]);
+        let _ = renku_tab_bar(&t, &empty, |_, _, _, _| {});
+    }
 }

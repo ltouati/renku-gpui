@@ -721,4 +721,33 @@ mod tests {
             assert_eq!(simd_out, scalar_out, "mismatch for width={width}");
         }
     }
+
+    #[test]
+    fn keystroke_translation_modifiers_display_and_short_buffer_safety() {
+        let all_mods = decode_haiku_modifiers(0x01 | 0x02 | 0x04 | 0x40);
+        assert!(all_mods.shift && all_mods.alt && all_mods.control && all_mods.platform);
+        let no_mods = decode_haiku_modifiers(0);
+        assert!(!no_mods.shift && !no_mods.alt && !no_mods.control && !no_mods.platform);
+
+        let m = Modifiers::default();
+        assert_eq!(translate_haiku_keystroke("\x1c", m).key, "left");
+        assert_eq!(translate_haiku_keystroke("\x1d", m).key, "right");
+        assert_eq!(translate_haiku_keystroke("\x7f", m).key, "delete");
+        assert_eq!(translate_haiku_keystroke("\x0d", m).key, "enter");
+        assert_eq!(translate_haiku_keystroke("\x09", m).key, "tab");
+        assert_eq!(translate_haiku_keystroke("\x1b", m).key, "escape");
+        let space = translate_haiku_keystroke(" ", m);
+        assert_eq!(space.key, "space");
+        assert_eq!(space.key_char.as_deref(), Some(" "));
+        assert_eq!(translate_haiku_keystroke("", m).key, "");
+
+        // Zero dims & short buffers never panic
+        assert!(bgra_rows_to_rgb24(&[], 0, 0, 0).is_empty());
+        assert!(bgra_rows_to_rgb24(&[0u8; 8], 10, 4, 40).is_empty());
+
+        let disp = RenkuDisplay::primary();
+        assert_eq!(disp.id(), DisplayId::new(1));
+        assert!(disp.uuid().is_ok());
+        assert!(disp.refresh_interval().is_some());
+    }
 }

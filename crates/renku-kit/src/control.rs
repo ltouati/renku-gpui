@@ -13,9 +13,10 @@ pub const B_CONTROL_ON: i32 = 1;
 pub const B_CONTROL_PARTIALLY_ON: i32 = 2;
 
 /// Base contract shared by interactive Haiku controls (`BControl`).
+/// Object-safe (`dyn Control`) for polymorphic control collections.
 pub trait Control {
     fn label(&self) -> &str;
-    fn set_label(&mut self, label: impl Into<String>);
+    fn set_label(&mut self, label: &str);
     fn value(&self) -> i32;
     fn set_value(&mut self, value: i32);
     fn is_enabled(&self) -> bool;
@@ -67,8 +68,8 @@ impl Control for CheckBoxState {
         &self.label
     }
 
-    fn set_label(&mut self, label: impl Into<String>) {
-        self.label = label.into();
+    fn set_label(&mut self, label: &str) {
+        self.label = label.to_string();
     }
 
     fn value(&self) -> i32 {
@@ -107,5 +108,25 @@ mod tests {
         cb.toggle();
         assert_eq!(cb.value(), B_CONTROL_ON);
         assert!(!cb.control_state().enabled);
+    }
+
+    #[test]
+    fn checkbox_supports_partially_on_label_updates_and_dyn_control() {
+        let mut cb = CheckBoxState::new("Initial", false);
+        cb.set_label("Renamed");
+        cb.set_value(B_CONTROL_PARTIALLY_ON);
+        assert_eq!(cb.label(), "Renamed");
+        assert!(cb.is_checked());
+
+        // Toggling from partially-on transitions to off
+        cb.toggle();
+        assert_eq!(cb.value(), B_CONTROL_OFF);
+        assert!(!cb.is_checked());
+
+        // Verify trait-object (LSP) dispatch
+        let dyn_ctrl: &mut dyn Control = &mut cb;
+        dyn_ctrl.set_value(B_CONTROL_ON);
+        assert_eq!(dyn_ctrl.value(), B_CONTROL_ON);
+        assert!(dyn_ctrl.control_state().enabled);
     }
 }

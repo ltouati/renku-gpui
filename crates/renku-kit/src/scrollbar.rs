@@ -366,4 +366,61 @@ mod tests {
         sb.ensure_visible(18);
         assert_eq!(sb.offset, 14);
     }
+
+    #[test]
+    fn scroll_by_ensure_visible_and_non_scrollable_edge_cases() {
+        let mut sb = ScrollBarState::with_bounds(5, 10);
+        assert!(!sb.is_scrollable());
+        assert_eq!(sb.max_offset(), 0);
+        sb.scroll_by(50);
+        assert_eq!(sb.offset, 0);
+        sb.scroll_by(-50);
+        assert_eq!(sb.offset, 0);
+
+        // Dragging without begin_drag or when non-scrollable returns false
+        assert!(!sb.drag_to(100.0, 200.0));
+        sb.begin_drag(50.0);
+        assert!(!sb.drag_to(100.0, 200.0));
+
+        // Scrollable bounds: scroll_by, ensure_visible up & down, tiny travel_px
+        sb.update_bounds(30, 5);
+        sb.scroll_by(10);
+        assert_eq!(sb.offset, 10);
+        sb.ensure_visible(2);
+        assert_eq!(sb.offset, 2);
+        sb.begin_drag(0.0);
+        assert!(!sb.drag_to(10.0, 0.5)); // travel_px <= 1.0 rejected
+    }
+
+    #[test]
+    fn thumb_geometry_handles_fixed_knob_empty_list_and_tiny_track() {
+        let empty = ScrollBarState::with_bounds(0, 5);
+        let (top, h, travel) = empty.thumb_geometry(100.0, true, 15.0);
+        assert_eq!(top, 0.0);
+        assert!((h - 24.0).abs() < 0.01);
+        assert!((travel - 76.0).abs() < 0.01);
+
+        let sb = ScrollBarState::with_bounds(100, 10);
+        let (_t, fixed_h, _tr) = sb.thumb_geometry(100.0, false, 15.0);
+        assert!((fixed_h - 24.0).abs() < 0.01);
+
+        // Track smaller than min_knob clamps cleanly without negative travel
+        let (t2, h2, tr2) = sb.thumb_geometry(5.0, true, 15.0);
+        assert_eq!(t2, 0.0);
+        assert_eq!(h2, 15.0);
+        assert_eq!(tr2, 0.0);
+    }
+
+    #[test]
+    fn vertical_and_horizontal_scrollbars_build_single_and_double_arrow_modes() {
+        let sb = ScrollBarState::with_bounds(50, 10);
+        for double_arrows in [false, true] {
+            let t = HaikuTheme {
+                double_arrows,
+                ..Default::default()
+            };
+            let _ = renku_vertical_scrollbar(&t, &sb, 200.0, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
+            let _ = renku_horizontal_scrollbar(&t, &sb, 200.0, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
+        }
+    }
 }

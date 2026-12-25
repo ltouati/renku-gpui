@@ -53,4 +53,23 @@ mod tests {
         cv.set_visible(1);
         assert_eq!(cv.visible_index, 1);
     }
+
+    #[test]
+    fn card_view_handles_zero_cards_and_renders_valid_or_oob_index() {
+        let mut empty = CardViewState::new(0);
+        empty.set_visible(5);
+        assert_eq!(empty.visible_index, 0);
+        let _ = renku_card_view(&empty, Vec::<Div>::new());
+
+        let mut st = CardViewState::new(2);
+        st.set_visible(1);
+        let _ = renku_card_view(&st, vec![div(), div()]);
+
+        // Out-of-bounds visible_index relative to shorter cards vec never panics
+        let stale = CardViewState {
+            visible_index: 5,
+            count: 6,
+        };
+        let _ = renku_card_view(&stale, vec![div()]);
+    }
 }

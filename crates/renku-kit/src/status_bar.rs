@@ -236,4 +236,22 @@ mod tests {
         let bar = StatusBarState::new("Idle", 0.0);
         assert_eq!(bar.fraction(), 0.0);
     }
+
+    #[test]
+    fn status_bar_handles_negative_max_trailing_label_and_renders_all_fill_levels() {
+        let neg = StatusBarState::new("Bad", -50.0).with_trailing_label("0%");
+        assert_eq!(neg.max_value, 0.0);
+        assert_eq!(neg.fraction(), 0.0);
+        assert_eq!(neg.trailing_label, "0%");
+
+        let t = HaikuTheme::default();
+        for val in [0.0, 0.1, 50.0, 100.0] {
+            let mut sb = StatusBarState::new("Installing", 100.0).with_trailing_label("OK");
+            sb.set_value(val);
+            let _ = renku_status_bar(&t, &sb, 260.0, None);
+            let _ = renku_status_bar(&t, &sb, 0.0, Some(0x22aa44));
+        }
+        let bare = StatusBarState::new("", 100.0);
+        let _ = renku_status_bar(&t, &bare, 200.0, None);
+    }
 }

@@ -192,4 +192,26 @@ mod tests {
         let d = SpinnerState::decimal(5.0, 10.0, 0.0, -0.5, 1);
         assert_eq!((d.min, d.max, d.value), (0.0, 10.0, 5.0));
     }
+
+    #[test]
+    fn spinner_handles_non_finite_inputs_and_renders_all_states() {
+        let mut s = SpinnerState::decimal(f64::NAN, f64::NEG_INFINITY, f64::INFINITY, f64::NAN, 2);
+        assert!(s.value.is_finite());
+        assert_eq!(s.formatted(), "0.00");
+        s.increment();
+        assert_eq!(s.formatted(), "0.00"); // clamped to [0, 0]
+
+        let mut int_s = SpinnerState::integer(0, 0, 5);
+        int_s.decrement();
+        assert_eq!(int_s.formatted(), "0");
+
+        let t = HaikuTheme::default();
+        for state in [
+            ControlState::NORMAL,
+            ControlState::FOCUSED,
+            ControlState::DISABLED,
+        ] {
+            let _ = renku_spinner(&t, &int_s, 110.0, state, |_, _, _| {}, |_, _, _| {});
+        }
+    }
 }

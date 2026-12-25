@@ -167,4 +167,19 @@ mod tests {
         c.set_channel(0, 0x10);
         assert_eq!(c.to_rgb_u32(), 0x1096ff);
     }
+
+    #[test]
+    fn color_control_updates_all_channels_ignores_oob_and_renders() {
+        let mut c = ColorControlState::new(0, 0, 0);
+        c.set_channel(0, 10);
+        c.set_channel(1, 20);
+        c.set_channel(2, 30);
+        c.set_channel(99, 255); // OOB ignored
+        assert_eq!((c.r, c.g, c.b), (10, 20, 30));
+        assert_eq!(c.to_rgb_u32(), 0x0a141e);
+
+        let t = HaikuTheme::default();
+        let _ = renku_color_control(&t, &c, ControlState::NORMAL);
+        let _ = renku_color_control(&t, &c, ControlState::DISABLED);
+    }
 }

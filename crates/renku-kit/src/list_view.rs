@@ -238,4 +238,35 @@ mod tests {
         multi.select(0, true);
         assert_eq!(multi.selected, vec![2]);
     }
+
+    #[test]
+    fn list_view_handles_empty_oob_navigation_deselect_and_string_item() {
+        let item = StringItem::new("Readme.md");
+        assert_eq!(item.text(), "Readme.md");
+        assert!(item.is_enabled());
+        assert_eq!(item.outline_level(), 0);
+
+        let mut empty = ListViewState::new(vec![], ListSelectionMode::Single, 4);
+        empty.select(0, false);
+        empty.select_next();
+        empty.select_prev();
+        assert!(empty.selected.is_empty());
+
+        let mut lv = ListViewState::new(
+            vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            ListSelectionMode::Single,
+            2,
+        );
+        lv.select(99, false); // OOB ignored
+        assert!(lv.selected.is_empty());
+        lv.select_next(); // selects 0 when empty
+        assert_eq!(lv.selected, vec![0]);
+        lv.select_prev(); // clamps at 0
+        assert_eq!(lv.selected, vec![0]);
+        lv.deselect_all();
+        assert!(lv.selected.is_empty());
+
+        let t = HaikuTheme::default();
+        let _ = renku_list_view(&t, &lv, 200.0, 120.0, ControlState::NORMAL, |_, _, _, _| {});
+    }
 }

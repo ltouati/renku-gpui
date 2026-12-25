@@ -359,3 +359,44 @@ where
                 .child(pop),
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_builds_across_all_styles_and_control_states() {
+        let t = HaikuTheme::default();
+        let styles = [
+            ButtonStyle::Standard,
+            ButtonStyle::Default,
+            ButtonStyle::Primary,
+            ButtonStyle::Compact,
+        ];
+        let states = [
+            ControlState::NORMAL,
+            ControlState::FOCUSED,
+            ControlState::PRESSED,
+            ControlState::DISABLED,
+        ];
+        for style in styles {
+            for state in states {
+                let _ = renku_button_with_state(&t, "OK", style, state, |_, _, _| {});
+            }
+        }
+        let _ = renku_button(&t, "Apply", ButtonStyle::Standard, |_, _, _| {});
+    }
+
+    #[test]
+    fn picture_button_and_split_popup_button_build_across_states() {
+        let t = HaikuTheme::default();
+        for state in [
+            ControlState::NORMAL,
+            ControlState::PRESSED,
+            ControlState::DISABLED,
+        ] {
+            let _ = renku_picture_button(&t, 32.0, 28.0, state, div(), |_, _, _| {});
+            let _ = renku_button_with_popup(&t, "Export", state, |_, _, _| {}, |_, _, _| {});
+        }
+    }
+}

@@ -490,4 +490,56 @@ mod tests {
         assert!(win.present_bgra(&[0u8; 64], 10, 0, 40).is_err());
         assert!(win.present_bgra(&[0u8; 64], u32::MAX / 2, 1, u32::MAX).is_err());
     }
+
+    #[test]
+    fn decodes_all_event_kinds_unknown_kind_and_full_utf8_buffer() {
+        assert_eq!(decode_raw_event(&RawEvent { kind: 0, ..Default::default() }), None);
+        assert_eq!(decode_raw_event(&RawEvent { kind: 1, ..Default::default() }), Some(Event::Quit));
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 3, x: 12.5, y: 34.5, ..Default::default() }),
+            Some(Event::MouseMoved { x: 12.5, y: 34.5 })
+        );
+        // Zero click count clamps to 1
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 4, x: 1.0, y: 2.0, buttons: 1, key_code: 0, ..Default::default() }),
+            Some(Event::MouseDown { x: 1.0, y: 2.0, buttons: 1, click_count: 1 })
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 5, x: 3.0, y: 4.0, ..Default::default() }),
+            Some(Event::MouseUp { x: 3.0, y: 4.0 })
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 6, x: -1.0, y: 2.0, ..Default::default() }),
+            Some(Event::MouseWheel { delta_x: -1.0, delta_y: 2.0 })
+        );
+        // Full 8-byte UTF-8 array with no NUL terminator decodes cleanly
+        let full_utf8 = RawEvent {
+            kind: 7,
+            utf8: *b"12345678",
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_raw_event(&full_utf8),
+            Some(Event::KeyDown { key_code: 0, modifiers: 0, utf8: "12345678".into() })
+        );
+        assert_eq!(decode_raw_event(&RawEvent { kind: 99, ..Default::default() }), None);
+    }
+
+    #[test]
+    fn window_create_validates_dims_and_icon_size_bounds() {
+        let app = App::init("application/x-vnd.RenkuOS-Test").unwrap();
+        assert!(Window::create(&app, "bad", 0, 64, WindowFlags::TITLED).is_err());
+        assert!(Window::create(&app, "bad", 64, 0, WindowFlags::BORDERLESS).is_err());
+
+        let mut win = Window::create(&app, "ok", 4, 4, WindowFlags::FLOATING).unwrap();
+        assert!(win.present_bgra(&[0u8; 64], 4, 4, 16).is_ok());
+        assert_eq!(win.set_3d_overlay(0, 4, 4, 0), Ok(false));
+        assert_eq!(win.poll_event(), None);
+
+        assert_eq!(validated_icon_buf_len(0), None);
+        assert_eq!(validated_icon_buf_len(16), Some(1024));
+        assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE), Some(512 * 512 * 4));
+        assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE + 1), None);
+        assert_eq!(validated_icon_buf_len(32_768), None);
+    }
 }

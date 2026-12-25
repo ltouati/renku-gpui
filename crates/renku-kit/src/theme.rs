@@ -431,4 +431,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn glossy_gradient_samples_all_segments_and_clamps_t() {
+        let base = 0xe8e8e8;
+        let top = glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 0.0);
+        let mid1 = glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 132.0 / 255.0);
+        let mid_seam = glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 134.0 / 255.0);
+        let mid2 = glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 136.0 / 255.0);
+        let bot = glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 1.0);
+        assert_eq!(top, tint_color(base, 0.60));
+        assert_eq!(mid1, tint_color(base, 0.75));
+        assert_eq!(mid2, tint_color(base, 0.90));
+        assert_eq!(bot, tint_color(base, 1.01));
+        assert!((top & 0xff) >= (mid1 & 0xff));
+        assert!((mid1 & 0xff) >= (mid_seam & 0xff));
+        assert!((mid_seam & 0xff) >= (mid2 & 0xff));
+        assert!((mid2 & 0xff) >= (bot & 0xff));
+        // Out-of-range t clamps safely
+        assert_eq!(glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, -2.0), top);
+        assert_eq!(glossy_gradient_color(base, 0.60, 0.75, 0.90, 1.01, 5.0), bot);
+    }
+
+    #[test]
+    fn control_state_presets_and_metrics_extreme_clamping() {
+        assert_eq!(ControlState::default(), ControlState::NORMAL);
+        const {
+            assert!(!ControlState::DISABLED.enabled);
+            assert!(ControlState::FOCUSED.focused && ControlState::FOCUSED.enabled);
+            assert!(ControlState::PRESSED.pressed && ControlState::PRESSED.enabled);
+        }
+
+        let tiny = HaikuTheme {
+            plain_font_size: 6.0,
+            min_knob_size: 4,
+            ..Default::default()
+        }
+        .metrics();
+        assert_eq!(tiny.sub_font, 10.0);
+        assert_eq!(tiny.scrollbar_breadth, 14.0);
+        assert_eq!(tiny.min_knob_size, 15.0);
+        assert_eq!(tiny.list_row_height, 52.0);
+
+        let huge = HaikuTheme {
+            plain_font_size: 36.0,
+            ..Default::default()
+        }
+        .metrics();
+        assert_eq!(huge.scrollbar_breadth, 20.0);
+        assert!(huge.button_height > tiny.button_height);
+    }
+
+    #[test]
+    fn icon_cache_deduplicates_repeated_lookups() {
+        let mut cache = IconCache::default();
+        assert!(cache.is_empty());
+        let p = Path::new("/nonexistent/app");
+        let _ = cache.get_or_load(p, 32);
+        let _ = cache.get_or_load(p, 32);
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.is_empty());
+    }
 }
