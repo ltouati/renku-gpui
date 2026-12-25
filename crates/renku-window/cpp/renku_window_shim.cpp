@@ -94,6 +94,7 @@ public:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
 			B_WILL_DRAW | B_FRAME_EVENTS),
 		fBitmap(nullptr),
+		fHasBitmap(false),
 		fQueue(std::move(queue)),
 		fBorderless(borderless),
 		fDragMode(0)
@@ -104,6 +105,21 @@ public:
 	~RenkuSurfaceView() override
 	{
 		delete fBitmap;
+	}
+
+	bool HasFallbackBitmap() const
+	{
+		return fHasBitmap.load(std::memory_order_acquire);
+	}
+
+	void ReleaseFallbackBitmap()
+	{
+		if (fBitmap != nullptr) {
+			delete fBitmap;
+			fBitmap = nullptr;
+			fHasBitmap.store(false, std::memory_order_release);
+			SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		}
 	}
 
 	status_t PresentBGRA(const uint8_t* pixels, uint32_t width,
@@ -130,8 +146,11 @@ public:
 			if (fBitmap == nullptr || fBitmap->InitCheck() != B_OK) {
 				delete fBitmap;
 				fBitmap = nullptr;
+				fHasBitmap.store(false, std::memory_order_release);
+				SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 				return B_NO_MEMORY;
 			}
+			fHasBitmap.store(true, std::memory_order_release);
 		}
 
 		uint8_t* dst = static_cast<uint8_t*>(fBitmap->Bits());
@@ -159,7 +178,24 @@ public:
 	void Draw(BRect updateRect) override
 	{
 		if (fBitmap != nullptr) {
-			DrawBitmap(fBitmap, updateRect, updateRect);
+			BRect bmpBounds = fBitmap->Bounds();
+			BRect overlap = updateRect & bmpBounds;
+			if (overlap.IsValid())
+				DrawBitmap(fBitmap, overlap, overlap);
+			if (!bmpBounds.Contains(updateRect)) {
+				SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
+				if (updateRect.right > bmpBounds.right) {
+					FillRect(BRect(
+						std::max(updateRect.left, bmpBounds.right + 1.0f),
+						updateRect.top, updateRect.right, updateRect.bottom));
+				}
+				if (updateRect.bottom > bmpBounds.bottom) {
+					FillRect(BRect(updateRect.left,
+						std::max(updateRect.top, bmpBounds.bottom + 1.0f),
+						std::min(updateRect.right, bmpBounds.right),
+						updateRect.bottom));
+				}
+			}
 		} else {
 			SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 			FillRect(updateRect);
@@ -306,6 +342,7 @@ private:
 	}
 
 	BBitmap* fBitmap;
+	std::atomic<bool> fHasBitmap;
 	std::shared_ptr<RenkuEventQueue> fQueue;
 	bool fBorderless;
 	int fDragMode;
@@ -566,6 +603,14 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 		flags, 0.0f, 0.0f, -1.0f, -1.0f, &active);
 	if (st != B_OK)
 		return -1;
+	if (active) {
+		RenkuSurfaceView* view = handle->window->SurfaceView();
+		if (view != nullptr && view->HasFallbackBitmap()
+			&& handle->window->Lock()) {
+			view->ReleaseFallbackBitmap();
+			handle->window->Unlock();
+		}
+	}
 	if (out_active != nullptr)
 		*out_active = active ? 1 : 0;
 	return 0;
