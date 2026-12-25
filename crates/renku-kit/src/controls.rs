@@ -5,9 +5,7 @@
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
-use crate::theme::{
-    B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
-};
+use crate::theme::{B_DARKEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color};
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, div, px, rgb,
@@ -582,8 +580,6 @@ pub fn renku_slider_full(
     let thumb_bot = tint_color(theme.control_bg, if state.enabled { 1.02 } else { 1.00 });
     let thumb_hi = if state.enabled { 0xf8f8f8 } else { 0xe6e6e6 };
     let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xd0d0d0 };
-    let ridge_dark = tint_color(theme.control_bg, if state.enabled { B_DARKEN_2_TINT } else { 1.12 });
-    let ridge_light = tint_color(theme.control_bg, B_LIGHTEN_2_TINT);
     let tick_dark = tint_color(theme.panel_bg, if state.enabled { 1.14 } else { 1.07 });
     let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.80 } else { 0.90 });
 
@@ -699,13 +695,7 @@ pub fn renku_slider_full(
                                                 .relative()
                                                 .border_t_1()
                                                 .border_l_1()
-                                                .border_color(rgb(thumb_hi))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
-                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                                                .border_color(rgb(thumb_hi)),
                                         ),
                                 ),
                         ),
