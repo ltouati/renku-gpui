@@ -5,8 +5,10 @@
 //! body message, and up to 3 action buttons.
 
 use crate::button::{ButtonStyle, renku_button};
-use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
-use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, px, rgb, rgba};
+use crate::theme::{
+    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, load_system_icon, tint_color,
+};
+use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, img, px, rgb, rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertType {
@@ -78,13 +80,16 @@ where
     let border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
     let inner_hi = tint_color(theme.panel_bg, B_LIGHTEN_MAX_TINT);
 
-    let (badge_bg, badge_fg, badge_glyph) = match state.alert_type {
-        AlertType::Empty => (stripe_bg, theme.panel_text, ""),
-        AlertType::Info => (0x336698, 0xffffff, "i"),
-        AlertType::Idea => (0xd9a300, 0x000000, "*"),
-        AlertType::Warning => (0xe6a100, 0x000000, "!"),
-        AlertType::Stop => (0xc83232, 0xffffff, "X"),
+    let icon_name = match state.alert_type {
+        AlertType::Empty => None,
+        AlertType::Info => Some("dialog-information"),
+        AlertType::Idea => Some("dialog-idea"),
+        AlertType::Warning => Some("dialog-warning"),
+        AlertType::Stop => Some("dialog-error"),
     };
+    let icon_sz = (32.0 * (m.plain_font / 12.0).max(1.0)).round() as u32;
+    let icon_f = icon_sz as f32;
+    let native_icon = icon_name.and_then(|name| load_system_icon(name, icon_sz));
 
     let mut btn_row = div()
         .w_full()
@@ -107,29 +112,20 @@ where
         }));
     }
 
+    let stripe_w = (icon_f * 0.85).round().max(36.0);
     let stripe = div()
-        .w(px(36.0))
+        .w(px(stripe_w))
         .bg(rgb(stripe_bg))
-        .pt(px(14.0))
+        .pt(px(12.0))
         .flex()
         .flex_col()
         .items_end()
-        .child(if state.alert_type != AlertType::Empty {
+        .child(if let Some(icon_img) = native_icon {
             div()
-                .mr(px(-14.0))
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(px(14.0))
-                .bg(rgb(badge_bg))
-                .border_1()
-                .border_color(rgb(tint_color(badge_bg, 1.35)))
-                .pb(px(2.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(m.plain_font))
-                .text_color(rgb(badge_fg))
-                .child(badge_glyph)
+                .mr(px(-(icon_f * 0.45).round()))
+                .w(px(icon_f))
+                .h(px(icon_f))
+                .child(img(icon_img).w(px(icon_f)).h(px(icon_f)))
         } else {
             div()
         });
@@ -138,7 +134,7 @@ where
     let mut right_col = div()
         .flex_1()
         .min_w(px(0.0))
-        .pl(px(24.0))
+        .pl(px((icon_f * 0.65).round().max(24.0)))
         .pr(px(m.window_spacing))
         .py(px(m.window_spacing))
         .flex()

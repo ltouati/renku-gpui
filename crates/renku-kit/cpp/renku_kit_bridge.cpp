@@ -11,6 +11,7 @@
 #include <Bitmap.h>
 #include <Entry.h>
 #include <Font.h>
+#include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <Node.h>
 #include <NodeInfo.h>
@@ -125,6 +126,33 @@ renku_kit_load_icon_bgra(const char* path, uint32_t size, uint8_t* out_bgra,
 	}
 	if (st != B_OK)
 		return -5;
+
+	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
+	int32 srcStride = bitmap.BytesPerRow();
+	uint32_t dstStride = size * 4;
+	for (uint32_t y = 0; y < size; ++y) {
+		std::memcpy(out_bgra + y * dstStride, src + y * srcStride, dstStride);
+	}
+	return 0;
+}
+
+extern "C" int32_t
+renku_kit_load_system_icon_bgra(const char* icon_name, uint32_t size,
+	uint8_t* out_bgra, uint32_t out_len)
+{
+	if (icon_name == nullptr || out_bgra == nullptr || size == 0
+		|| out_len < size * size * 4) {
+		return -1;
+	}
+
+	BBitmap bitmap(BRect(0, 0, static_cast<float>(size - 1),
+		static_cast<float>(size - 1)), B_RGBA32);
+	if (bitmap.InitCheck() != B_OK)
+		return -2;
+
+	std::memset(bitmap.Bits(), 0, bitmap.BitsLength());
+	if (BIconUtils::GetSystemIcon(icon_name, &bitmap) != B_OK)
+		return -3;
 
 	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
 	int32 srcStride = bitmap.BytesPerRow();

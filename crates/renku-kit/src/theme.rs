@@ -238,6 +238,12 @@ unsafe extern "C" {
         out_bgra: *mut u8,
         out_len: u32,
     ) -> i32;
+    fn renku_kit_load_system_icon_bgra(
+        icon_name: *const std::os::raw::c_char,
+        size: u32,
+        out_bgra: *mut u8,
+        out_len: u32,
+    ) -> i32;
 }
 
 /// Caches rasterized native Haiku HVIF icons (`Arc<RenderImage>`) by `(path, size)`.
@@ -266,6 +272,53 @@ impl IconCache {
         let loaded = load_native_icon(path, size);
         self.cache.insert(key, loaded.clone());
         loaded
+    }
+}
+
+/// Load and cache a native Haiku system HVIF icon by name (e.g. `"dialog-warning"`,
+/// `"dialog-information"`, `"dialog-idea"`, `"dialog-error"`) via `BIconUtils::GetSystemIcon`.
+pub fn load_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<RenderImage>>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (name.to_string(), size);
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(&key)
+    {
+        return entry.clone();
+    }
+    let loaded = load_native_system_icon(name, size);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, loaded.clone());
+    }
+    loaded
+}
+
+fn load_native_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::ffi::CString;
+        let c_name = CString::new(name.as_bytes()).ok()?;
+        let mut bgra = vec![0u8; (size * size * 4) as usize];
+        let rc = unsafe {
+            renku_kit_load_system_icon_bgra(
+                c_name.as_ptr(),
+                size,
+                bgra.as_mut_ptr(),
+                bgra.len() as u32,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let img = RgbaImage::from_raw(size, size, bgra)?;
+        Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (name, size);
+        None
     }
 }
 
