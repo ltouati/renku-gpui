@@ -6,7 +6,9 @@
 //! `DrawMenuItemBackground`.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
+use crate::theme::{
+    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, lerp_color, tint_color,
+};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
@@ -112,17 +114,35 @@ where
         );
     }
 
+    let surf_top = tint_color(theme.control_bg, 0.70);
+    let surf_bot = tint_color(theme.control_bg, 1.03);
+    let grad = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .children((0..8).map(move |row| {
+            let t = row as f32 / 7.0;
+            div()
+                .w_full()
+                .flex_1()
+                .bg(rgb(lerp_color(surf_top, surf_bot, t)))
+        }));
+
     let button_box = div()
         .w(px(min_width_px))
         .h(px(field_h))
-        .bg(rgb(theme.control_bg))
+        .relative()
+        .overflow_hidden()
         .border_1()
         .border_color(rgb(border))
         .rounded(px(3.0))
         .on_mouse_down(MouseButton::Left, on_toggle)
+        .child(grad)
         .child(
             div()
                 .size_full()
+                .relative()
                 .border_t_1()
                 .border_l_1()
                 .border_color(rgb(inner_hi))

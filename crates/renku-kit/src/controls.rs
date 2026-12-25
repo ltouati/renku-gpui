@@ -5,11 +5,12 @@
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color,
+    B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT,
+    HaikuTheme, lerp_color, tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, div, px, rgb,
+    Styled, Window, div, px, rgb, rgba,
 };
 
 /// Authentic `BSeparatorView` 2px etched hairline divider (dark top, light bottom).
@@ -259,16 +260,81 @@ where
         )
 }
 
-/// Authentic Haiku `BSlider` horizontal bar: thin 5px groove track, compact
-/// rectangular beveled thumb with center notch, and optional bottom hash marks.
+/// Authentic Haiku `BSlider` horizontal bar matching `HaikuControlLook::DrawSliderBar`
+/// and `DrawSliderThumb`: 5-row recessed groove with bottom highlight, 17x14 beveled
+/// gradient thumb with 2px embossed center ridge + drop shadow, and 11 bottom hash marks.
 pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
     let frac = fraction.clamp(0.0, 1.0);
-    let thumb_w = 12.0;
+    let thumb_w = 17.0;
+    let thumb_h = 14.0;
     let fill_w = ((width_px - thumb_w) * frac).round().max(0.0);
     let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
     let track_bg = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
+    let thumb_frame = tint_color(theme.control_bg, 1.62);
+    let thumb_top = tint_color(theme.control_bg, 0.68);
+    let thumb_bot = tint_color(theme.control_bg, 1.04);
     let thumb_hi = tint_color(theme.control_bg, B_LIGHTEN_MAX_TINT);
+    let ridge_dark = tint_color(theme.control_bg, B_DARKEN_2_TINT);
+    let ridge_light = tint_color(theme.control_bg, B_LIGHTEN_2_TINT);
     let tick_col = tint_color(theme.panel_bg, 1.28);
+
+    let left_groove = div()
+        .w(px(fill_w))
+        .h(px(6.0))
+        .rounded_l(px(3.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(div().w_full().h(px(1.0)).bg(rgb(0x000000)))
+        .child(div().w_full().h(px(1.0)).bg(rgb(0x111111)))
+        .child(div().w_full().h(px(1.0)).bg(rgb(0x222222)))
+        .child(div().w_full().h(px(1.0)).bg(rgb(0x333333)))
+        .child(div().w_full().h(px(1.0)).bg(rgb(0x000000)))
+        .child(div().w_full().h(px(1.0)).bg(rgb(0xe5e5e5)));
+
+    let thumb_grad = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .children((0..6).map(move |row| {
+            let t = row as f32 / 5.0;
+            div()
+                .w_full()
+                .flex_1()
+                .bg(rgb(lerp_color(thumb_top, thumb_bot, t)))
+        }));
+
+    let thumb = div()
+        .pb(px(1.0))
+        .pr(px(1.0))
+        .bg(rgba(0x0000003c))
+        .rounded(px(1.0))
+        .child(
+            div()
+                .w(px(thumb_w))
+                .h(px(thumb_h))
+                .relative()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(thumb_frame))
+                .rounded(px(1.0))
+                .child(thumb_grad)
+                .child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(thumb_hi))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
+                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                ),
+        );
 
     let bar = div()
         .w(px(width_px))
@@ -276,35 +342,8 @@ pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .child(
-            div()
-                .w(px(fill_w))
-                .h(px(5.0))
-                .rounded_l(px(2.0))
-                .bg(rgb(0x282828))
-                .border_1()
-                .border_color(rgb(0x181818)),
-        )
-        .child(
-            div()
-                .w(px(thumb_w))
-                .h(px(15.0))
-                .bg(rgb(theme.control_bg))
-                .border_1()
-                .border_color(rgb(border_col))
-                .rounded(px(1.0))
-                .child(
-                    div()
-                        .size_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(thumb_hi))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().w(px(1.0)).h(px(7.0)).bg(rgb(tick_col))),
-                ),
-        )
+        .child(left_groove)
+        .child(thumb)
         .child(
             div()
                 .flex_1()

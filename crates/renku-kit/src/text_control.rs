@@ -49,7 +49,7 @@ impl TextInputState {
     }
 
     pub fn caret_visible(&self) -> bool {
-        (self.last_activity.elapsed().as_millis() / 500) % 2 == 0
+        (self.last_activity.elapsed().as_millis() % 1000) < 650
     }
 
     fn byte_index_of_char(&self, char_idx: usize) -> usize {
@@ -153,10 +153,10 @@ pub fn renku_text_control(
             .overflow_hidden()
             .child(
                 div()
-                    .w(px(1.5))
+                    .w(px(1.0))
                     .h(px(font_size + 2.0))
                     .when(caret_visible, |c| c.bg(rgb(theme.doc_text)))
-                    .mr(px(3.0)),
+                    .mr(px(2.0)),
             )
             .child(
                 div()
@@ -181,7 +181,7 @@ pub fn renku_text_control(
             )
             .child(
                 div()
-                    .w(px(1.5))
+                    .w(px(1.0))
                     .h(px(font_size + 2.0))
                     .when(caret_visible, |c| c.bg(rgb(theme.doc_text)))
                     .mx(px(1.0)),

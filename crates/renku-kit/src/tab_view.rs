@@ -5,7 +5,7 @@
 //! + seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
 //! `DrawActiveTab`, and `DrawInactiveTab`.
 
-use crate::theme::{HaikuTheme, tint_color};
+use crate::theme::{HaikuTheme, lerp_color, tint_color};
 use gpui::{
     Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
     Window, div, px, rgb,
@@ -60,13 +60,30 @@ where
 {
     let m = theme.metrics();
     let frame_border = tint_color(theme.panel_bg, 1.30);
-    let active_bg = theme.panel_bg;
+    let active_top = tint_color(theme.panel_bg, 0.75);
+    let active_bot = theme.panel_bg;
     let active_bevel = tint_color(theme.panel_bg, 0.60);
-    let inactive_bg = tint_color(theme.panel_bg, 1.09);
+    let inactive_top = tint_color(theme.panel_bg, 1.12);
+    let inactive_bot = tint_color(theme.panel_bg, 1.08);
     let inactive_bevel = tint_color(theme.panel_bg, 1.16);
     let tab_h = (m.plain_font + 18.0).ceil();
     let inactive_h = (tab_h - 4.0).max(20.0);
     let tab_pad_x = (m.plain_font * 0.88).round().max(12.0);
+
+    let make_grad = |top_col: u32, bot_col: u32| {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .children((0..8).map(move |row| {
+                let t = row as f32 / 7.0;
+                div()
+                    .w_full()
+                    .flex_1()
+                    .bg(rgb(lerp_color(top_col, bot_col, t)))
+            }))
+    };
 
     // Full-width recessed bar behind all tabs (DrawTabFrame)
     let mut bar = div()
@@ -81,11 +98,13 @@ where
             div()
                 .w(px(m.window_spacing))
                 .h(px(inactive_h))
-                .bg(rgb(inactive_bg))
+                .relative()
+                .overflow_hidden()
                 .border_t_1()
                 .border_l_1()
                 .border_b_1()
-                .border_color(rgb(frame_border)),
+                .border_color(rgb(frame_border))
+                .child(make_grad(inactive_top, inactive_bot)),
         );
 
     for (idx, label) in state.tabs.iter().enumerate() {
@@ -94,8 +113,8 @@ where
         let tab = if active {
             div()
                 .h(px(tab_h))
-                .px(px(tab_pad_x))
-                .bg(rgb(active_bg))
+                .relative()
+                .overflow_hidden()
                 .border_t_1()
                 .border_l_1()
                 .border_r_1()
@@ -105,9 +124,12 @@ where
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cb(idx, ev, window, cx);
                 })
+                .child(make_grad(active_top, active_bot))
                 .child(
                     div()
                         .size_full()
+                        .relative()
+                        .px(px(tab_pad_x))
                         .border_t_1()
                         .border_l_1()
                         .border_color(rgb(active_bevel))
@@ -121,8 +143,8 @@ where
         } else {
             div()
                 .h(px(inactive_h))
-                .px(px(tab_pad_x))
-                .bg(rgb(inactive_bg))
+                .relative()
+                .overflow_hidden()
                 .border_t_1()
                 .border_r_1()
                 .border_b_1()
@@ -130,9 +152,12 @@ where
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cb(idx, ev, window, cx);
                 })
+                .child(make_grad(inactive_top, inactive_bot))
                 .child(
                     div()
                         .size_full()
+                        .relative()
+                        .px(px(tab_pad_x))
                         .border_t_1()
                         .border_color(rgb(inactive_bevel))
                         .flex()
@@ -151,11 +176,13 @@ where
         div()
             .flex_1()
             .h(px(inactive_h))
-            .bg(rgb(inactive_bg))
+            .relative()
+            .overflow_hidden()
             .border_t_1()
             .border_r_1()
             .border_b_1()
-            .border_color(rgb(frame_border)),
+            .border_color(rgb(frame_border))
+            .child(make_grad(inactive_top, inactive_bot)),
     )
 }
 

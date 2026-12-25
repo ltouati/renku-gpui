@@ -245,6 +245,7 @@ public:
 			.Add(fTabView);
 
 		if (initialTab == 0) {
+			primaryBtn->MakeDefault(true);
 			textCtrl->MakeFocus(true);
 			textCtrl->TextView()->Select(19, 19);
 		}
