@@ -6,4 +6,4 @@ license.workspace = true
 description = "Phase 0B.1 headless blade-graphics (GPUI Vulkan renderer) smoke test for RenkuOS"
 
 [dependencies]
-blade-graphics = "0.7"
+blade-graphics = { git = "https://github.com/ltouati/blade", branch = "renku-scanout" }

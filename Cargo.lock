@@ -257,8 +257,7 @@ dependencies = [
 [[package]]
 name = "blade-graphics"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e71cfb73b98eb9f58ee84048aa1bdf4e7497fd20c141b57523499fa066b48fed"
+source = "git+https://github.com/ltouati/blade?branch=renku-scanout#73b1aaccf0b572a28c2d37515997e52dd9d93313"
 dependencies = [
  "ash",
  "ash-window",

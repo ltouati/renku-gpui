@@ -382,6 +382,15 @@ impl gpu::ShaderData for SpriteShaderData {
 }
 
 const MAX_RENDER_DIM: u32 = 8192;
+/// DRM fourcc `'AR24'` (`DRM_FORMAT_ARGB8888`) matching `TextureFormat::Bgra8Unorm`
+/// on little-endian x86_64 for `venus_guestd` Mode-B direct `CmdCopyBufferToImage`.
+#[cfg(not(target_os = "windows"))]
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+
+struct ScanoutSlot {
+    buffer: gpu::Buffer,
+    token: u32,
+}
 
 /// Safe `serde::Serializer` extracting `gpui::Background`'s `pub(crate) solid`
 /// color without `unsafe` pointer casting or layout assumptions across `gpui`
@@ -694,6 +703,9 @@ pub struct RenkuBladeRenderer {
     target_view: gpu::TextureView,
     readback: gpu::Buffer,
     readback_capacity: usize,
+    scanout_slots: Option<[ScanoutSlot; 2]>,
+    scanout_slot_idx: usize,
+    disable_overlay: bool,
     width: u32,
     height: u32,
     bytes_per_row: u32,
@@ -937,8 +949,10 @@ impl RenkuBladeRenderer {
 
         let w = clamp_render_dim(width);
         let h = clamp_render_dim(height);
-        let (target, target_view, readback, bytes_per_row, readback_capacity) =
-            Self::alloc_targets(&context, w, h);
+        let disable_overlay = std::env::var("RENKU_DISABLE_3D_OVERLAY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let (target, target_view, readback, bytes_per_row, readback_capacity, scanout_slots) =
+            Self::alloc_targets(&context, w, h, disable_overlay);
 
         Ok(Self {
             context,
@@ -962,6 +976,9 @@ impl RenkuBladeRenderer {
             target_view,
             readback,
             readback_capacity,
+            scanout_slots,
+            scanout_slot_idx: 0,
+            disable_overlay,
             width: w,
             height: h,
             bytes_per_row,
@@ -994,11 +1011,66 @@ impl RenkuBladeRenderer {
         self.bytes_per_row
     }
 
+    fn alloc_scanout_slots(
+        context: &gpu::Context,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        disable_overlay: bool,
+    ) -> Option<[ScanoutSlot; 2]> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            if disable_overlay || !context.supports_renku_scanout_export() {
+                return None;
+            }
+            let (b0, t0) = context.create_renku_scanout_buffer(
+                "gpui-renku-scanout-0",
+                width,
+                height,
+                bytes_per_row,
+                DRM_FORMAT_ARGB8888,
+            )?;
+            let Some((b1, t1)) = context.create_renku_scanout_buffer(
+                "gpui-renku-scanout-1",
+                width,
+                height,
+                bytes_per_row,
+                DRM_FORMAT_ARGB8888,
+            ) else {
+                context.destroy_buffer(b0);
+                return None;
+            };
+            Some([
+                ScanoutSlot {
+                    buffer: b0,
+                    token: t0,
+                },
+                ScanoutSlot {
+                    buffer: b1,
+                    token: t1,
+                },
+            ])
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (context, width, height, bytes_per_row, disable_overlay);
+            None
+        }
+    }
+
     fn alloc_targets(
         context: &gpu::Context,
         width: u32,
         height: u32,
-    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32, usize) {
+        disable_overlay: bool,
+    ) -> (
+        gpu::Texture,
+        gpu::TextureView,
+        gpu::Buffer,
+        u32,
+        usize,
+        Option<[ScanoutSlot; 2]>,
+    ) {
         let bytes_per_row = align_up(width * 4, 256);
         let readback_capacity = (bytes_per_row as usize).saturating_mul(height as usize);
         let target = context.create_texture(gpu::TextureDesc {
@@ -1030,7 +1102,32 @@ impl RenkuBladeRenderer {
             size: readback_capacity as u64,
             memory: gpu::Memory::Shared,
         });
-        (target, target_view, readback, bytes_per_row, readback_capacity)
+        let scanout_slots =
+            Self::alloc_scanout_slots(context, width, height, bytes_per_row, disable_overlay);
+        (
+            target,
+            target_view,
+            readback,
+            bytes_per_row,
+            readback_capacity,
+            scanout_slots,
+        )
+    }
+
+    fn destroy_scanout_slots(&mut self) {
+        if let Some([s0, s1]) = self.scanout_slots.take() {
+            self.context.destroy_buffer(s0.buffer);
+            self.context.destroy_buffer(s1.buffer);
+        }
+        self.scanout_slot_idx = 0;
+    }
+
+    /// Returns the scanout token of the next ping-pong VRAM slot, if zero-copy
+    /// `AS_SET_3D_OVERLAY` export is active on this device.
+    pub fn next_scanout_token(&self) -> Option<u32> {
+        self.scanout_slots
+            .as_ref()
+            .map(|slots| slots[self.scanout_slot_idx % 2].token)
     }
 
     /// Lifetime-bound read from `self.readback` (cannot outlive `&self` or survive `resize()`).
@@ -1051,21 +1148,78 @@ impl RenkuBladeRenderer {
         if w == self.width && h == self.height {
             return;
         }
+        self.destroy_scanout_slots();
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
-        let (target, target_view, readback, bytes_per_row, readback_capacity) =
-            Self::alloc_targets(&self.context, w, h);
+        let (target, target_view, readback, bytes_per_row, readback_capacity, scanout_slots) =
+            Self::alloc_targets(&self.context, w, h, self.disable_overlay);
         self.target = target;
         self.target_view = target_view;
         self.readback = readback;
         self.readback_capacity = readback_capacity;
+        self.scanout_slots = scanout_slots;
+        self.scanout_slot_idx = 0;
         self.width = w;
         self.height = h;
         self.bytes_per_row = bytes_per_row;
     }
 
     pub fn draw_scene(&mut self, scene: &Scene, atlas: &RenkuAtlas) -> &[u8] {
+        let _ = self.draw_scene_for_present(scene, atlas, false);
+        self.cached_readback_bytes()
+    }
+
+    /// Returns the CPU readback buffer populated by the most recent frame with
+    /// `did_readback == true` (or by [`Self::readback_target`]).
+    pub fn cached_readback_bytes(&self) -> &[u8] {
+        let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
+        self.readback_bytes(total)
+    }
+
+    /// Performs an on-demand GPU->CPU readback of the already-rendered `self.target`
+    /// (used only on rare transition frames where an active underlay is declined,
+    /// e.g. dragging a window partially off-screen).
+    pub fn readback_target(&mut self) -> &[u8] {
+        self.encoder.start();
+        {
+            let mut transfer = self.encoder.transfer("gpui-renku-ondemand-readback");
+            transfer.copy_texture_to_buffer(
+                gpu::TexturePiece {
+                    texture: self.target,
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: [0, 0, 0],
+                },
+                gpu::BufferPiece {
+                    buffer: self.readback,
+                    offset: 0,
+                },
+                self.bytes_per_row,
+                gpu::Extent {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                },
+            );
+        }
+        let sp = self.context.submit(&mut self.encoder);
+        let ok = self.context.wait_for(&sp, 5000);
+        assert!(ok, "GPUI Blade on-demand readback timed out");
+        self.cached_readback_bytes()
+    }
+
+    /// Renders `scene` on the GPU and copies into the next ping-pong VRAM DMA-BUF
+    /// scanout slot (when available). Skips the GPU->CPU readback copy entirely
+    /// when `skip_readback` is `true` and a scanout slot is active.
+    ///
+    /// Returns `(scanout_token, did_readback)`.
+    pub fn draw_scene_for_present(
+        &mut self,
+        scene: &Scene,
+        atlas: &RenkuAtlas,
+        skip_readback: bool,
+    ) -> (Option<u32>, bool) {
         let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
             .quads
             .iter()
@@ -1248,7 +1402,36 @@ impl RenkuBladeRenderer {
                 }
             }
         }
-        {
+        let exported_scanout = if let Some(slots) = self.scanout_slots.as_ref() {
+            let idx = self.scanout_slot_idx % 2;
+            self.scanout_slot_idx ^= 1;
+            let slot = &slots[idx];
+            let mut transfer = self.encoder.transfer("gpui-renku-scanout-copy");
+            transfer.copy_texture_to_buffer(
+                gpu::TexturePiece {
+                    texture: self.target,
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: [0, 0, 0],
+                },
+                gpu::BufferPiece {
+                    buffer: slot.buffer,
+                    offset: 0,
+                },
+                self.bytes_per_row,
+                gpu::Extent {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                },
+            );
+            Some(slot.token)
+        } else {
+            None
+        };
+
+        let do_readback = !skip_readback || exported_scanout.is_none();
+        if do_readback {
             let mut transfer = self.encoder.transfer("gpui-renku-readback");
             transfer.copy_texture_to_buffer(
                 gpu::TexturePiece {
@@ -1273,13 +1456,13 @@ impl RenkuBladeRenderer {
         let ok = self.context.wait_for(&sp, 5000);
         assert!(ok, "GPUI Blade frame wait timed out");
 
-        let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
-        self.readback_bytes(total)
+        (exported_scanout, do_readback)
     }
 }
 
 impl Drop for RenkuBladeRenderer {
     fn drop(&mut self) {
+        self.destroy_scanout_slots();
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);

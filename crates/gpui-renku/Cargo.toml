@@ -7,7 +7,7 @@ description = "RenkuOS Platform backend for GPUI (gpui.rs) over blade-graphics /
 
 [dependencies]
 anyhow = "1.0"
-blade-graphics = "0.7"
+blade-graphics = { git = "https://github.com/ltouati/blade", branch = "renku-scanout" }
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
 futures = "0.3"

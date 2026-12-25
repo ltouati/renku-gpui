@@ -201,7 +201,17 @@ impl RenkuWindow {
             st.scale_factor = clamped;
             let phys_w = (f32::from(st.bounds.size.width) * clamped).round().max(1.0) as u32;
             let phys_h = (f32::from(st.bounds.size.height) * clamped).round().max(1.0) as u32;
-            st.renderer.resize(phys_w, phys_h);
+            let RenkuWindowState {
+                native,
+                present,
+                renderer,
+                ..
+            } = &mut *st;
+            if let Some(native_win) = native.as_mut() {
+                let mut sink = NativeSink(native_win);
+                present.clear_underlay(&mut sink);
+            }
+            renderer.resize(phys_w, phys_h);
             (st.bounds.size, true)
         };
         if changed && let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
@@ -247,7 +257,17 @@ impl RenkuWindow {
                         let s = st.scale_factor;
                         let logical = size(px(width as f32 / s), px(height as f32 / s));
                         st.bounds.size = logical;
-                        st.renderer.resize(width, height);
+                        let RenkuWindowState {
+                            native,
+                            present,
+                            renderer,
+                            ..
+                        } = &mut *st;
+                        if let Some(native_win) = native.as_mut() {
+                            let mut sink = NativeSink(native_win);
+                            present.clear_underlay(&mut sink);
+                        }
+                        renderer.resize(width, height);
                         (logical, s)
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
@@ -563,27 +583,58 @@ impl PlatformWindow for RenkuWindow {
             frames_drawn,
             ..
         } = &mut *st;
-        let pixels = renderer.draw_scene(scene, atlas);
-        if pixels.len() >= 4 {
-            last_corner_bgra.copy_from_slice(&pixels[0..4]);
-            let mid = (h as usize / 2) * (stride as usize) + (w as usize / 2) * 4;
-            if mid + 4 <= pixels.len() {
-                last_center_bgra.copy_from_slice(&pixels[mid..mid + 4]);
-            }
-        }
         *frames_drawn += 1;
         if let Some(native_win) = native.as_mut() {
+            let skip_readback =
+                present.should_skip_readback(renderer.next_scanout_token(), w, h);
+            let (scanout_token, did_readback) =
+                renderer.draw_scene_for_present(scene, atlas, skip_readback);
+            if did_readback {
+                record_sample_pixels(
+                    renderer.cached_readback_bytes(),
+                    w,
+                    h,
+                    stride,
+                    last_corner_bgra,
+                    last_center_bgra,
+                );
+            }
+            let was_zero_copy = matches!(*last_present_path, PresentPath::ZeroCopyUnderlay { .. });
             let mut sink = NativeSink(native_win);
-            if let Ok(path) = present.present_frame(&mut sink, None, pixels, w, h, stride) {
+            if let Ok(path) = present.present_frame_lazy(
+                &mut sink,
+                scanout_token,
+                w,
+                h,
+                stride,
+                || {
+                    if did_readback {
+                        renderer.cached_readback_bytes()
+                    } else {
+                        renderer.readback_target()
+                    }
+                },
+            ) {
+                if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path
+                    && !was_zero_copy
+                {
+                    println!(
+                        "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
+                    );
+                }
                 *last_present_path = path;
             }
-        } else if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
-            let rgb = bgra_rows_to_rgb24(pixels, w, h, stride);
-            let header = format!("P6\n{w} {h}\n255\n");
-            let mut out = Vec::with_capacity(header.len() + rgb.len());
-            out.extend_from_slice(header.as_bytes());
-            out.extend_from_slice(&rgb);
-            let _ = std::fs::write(dump_path, out);
+        } else {
+            let pixels = renderer.draw_scene(scene, atlas);
+            record_sample_pixels(pixels, w, h, stride, last_corner_bgra, last_center_bgra);
+            if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
+                let rgb = bgra_rows_to_rgb24(pixels, w, h, stride);
+                let header = format!("P6\n{w} {h}\n255\n");
+                let mut out = Vec::with_capacity(header.len() + rgb.len());
+                out.extend_from_slice(header.as_bytes());
+                out.extend_from_slice(&rgb);
+                let _ = std::fs::write(dump_path, out);
+            }
         }
     }
 
@@ -616,6 +667,23 @@ impl UnderlaySink for NativeSink<'_> {
         row_stride_bytes: u32,
     ) -> Result<(), String> {
         self.0.present_bgra(pixels, width, height, row_stride_bytes)
+    }
+}
+
+fn record_sample_pixels(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    last_corner_bgra: &mut [u8; 4],
+    last_center_bgra: &mut [u8; 4],
+) {
+    if pixels.len() >= 4 {
+        last_corner_bgra.copy_from_slice(&pixels[0..4]);
+        let mid = (h as usize / 2) * (stride as usize) + (w as usize / 2) * 4;
+        if mid + 4 <= pixels.len() {
+            last_center_bgra.copy_from_slice(&pixels[mid..mid + 4]);
+        }
     }
 }
 

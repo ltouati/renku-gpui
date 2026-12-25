@@ -39,6 +39,7 @@ pub trait UnderlaySink {
 pub struct PresentController {
     active_token: Option<u32>,
     active_size: (u32, u32),
+    underlay_promoted: bool,
 }
 
 impl Default for PresentController {
@@ -52,16 +53,31 @@ impl PresentController {
         Self {
             active_token: None,
             active_size: (0, 0),
+            underlay_promoted: false,
         }
     }
 
     pub fn active_path(&self) -> PresentPath {
-        match self.active_token {
-            Some(token) => PresentPath::ZeroCopyUnderlay {
+        match (self.underlay_promoted, self.active_token) {
+            (true, Some(token)) => PresentPath::ZeroCopyUnderlay {
                 scanout_token: token,
             },
-            None => PresentPath::DirectBitmapFallback,
+            _ => PresentPath::DirectBitmapFallback,
         }
+    }
+
+    /// Returns `true` when the previous frame confirmed hardware underlay
+    /// promotion for this exact geometry and a non-zero scanout token is ready,
+    /// allowing the GPU renderer to skip its CPU readback copy.
+    pub fn should_skip_readback(
+        &self,
+        scanout_token: Option<u32>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.underlay_promoted
+            && scanout_token.is_some_and(|t| t != 0)
+            && self.active_size == (width, height)
     }
 
     pub fn present_frame<S: UnderlaySink>(
@@ -73,32 +89,66 @@ impl PresentController {
         height: u32,
         row_stride_bytes: u32,
     ) -> Result<PresentPath, String> {
+        self.present_frame_lazy(
+            sink,
+            scanout_token,
+            width,
+            height,
+            row_stride_bytes,
+            || fallback_pixels,
+        )
+    }
+
+    /// Presents a rendered frame via `AS_SET_3D_OVERLAY` when a non-zero
+    /// `scanout_token` is supplied, invoking `fallback_pixels` lazily ONLY when
+    /// the compositor has not yet promoted (or has temporarily declined) the
+    /// hardware underlay.
+    ///
+    /// Always pokes `sink.set_underlay()` for every newly rendered frame so
+    /// `app_server`'s `SyncOverlaysOnly()` fast path wakes the display
+    /// accelerant on ping-pong swaps and idle frames without redrawing 2D pixels.
+    pub fn present_frame_lazy<'a, S, F>(
+        &mut self,
+        sink: &mut S,
+        scanout_token: Option<u32>,
+        width: u32,
+        height: u32,
+        row_stride_bytes: u32,
+        fallback_pixels: F,
+    ) -> Result<PresentPath, String>
+    where
+        S: UnderlaySink,
+        F: FnOnce() -> &'a [u8],
+    {
         if let Some(token) = scanout_token.filter(|&t| t != 0) {
-            if self.active_token == Some(token) && self.active_size == (width, height) {
+            let promoted = sink.set_underlay(token, width, height)?;
+            self.active_token = Some(token);
+            self.active_size = (width, height);
+            self.underlay_promoted = promoted;
+            if promoted {
                 return Ok(PresentPath::ZeroCopyUnderlay {
                     scanout_token: token,
                 });
             }
-            if sink.set_underlay(token, width, height)? {
-                self.active_token = Some(token);
-                self.active_size = (width, height);
-                return Ok(PresentPath::ZeroCopyUnderlay {
-                    scanout_token: token,
-                });
-            }
-            self.active_token = None;
-            self.active_size = (0, 0);
-        } else if self.active_token.is_some() {
+            let pixels = fallback_pixels();
+            sink.present_bgra(pixels, width, height, row_stride_bytes)?;
+            return Ok(PresentPath::DirectBitmapFallback);
+        }
+
+        if self.active_token.is_some() {
             let _ = sink.set_underlay(0, 0, 0);
             self.active_token = None;
             self.active_size = (0, 0);
+            self.underlay_promoted = false;
         }
 
-        sink.present_bgra(fallback_pixels, width, height, row_stride_bytes)?;
+        let pixels = fallback_pixels();
+        sink.present_bgra(pixels, width, height, row_stride_bytes)?;
         Ok(PresentPath::DirectBitmapFallback)
     }
 
     pub fn clear_underlay<S: UnderlaySink>(&mut self, sink: &mut S) {
+        self.underlay_promoted = false;
         if self.active_token.take().is_some() {
             self.active_size = (0, 0);
             let _ = sink.set_underlay(0, 0, 0);
@@ -162,13 +212,13 @@ mod tests {
         assert_eq!(sink.bitmap_calls, 0);
         assert_eq!(sink.underlay_calls, vec![(42, 4, 4)]);
 
-        // Second frame with same token & size avoids redundant app_server IPC
+        // Second frame pokes app_server SyncOverlaysOnly() with zero bitmap copies
         let path2 = ctrl
             .present_frame(&mut sink, Some(42), &dummy, 4, 4, 16)
             .unwrap();
         assert_eq!(path2, PresentPath::ZeroCopyUnderlay { scanout_token: 42 });
         assert_eq!(sink.bitmap_calls, 0);
-        assert_eq!(sink.underlay_calls.len(), 1);
+        assert_eq!(sink.underlay_calls.len(), 2);
     }
 
     #[test]
@@ -258,5 +308,125 @@ mod tests {
 
         let mut s2 = FailingSink { fail_underlay: false };
         assert!(ctrl.present_frame(&mut s2, Some(5), &dummy, 2, 2, 8).is_err());
+    }
+
+    #[test]
+    fn promotes_asynchronously_pokes_every_frame_and_skips_readback_when_active() {
+        struct AsyncPromoSink {
+            promote_after: usize,
+            underlay_calls: Vec<(u32, u32, u32)>,
+            bitmap_calls: usize,
+            force_decline: bool,
+        }
+        impl UnderlaySink for AsyncPromoSink {
+            fn set_underlay(
+                &mut self,
+                scanout_token: u32,
+                width: u32,
+                height: u32,
+            ) -> Result<bool, String> {
+                self.underlay_calls.push((scanout_token, width, height));
+                if scanout_token == 0 || self.force_decline {
+                    return Ok(false);
+                }
+                Ok(self.underlay_calls.len() >= self.promote_after)
+            }
+            fn present_bgra(
+                &mut self,
+                _pixels: &[u8],
+                _width: u32,
+                _height: u32,
+                _row_stride_bytes: u32,
+            ) -> Result<(), String> {
+                self.bitmap_calls += 1;
+                Ok(())
+            }
+        }
+
+        let mut ctrl = PresentController::new();
+        let mut sink = AsyncPromoSink {
+            promote_after: 2,
+            underlay_calls: Vec::new(),
+            bitmap_calls: 0,
+            force_decline: false,
+        };
+        let dummy = [0u8; 64];
+        let mut readback_calls = 0usize;
+
+        // Frame 1: not yet promoted -> readback & bitmap fallback, token kept registered
+        assert!(!ctrl.should_skip_readback(Some(101), 4, 4));
+        let p1 = ctrl
+            .present_frame_lazy(&mut sink, Some(101), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p1, PresentPath::DirectBitmapFallback);
+        assert_eq!(readback_calls, 1);
+        assert_eq!(sink.bitmap_calls, 1);
+        assert!(!ctrl.should_skip_readback(Some(102), 4, 4));
+
+        // Frame 2 (ping-pong token 102): Compositor has now promoted -> ZeroCopyUnderlay!
+        let p2 = ctrl
+            .present_frame_lazy(&mut sink, Some(102), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p2, PresentPath::ZeroCopyUnderlay { scanout_token: 102 });
+        assert_eq!(readback_calls, 1);
+        assert_eq!(sink.bitmap_calls, 1);
+
+        // Frame 3 (ping-pong back to 101): skip readback is TRUE, still pokes set_underlay!
+        assert!(ctrl.should_skip_readback(Some(101), 4, 4));
+        let p3 = ctrl
+            .present_frame_lazy(&mut sink, Some(101), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p3, PresentPath::ZeroCopyUnderlay { scanout_token: 101 });
+        assert_eq!(readback_calls, 1);
+        assert_eq!(sink.bitmap_calls, 1);
+        assert_eq!(sink.underlay_calls.len(), 3);
+
+        // Frame 4: same token 101 still pokes set_underlay (zero-wake SyncOverlaysOnly poke)
+        let p4 = ctrl
+            .present_frame_lazy(&mut sink, Some(101), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p4, PresentPath::ZeroCopyUnderlay { scanout_token: 101 });
+        assert_eq!(sink.underlay_calls.len(), 4);
+        assert_eq!(readback_calls, 1);
+
+        // Frame 5: window dragged off-screen -> compositor declines underlay -> on-demand readback!
+        sink.force_decline = true;
+        let p5 = ctrl
+            .present_frame_lazy(&mut sink, Some(102), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p5, PresentPath::DirectBitmapFallback);
+        assert_eq!(readback_calls, 2);
+        assert_eq!(sink.bitmap_calls, 2);
+        assert!(!ctrl.should_skip_readback(Some(101), 4, 4));
+
+        // Frame 6: dragged back on-screen -> seamlessly resumes zero-copy!
+        sink.force_decline = false;
+        let p6 = ctrl
+            .present_frame_lazy(&mut sink, Some(101), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p6, PresentPath::ZeroCopyUnderlay { scanout_token: 101 });
+        assert_eq!(readback_calls, 2);
+        assert!(ctrl.should_skip_readback(Some(102), 4, 4));
+
+        // Resize invalidates should_skip_readback until new size is confirmed
+        assert!(!ctrl.should_skip_readback(Some(201), 8, 8));
     }
 }

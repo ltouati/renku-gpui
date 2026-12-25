@@ -535,7 +535,7 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 		float, float, float, float, bool*);
 
 	static TokenFn sTokenFn = reinterpret_cast<TokenFn>(
-		dlsym(RTLD_DEFAULT, "_renku_window_client_token"));
+		dlsym(RTLD_DEFAULT, "_renku_get_window_token"));
 	static OverlayFn sOverlayFn = reinterpret_cast<OverlayFn>(
 		dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay"));
 
