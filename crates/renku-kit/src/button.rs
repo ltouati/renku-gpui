@@ -130,14 +130,10 @@ where
 
     let grad_rows = (h as usize).saturating_sub(6).max(8);
     let grad_colors = if state.pressed && state.enabled {
-        let mut g = haiku_vertical_gradient(
+        haiku_vertical_gradient(
             &[(tint_color(base, 1.135), 0.0), (tint_color(base, 1.105), 255.0)],
             grad_rows,
-        );
-        if let Some(first) = g.first_mut() {
-            *first = 0xb8b8b8;
-        }
-        g
+        )
     } else {
         haiku_vertical_gradient(
             &[
@@ -155,6 +151,50 @@ where
         ButtonStyle::Compact => 64.0,
         _ => (74.0 * (m.plain_font / 12.0).max(1.0)).round(),
     };
+    let label_el = div()
+        .size_full()
+        .relative()
+        .px(px(pad_x))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(fs))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(fg))
+        .child(label.into());
+
+    let interior = if state.pressed && state.enabled {
+        // Native HaikuControlLook::_DrawButtonBackground (B_ACTIVATED):
+        // 2px top/left recessed shadow (0xb8b8b8), 0px bottom/right bevel,
+        // linear gradient filling the remaining h-6 rows to the bottom/right frame.
+        div()
+            .size_full()
+            .border_t_2()
+            .border_l_2()
+            .border_color(rgb(bevel_top))
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .child(smooth_grad)
+                    .child(label_el),
+            )
+    } else {
+        div()
+            .size_full()
+            .relative()
+            .border_b_1()
+            .border_r_1()
+            .border_color(rgb(bevel_bottom))
+            .child(smooth_grad)
+            .child(
+                label_el
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(rgb(bevel_top)),
+            )
+    };
+
     let mut inner_btn = div()
         .size_full()
         .bg(rgb(surface_bottom))
@@ -168,31 +208,7 @@ where
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(frame_br))
-                .child(
-                    div()
-                        .size_full()
-                        .relative()
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(rgb(bevel_bottom))
-                        .child(smooth_grad)
-                        .child(
-                            div()
-                                .size_full()
-                                .relative()
-                                .px(px(pad_x))
-                                .border_t_1()
-                                .border_l_1()
-                                .border_color(rgb(bevel_top))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(fs))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(rgb(fg))
-                                .child(label.into()),
-                        ),
-                ),
+                .child(interior),
         );
     if state.enabled {
         inner_btn = inner_btn.on_mouse_down(MouseButton::Left, on_click);
