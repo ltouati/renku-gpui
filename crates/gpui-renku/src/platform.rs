@@ -109,6 +109,7 @@ impl Platform for RenkuPlatform {
         let mut frame_idx = 0u32;
 
         loop {
+            let tick_start = Instant::now();
             self.dispatcher.drain_main_thread();
             if self.quit_requested.get() {
                 break;
@@ -154,8 +155,8 @@ impl Platform for RenkuPlatform {
                     }
                     break;
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(16));
+            } else if let Some(rem) = Duration::from_millis(16).checked_sub(tick_start.elapsed()) {
+                std::thread::sleep(rem);
             }
         }
 

@@ -753,6 +753,61 @@ fn align_up(v: u32, align: u32) -> u32 {
     (v + align - 1) & !(align - 1)
 }
 
+/// Defers destruction of previously-presented scanout buffers across window
+/// resizes so `app_server` / KMS can finish scanning out the old underlay
+/// atomically while the new size renders, preventing both flicker and UAF.
+struct ScanoutRetirementQueue<T> {
+    delay_frames: u64,
+    present_seq: u64,
+    pending: Vec<(u64, T)>,
+}
+
+impl<T> ScanoutRetirementQueue<T> {
+    fn new(delay_frames: u64) -> Self {
+        Self {
+            delay_frames: delay_frames.max(1),
+            present_seq: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Returns `Some(item)` immediately when `was_presented == false` (safe to
+    /// destroy right away); otherwise holds `item` until `delay_frames` later.
+    fn retire(&mut self, item: T, was_presented: bool) -> Option<T> {
+        if !was_presented {
+            return Some(item);
+        }
+        let retire_at = self.present_seq.saturating_add(self.delay_frames);
+        self.pending.push((retire_at, item));
+        None
+    }
+
+    /// Advances the presentation counter and returns every retired item whose
+    /// scanout lifetime has elapsed.
+    fn on_presented(&mut self) -> Vec<T> {
+        self.present_seq = self.present_seq.saturating_add(1);
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 <= self.present_seq {
+                ready.push(self.pending.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    fn drain_all(&mut self) -> Vec<T> {
+        self.pending.drain(..).map(|(_, item)| item).collect()
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
 pub struct RenkuBladeRenderer {
     context: gpu::Context,
     quad_pipeline: gpu::RenderPipeline,
@@ -777,6 +832,8 @@ pub struct RenkuBladeRenderer {
     readback_capacity: usize,
     scanout_slots: Option<[ScanoutSlot; 2]>,
     scanout_slot_idx: usize,
+    scanout_slots_presented: bool,
+    retired_scanout_slots: ScanoutRetirementQueue<[ScanoutSlot; 2]>,
     disable_overlay: bool,
     width: u32,
     height: u32,
@@ -1050,6 +1107,8 @@ impl RenkuBladeRenderer {
             readback_capacity,
             scanout_slots,
             scanout_slot_idx: 0,
+            scanout_slots_presented: false,
+            retired_scanout_slots: ScanoutRetirementQueue::new(2),
             disable_overlay,
             width: w,
             height: h,
@@ -1186,12 +1245,28 @@ impl RenkuBladeRenderer {
         )
     }
 
+    fn destroy_slot_pair(&self, [s0, s1]: [ScanoutSlot; 2]) {
+        self.context.destroy_buffer(s0.buffer);
+        self.context.destroy_buffer(s1.buffer);
+    }
+
     fn destroy_scanout_slots(&mut self) {
-        if let Some([s0, s1]) = self.scanout_slots.take() {
-            self.context.destroy_buffer(s0.buffer);
-            self.context.destroy_buffer(s1.buffer);
+        if let Some(pair) = self.scanout_slots.take() {
+            self.destroy_slot_pair(pair);
+        }
+        for pair in self.retired_scanout_slots.drain_all() {
+            self.destroy_slot_pair(pair);
         }
         self.scanout_slot_idx = 0;
+        self.scanout_slots_presented = false;
+    }
+
+    /// Reclaims any retired scanout buffers from previous window sizes once
+    /// `app_server` / KMS has moved on to the newer underlay token.
+    pub fn mark_scanout_presented(&mut self) {
+        for pair in self.retired_scanout_slots.on_presented() {
+            self.destroy_slot_pair(pair);
+        }
     }
 
     /// Returns the scanout token of the next ping-pong VRAM slot, if zero-copy
@@ -1220,7 +1295,13 @@ impl RenkuBladeRenderer {
         if w == self.width && h == self.height {
             return;
         }
-        self.destroy_scanout_slots();
+        if let Some(old_slots) = self.scanout_slots.take()
+            && let Some(immediate) = self
+                .retired_scanout_slots
+                .retire(old_slots, self.scanout_slots_presented)
+        {
+            self.destroy_slot_pair(immediate);
+        }
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
@@ -1232,6 +1313,7 @@ impl RenkuBladeRenderer {
         self.readback_capacity = readback_capacity;
         self.scanout_slots = scanout_slots;
         self.scanout_slot_idx = 0;
+        self.scanout_slots_presented = false;
         self.width = w;
         self.height = h;
         self.bytes_per_row = bytes_per_row;
@@ -1497,6 +1579,7 @@ impl RenkuBladeRenderer {
                     depth: 1,
                 },
             );
+            self.scanout_slots_presented = true;
             Some(slot.token)
         } else {
             None
@@ -1814,5 +1897,31 @@ mod tests {
         );
         let mut tiny_dst = vec![0u8; 8];
         assert_eq!(pack_atlas_subrect_into(&full, 4, rect, &mut tiny_dst), None);
+    }
+
+    #[test]
+    fn scanout_retirement_queue_defers_presented_slots_for_two_frames() {
+        let mut q: ScanoutRetirementQueue<u32> = ScanoutRetirementQueue::new(2);
+        // Unpresented slot is returned immediately for immediate destruction
+        assert_eq!(q.retire(10, false), Some(10));
+        assert_eq!(q.pending_len(), 0);
+
+        // Presented slot is held alive across 2 subsequent presents so KMS/VSync
+        // finishes scanning it out before Vulkan frees the buffer.
+        assert_eq!(q.retire(20, true), None);
+        assert_eq!(q.pending_len(), 1);
+        assert!(q.on_presented().is_empty()); // present_seq = 1
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.on_presented(), vec![20]); // present_seq = 2 -> reclaimed!
+        assert_eq!(q.pending_len(), 0);
+
+        // Multiple staggered resizes reclaim in FIFO order and drain_all frees everything
+        assert_eq!(q.retire(30, true), None);
+        assert!(q.on_presented().is_empty()); // seq = 3
+        assert_eq!(q.retire(40, true), None);
+        assert_eq!(q.on_presented(), vec![30]); // seq = 4 -> 30 reclaimed, 40 still alive
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.drain_all(), vec![40]);
+        assert_eq!(q.pending_len(), 0);
     }
 }

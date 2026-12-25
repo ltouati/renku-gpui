@@ -43,8 +43,14 @@ struct RenkuEventQueue {
 	void Push(const RenkuEvent& ev)
 	{
 		if (lock.Lock()) {
-			if (events.size() < kMaxEventQueueSize)
+			if (!events.empty()
+				&& (ev.kind == RENKU_EVENT_RESIZED
+					|| ev.kind == RENKU_EVENT_MOUSE_MOVED)
+				&& events.back().kind == ev.kind) {
+				events.back() = ev;
+			} else if (events.size() < kMaxEventQueueSize) {
 				events.push_back(ev);
+			}
 			lock.Unlock();
 		}
 	}
@@ -86,13 +92,13 @@ public:
 		std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
-			B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
+			B_WILL_DRAW | B_FRAME_EVENTS),
 		fBitmap(nullptr),
 		fQueue(std::move(queue)),
 		fBorderless(borderless),
 		fDragMode(0)
 	{
-		SetViewColor(B_TRANSPARENT_COLOR);
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 	}
 
 	~RenkuSurfaceView() override
@@ -114,6 +120,8 @@ public:
 		if (fBitmap == nullptr
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerWidth() + 1) != width
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerHeight() + 1) != height) {
+			if (fBitmap == nullptr)
+				SetViewColor(B_TRANSPARENT_COLOR);
 			delete fBitmap;
 			fBitmap = new (std::nothrow) BBitmap(
 				BRect(0, 0, static_cast<float>(width - 1),
@@ -153,7 +161,7 @@ public:
 		if (fBitmap != nullptr) {
 			DrawBitmap(fBitmap, updateRect, updateRect);
 		} else {
-			SetHighColor(51, 102, 152, 255);
+			SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 			FillRect(updateRect);
 		}
 	}
@@ -545,15 +553,17 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 	if (!handle->window->Lock())
 		return -1;
 	int32 winToken = sTokenFn(handle->window);
-	BRect bounds = handle->window->SurfaceView()->Bounds();
 	handle->window->Unlock();
 
 	if (winToken < 0)
 		return -1;
 
+	// Pass an invalid viewFrame (0, 0, -1, -1) so app_server binds the 3D
+	// underlay to the entire live CompositeContentRegion() across resizes
+	// instead of clamping to a stale pre-resize BView::Bounds() rect.
 	bool active = false;
 	status_t st = sOverlayFn(winToken, scanout_token, src_width, src_height,
-		flags, bounds.left, bounds.top, bounds.right, bounds.bottom, &active);
+		flags, 0.0f, 0.0f, -1.0f, -1.0f, &active);
 	if (st != B_OK)
 		return -1;
 	if (out_active != nullptr)

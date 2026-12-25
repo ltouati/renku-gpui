@@ -38,7 +38,6 @@ pub trait UnderlaySink {
 
 pub struct PresentController {
     active_token: Option<u32>,
-    active_size: (u32, u32),
     underlay_promoted: bool,
 }
 
@@ -52,7 +51,6 @@ impl PresentController {
     pub fn new() -> Self {
         Self {
             active_token: None,
-            active_size: (0, 0),
             underlay_promoted: false,
         }
     }
@@ -67,17 +65,17 @@ impl PresentController {
     }
 
     /// Returns `true` when the previous frame confirmed hardware underlay
-    /// promotion for this exact geometry and a non-zero scanout token is ready,
-    /// allowing the GPU renderer to skip its CPU readback copy.
+    /// promotion and a non-zero scanout token is ready, allowing the GPU
+    /// renderer to skip its CPU readback copy (including across resizes;
+    /// `present_frame_lazy` still falls back to on-demand readback if the
+    /// compositor ever declines promotion).
     pub fn should_skip_readback(
         &self,
         scanout_token: Option<u32>,
-        width: u32,
-        height: u32,
+        _width: u32,
+        _height: u32,
     ) -> bool {
-        self.underlay_promoted
-            && scanout_token.is_some_and(|t| t != 0)
-            && self.active_size == (width, height)
+        self.underlay_promoted && scanout_token.is_some_and(|t| t != 0)
     }
 
     pub fn present_frame<S: UnderlaySink>(
@@ -123,7 +121,6 @@ impl PresentController {
         if let Some(token) = scanout_token.filter(|&t| t != 0) {
             let promoted = sink.set_underlay(token, width, height)?;
             self.active_token = Some(token);
-            self.active_size = (width, height);
             self.underlay_promoted = promoted;
             if promoted {
                 return Ok(PresentPath::ZeroCopyUnderlay {
@@ -138,7 +135,6 @@ impl PresentController {
         if self.active_token.is_some() {
             let _ = sink.set_underlay(0, 0, 0);
             self.active_token = None;
-            self.active_size = (0, 0);
             self.underlay_promoted = false;
         }
 
@@ -150,7 +146,6 @@ impl PresentController {
     pub fn clear_underlay<S: UnderlaySink>(&mut self, sink: &mut S) {
         self.underlay_promoted = false;
         if self.active_token.take().is_some() {
-            self.active_size = (0, 0);
             let _ = sink.set_underlay(0, 0, 0);
         }
     }
@@ -426,7 +421,10 @@ mod tests {
         assert_eq!(readback_calls, 2);
         assert!(ctrl.should_skip_readback(Some(102), 4, 4));
 
-        // Resize invalidates should_skip_readback until new size is confirmed
-        assert!(!ctrl.should_skip_readback(Some(201), 8, 8));
+        // Resize while promoted keeps zero-copy readback skipped (lazy fallback
+        // still handles any unexpected promotion decline inside present_frame_lazy).
+        assert!(ctrl.should_skip_readback(Some(201), 8, 8));
+        assert!(!ctrl.should_skip_readback(Some(0), 8, 8));
+        assert!(!ctrl.should_skip_readback(None, 8, 8));
     }
 }

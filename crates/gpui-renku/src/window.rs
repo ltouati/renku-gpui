@@ -201,17 +201,9 @@ impl RenkuWindow {
             st.scale_factor = clamped;
             let phys_w = (f32::from(st.bounds.size.width) * clamped).round().max(1.0) as u32;
             let phys_h = (f32::from(st.bounds.size.height) * clamped).round().max(1.0) as u32;
-            let RenkuWindowState {
-                native,
-                present,
-                renderer,
-                ..
-            } = &mut *st;
-            if let Some(native_win) = native.as_mut() {
-                let mut sink = NativeSink(native_win);
-                present.clear_underlay(&mut sink);
-            }
-            renderer.resize(phys_w, phys_h);
+            // Keep the active hardware underlay live until the next frame swaps
+            // atomically to the new scanout slots (no blank/flash frame).
+            st.renderer.resize(phys_w, phys_h);
             (st.bounds.size, true)
         };
         if changed && let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
@@ -242,6 +234,7 @@ impl RenkuWindow {
             }
         }
 
+        let events = coalesce_window_events(events);
         for ev in events {
             match ev {
                 RenkuEvent::Quit => {
@@ -257,17 +250,10 @@ impl RenkuWindow {
                         let s = st.scale_factor;
                         let logical = size(px(width as f32 / s), px(height as f32 / s));
                         st.bounds.size = logical;
-                        let RenkuWindowState {
-                            native,
-                            present,
-                            renderer,
-                            ..
-                        } = &mut *st;
-                        if let Some(native_win) = native.as_mut() {
-                            let mut sink = NativeSink(native_win);
-                            present.clear_underlay(&mut sink);
-                        }
-                        renderer.resize(width, height);
+                        // Keep the active 3D underlay live across resize so app_server
+                        // hardware-scales it smoothly until the newly rendered scanout
+                        // token swaps in atomically (zero flicker / zero black bars).
+                        st.renderer.resize(width, height);
                         (logical, s)
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
@@ -615,12 +601,13 @@ impl PlatformWindow for RenkuWindow {
                     }
                 },
             ) {
-                if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path
-                    && !was_zero_copy
-                {
-                    println!(
-                        "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
-                    );
+                if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path {
+                    if !was_zero_copy {
+                        println!(
+                            "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
+                        );
+                    }
+                    renderer.mark_scanout_presented();
                 }
                 *last_present_path = path;
             }
@@ -693,6 +680,29 @@ fn appearance_from_dark_flag(is_dark: bool) -> WindowAppearance {
     } else {
         WindowAppearance::Light
     }
+}
+
+/// Collapses stale intermediate `Resized` events (keeping only the latest
+/// dimension in the batch) and merges consecutive `MouseMoved` events while
+/// preserving exact relative ordering of clicks, keys, scrolls, and quit.
+fn coalesce_window_events(events: Vec<RenkuEvent>) -> Vec<RenkuEvent> {
+    let last_resize_idx = events
+        .iter()
+        .rposition(|ev| matches!(ev, RenkuEvent::Resized { .. }));
+    let mut out = Vec::with_capacity(events.len());
+    for (idx, ev) in events.into_iter().enumerate() {
+        if matches!(ev, RenkuEvent::Resized { .. }) && Some(idx) != last_resize_idx {
+            continue;
+        }
+        if matches!(ev, RenkuEvent::MouseMoved { .. })
+            && matches!(out.last(), Some(RenkuEvent::MouseMoved { .. }))
+        {
+            *out.last_mut().unwrap() = ev;
+            continue;
+        }
+        out.push(ev);
+    }
+    out
 }
 
 /// Converts a strided BGRA8 framebuffer to tightly packed RGB24 bytes using
@@ -865,5 +875,59 @@ mod tests {
     fn appearance_maps_system_dark_flag_to_window_appearance() {
         assert_eq!(appearance_from_dark_flag(false), WindowAppearance::Light);
         assert_eq!(appearance_from_dark_flag(true), WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn coalesce_window_events_keeps_latest_resize_and_consecutive_moves() {
+        let input = vec![
+            RenkuEvent::Resized {
+                width: 840,
+                height: 580,
+            },
+            RenkuEvent::MouseMoved { x: 10.0, y: 10.0 },
+            RenkuEvent::MouseMoved { x: 20.0, y: 25.0 },
+            RenkuEvent::Resized {
+                width: 960,
+                height: 640,
+            },
+            RenkuEvent::MouseDown {
+                x: 20.0,
+                y: 25.0,
+                buttons: 1,
+                click_count: 1,
+            },
+            RenkuEvent::Resized {
+                width: 1200,
+                height: 800,
+            },
+            RenkuEvent::MouseMoved { x: 30.0, y: 40.0 },
+            RenkuEvent::MouseMoved { x: 35.0, y: 45.0 },
+        ];
+        let out = coalesce_window_events(input);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(
+            out[0],
+            RenkuEvent::MouseMoved { x, y } if x == 20.0 && y == 25.0
+        ));
+        assert!(matches!(
+            out[1],
+            RenkuEvent::MouseDown {
+                x,
+                y,
+                buttons: 1,
+                click_count: 1
+            } if x == 20.0 && y == 25.0
+        ));
+        assert!(matches!(
+            out[2],
+            RenkuEvent::Resized {
+                width: 1200,
+                height: 800
+            }
+        ));
+        assert!(matches!(
+            out[3],
+            RenkuEvent::MouseMoved { x, y } if x == 35.0 && y == 45.0
+        ));
     }
 }
