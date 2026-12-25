@@ -5,7 +5,8 @@
 //! + seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
 //! `DrawActiveTab`, and `DrawInactiveTab`.
 
-use crate::theme::{HaikuTheme, lerp_color, tint_color};
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
     Window, div, px, rgb,
@@ -66,7 +67,7 @@ where
     let recess_tl = 0xd1d1d1;
     let recess_br = 0xdfdfdf;
     let frame_border = 0x979797;
-    let active_top = 0xe0e0e0;
+    let active_top = 0xe1e1e1;
     let active_bot = 0xd1d1d1;
     let active_bevel_tl = 0xe7e7e7;
     let active_bevel_br = 0xc8c8c8;
@@ -76,22 +77,15 @@ where
     let inactive_h = (tab_h - 4.0).max(20.0);
     let tab_pad_x = (m.plain_font * 0.88).round().max(12.0);
 
-    let make_grad = |top_col: u32, bot_col: u32| {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .children((0..12).map(move |row| {
-                let t = row as f32 / 11.0;
-                div()
-                    .w_full()
-                    .flex_1()
-                    .bg(rgb(lerp_color(top_col, bot_col, t)))
-            }))
+    let make_grad = |top_col: u32, bot_col: u32, rows: usize| {
+        haiku_gradient_layer(haiku_vertical_gradient(
+            &[(top_col, 0.0), (bot_col, 255.0)],
+            rows,
+        ))
     };
 
     if active {
+        let active_rows = (tab_h as usize).saturating_sub(5).max(8);
         div()
             .h(px(tab_h))
             .w_full()
@@ -120,7 +114,7 @@ where
                                     .border_b_1()
                                     .border_r_1()
                                     .border_color(rgb(active_bevel_br))
-                                    .child(make_grad(active_top, active_bot))
+                                    .child(make_grad(active_top, active_bot, active_rows))
                                     .child(
                                         div()
                                             .size_full()
@@ -140,6 +134,7 @@ where
                     ),
             )
     } else {
+        let inactive_rows = (inactive_h as usize).saturating_sub(4).max(8);
         div()
             .h(px(tab_h))
             .w_full()
@@ -168,7 +163,7 @@ where
                                     .overflow_hidden()
                                     .border_1()
                                     .border_color(rgb(frame_border))
-                                    .child(make_grad(inactive_top, inactive_bot))
+                                    .child(make_grad(inactive_top, inactive_bot, inactive_rows))
                                     .child(
                                         div()
                                             .size_full()
@@ -202,18 +197,10 @@ where
     let inactive_h = (tab_h - 4.0).max(20.0);
 
     let make_grad = |top_col: u32, bot_col: u32| {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .children((0..8).map(move |row| {
-                let t = row as f32 / 7.0;
-                div()
-                    .w_full()
-                    .flex_1()
-                    .bg(rgb(lerp_color(top_col, bot_col, t)))
-            }))
+        haiku_gradient_layer(haiku_vertical_gradient(
+            &[(top_col, 0.0), (bot_col, 255.0)],
+            (inactive_h as usize).saturating_sub(2).max(8),
+        ))
     };
 
     // Full-width recessed bar behind all tabs (DrawTabFrame)

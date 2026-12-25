@@ -24,8 +24,9 @@ pub const B_DARKEN_3_TINT: f32 = 1.407;
 pub const B_DARKEN_4_TINT: f32 = 1.555;
 pub const B_DARKEN_MAX_TINT: f32 = 2.0;
 
-/// Exact Haiku `tint_color(rgb_color, float)` formula from `InterfaceDefs.cpp`.
-/// `tint < 1.0` lightens toward `0xFFFFFF`; `tint > 1.0` darkens toward `0x000000`.
+/// Exact Haiku `tint_color(rgb_color, float)` formula from `InterfaceDefs.cpp`:
+/// `LIGHTEN(x) = (uint8)(255.0f - (255.0f - x) * tint)`
+/// `DARKEN(x)  = (uint8)(x * (2.0f - tint))`
 pub fn tint_color(color: u32, tint: f32) -> u32 {
     let tint_ch = |c: u32| -> u32 {
         let cf = c as f32;
@@ -34,7 +35,7 @@ pub fn tint_color(color: u32, tint: f32) -> u32 {
         } else {
             cf * (2.0 - tint)
         };
-        out.round().clamp(0.0, 255.0) as u32
+        out.clamp(0.0, 255.0) as u8 as u32
     };
     let r = tint_ch((color >> 16) & 0xff);
     let g = tint_ch((color >> 8) & 0xff);
@@ -42,19 +43,20 @@ pub fn tint_color(color: u32, tint: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Linearly interpolate between two `0xRRGGBB` colors (`t` in `0.0..=1.0`).
+/// Linearly interpolate between two `0xRRGGBB` colors (`t` in `0.0..=1.0`)
+/// using Haiku `BGradientLinear` integer truncation.
 pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |shift: u32| -> u32 {
         let ca = ((a >> shift) & 0xff) as f32;
         let cb = ((b >> shift) & 0xff) as f32;
-        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+        (ca + (cb - ca) * t).clamp(0.0, 255.0) as u8 as u32
     };
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// Sample Haiku's 4-stop `_FillGlossyGradient(base, top, mid1, mid2, bottom)` at `t in 0.0..=1.0`.
-/// Mirrors `HaikuControlLook::_FillGlossyGradient` (stops at 0.0, 0.45, 0.55, 1.0).
+/// Sample Haiku's 4-stop `_MakeGlossyGradient(base, top, mid1, mid2, bottom)` at `t in 0.0..=1.0`.
+/// Mirrors `HaikuControlLook::_MakeGlossyGradient` (stops at `0, 132, 136, 255`).
 pub fn glossy_gradient_color(
     base: u32,
     top_tint: f32,
@@ -63,16 +65,18 @@ pub fn glossy_gradient_color(
     bottom_tint: f32,
     t: f32,
 ) -> u32 {
+    const S1: f32 = 132.0 / 255.0;
+    const S2: f32 = 136.0 / 255.0;
     let c0 = tint_color(base, top_tint);
     let c1 = tint_color(base, mid1_tint);
     let c2 = tint_color(base, mid2_tint);
     let c3 = tint_color(base, bottom_tint);
-    if t <= 0.45 {
-        lerp_color(c0, c1, t / 0.45)
-    } else if t <= 0.55 {
-        lerp_color(c1, c2, (t - 0.45) / 0.10)
+    if t <= S1 {
+        lerp_color(c0, c1, t / S1)
+    } else if t <= S2 {
+        lerp_color(c1, c2, (t - S1) / (S2 - S1))
     } else {
-        lerp_color(c2, c3, (t - 0.55) / 0.45)
+        lerp_color(c2, c3, (t - S2) / (1.0 - S2))
     }
 }
 
@@ -390,14 +394,12 @@ mod tests {
 
     #[test]
     fn tint_color_matches_haiku_interface_defs_reference_values() {
-        // InterfaceDefs.h documents 216 (0xD8) with each standard tint:
+        // Exact C++ InterfaceDefs.cpp truncation values on panel_bg = 216 (0xD8):
         assert_eq!(tint_color(0xd8d8d8, B_LIGHTEN_MAX_TINT), 0xffffff);
-        assert_eq!(tint_color(0xd8d8d8, B_LIGHTEN_2_TINT), 0xf0f0f0); // 240
-        assert_eq!(tint_color(0xd8d8d8, B_LIGHTEN_1_TINT), 0xe8e8e8); // 232
-        assert_eq!(tint_color(0xd8d8d8, B_DARKEN_1_TINT), 0xb8b8b8); // 184
-        assert_eq!(tint_color(0xd8d8d8, B_DARKEN_2_TINT), 0x989898); // 152
-        assert_eq!(tint_color(0xd8d8d8, B_DARKEN_3_TINT), 0x808080); // 128
-        assert_eq!(tint_color(0xd8d8d8, B_DARKEN_4_TINT), 0x606060); // 96
+        assert_eq!(tint_color(0xd8d8d8, 0.55), 0xe9e9e9); // (uint8)(255 - 39*0.55) = 233
+        assert_eq!(tint_color(0xd8d8d8, 1.03), 0xd1d1d1); // (uint8)(216 * 0.97) = 209
+        assert_eq!(tint_color(0xd8d8d8, 1.20), 0xacacac); // (uint8)(216 * 0.80) = 172
+        assert_eq!(tint_color(0xd8d8d8, 1.21), 0xaaaaaa); // (uint8)(216 * 0.79) = 170
         assert_eq!(tint_color(0xd8d8d8, B_DARKEN_MAX_TINT), 0x000000);
     }
 

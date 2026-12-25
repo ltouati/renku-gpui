@@ -5,7 +5,8 @@
 //! `HaikuControlLook::DrawStatusBar` (`_FillGlossyGradient(0.55, 0.68, 0.76, 0.90)`
 //! and `_FillGradient(0.25, 0.06)`).
 
-use crate::theme::{HaikuTheme, glossy_gradient_color, lerp_color, tint_color};
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::theme::{HaikuTheme, tint_color};
 use gpui::{Div, ParentElement, Styled, div, px, rgb};
 
 /// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(50, 150, 255)`).
@@ -71,9 +72,10 @@ pub fn renku_status_bar(
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
 
     // Exact HaikuControlLook::DrawStatusBar border colors:
-    let outer_tl = tint_color(theme.panel_bg, 1.01);
+    let outer_tl = tint_color(theme.panel_bg, 1.005);
     let outer_br = tint_color(theme.panel_bg, 0.38);
-    let track_border = tint_color(theme.panel_bg, 1.38);
+    let track_tl = tint_color(theme.panel_bg, 1.30);
+    let track_br = tint_color(theme.panel_bg, 1.20);
     let filled_tl_border = tint_color(fill_col, 1.20);
     let filled_br_border = tint_color(fill_col, 1.45);
     let track_top = tint_color(theme.panel_bg, 0.25);
@@ -109,16 +111,19 @@ pub fn renku_status_bar(
     let mut bar_row = div().size_full().overflow_hidden().flex().flex_row();
 
     if filled_w >= 2.0 {
-        let bands = inner_h.max(1);
+        let filled_colors = haiku_vertical_gradient(
+            &[
+                (tint_color(fill_col, 0.55), 0.0),
+                (tint_color(fill_col, 0.68), 132.0),
+                (tint_color(fill_col, 0.76), 136.0),
+                (tint_color(fill_col, 0.90), 255.0),
+            ],
+            inner_h,
+        );
         let filled_grad = div()
             .size_full()
-            .flex()
-            .flex_col()
-            .children((0..bands).map(|row| {
-                let t = row as f32 / (bands.saturating_sub(1).max(1) as f32);
-                let col = glossy_gradient_color(fill_col, 0.55, 0.68, 0.76, 0.90, t);
-                div().w_full().flex_1().bg(rgb(col))
-            }));
+            .relative()
+            .child(haiku_gradient_layer(filled_colors));
 
         bar_row = bar_row.child(
             div()
@@ -139,37 +144,40 @@ pub fn renku_status_bar(
     }
 
     if filled_w < inner_w {
-        let unfilled_bands = 6usize;
+        let unfilled_colors = haiku_vertical_gradient(
+            &[(track_top, 0.0), (track_bot, 255.0)],
+            inner_h,
+        );
         let unfilled_grad = div()
             .size_full()
-            .flex()
-            .flex_col()
-            .children((0..unfilled_bands).map(|row| {
-                let t = row as f32 / ((unfilled_bands - 1) as f32);
-                div()
-                    .w_full()
-                    .flex_1()
-                    .bg(rgb(lerp_color(track_top, track_bot, t)))
-            }));
+            .relative()
+            .child(haiku_gradient_layer(unfilled_colors));
 
-        let mut unfilled = div()
+        let unfilled = div()
             .flex_1()
             .h_full()
             .border_t_1()
-            .border_r_1()
-            .border_b_1()
-            .border_color(rgb(track_border));
-        if filled_w >= 2.0 {
-            unfilled = unfilled.child(
+            .border_color(rgb(track_tl))
+            .child(
                 div()
                     .size_full()
-                    .border_l_1()
-                    .border_color(rgb(edge_shadow))
-                    .child(unfilled_grad),
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(rgb(track_br))
+                    .child(if filled_w >= 2.0 {
+                        div()
+                            .size_full()
+                            .border_l_1()
+                            .border_color(rgb(edge_shadow))
+                            .child(unfilled_grad)
+                    } else {
+                        div()
+                            .size_full()
+                            .border_l_1()
+                            .border_color(rgb(track_tl))
+                            .child(unfilled_grad)
+                    }),
             );
-        } else {
-            unfilled = unfilled.border_l_1().child(unfilled_grad);
-        }
         bar_row = bar_row.child(unfilled);
     }
 

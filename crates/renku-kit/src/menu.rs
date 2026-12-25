@@ -6,9 +6,8 @@
 //! `DrawMenuItemBackground`.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::theme::{
-    B_DARKEN_3_TINT, ControlState, HaikuTheme, glossy_gradient_color, tint_color,
-};
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
@@ -125,7 +124,7 @@ where
         theme.panel_bg
     };
     let recess_br = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 0.62)
+        tint_color(theme.panel_bg, 0.60)
     } else {
         theme.panel_bg
     };
@@ -136,8 +135,8 @@ where
     } else {
         (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
     };
-    let inner_hi = if ctrl_state.enabled { 0xeeeeee } else { 0xdfdfdf };
-    let inner_sh = if ctrl_state.enabled { 0xc6c6c6 } else { 0xcfcfcf };
+    let inner_hi = if ctrl_state.enabled { 0xf5f5f5 } else { 0xdfdfdf };
+    let inner_sh = if ctrl_state.enabled { 0xd7d7d7 } else { 0xcfcfcf };
     let arrow_bg = if ctrl_state.enabled { 0xd2d2d2 } else { 0xd8d8d8 };
     let arrow_col = if ctrl_state.enabled { 0x4d4d4d } else { 0x909090 };
     let text_col = if ctrl_state.enabled {
@@ -162,23 +161,21 @@ where
     }
 
     let (t0, t1, t2, t3) = if ctrl_state.enabled {
-        (0.63, 0.76, 0.94, 1.01)
+        (0.60, 0.75, 0.90, 1.01)
     } else {
-        (0.84, 0.90, 0.96, 1.00)
+        (0.80, 0.875, 0.95, 1.005)
     };
     let base = theme.control_bg;
-    let grad = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .children((0..14).map(move |r| {
-            let t = r as f32 / 13.0;
-            div()
-                .w_full()
-                .flex_1()
-                .bg(rgb(glossy_gradient_color(base, t0, t1, t2, t3, t)))
-        }));
+    let grad_rows = (field_h as usize).saturating_sub(6).max(8);
+    let grad = haiku_gradient_layer(haiku_vertical_gradient(
+        &[
+            (tint_color(base, t0), 0.0),
+            (tint_color(base, t1), 132.0),
+            (tint_color(base, t2), 136.0),
+            (tint_color(base, t3), 255.0),
+        ],
+        grad_rows,
+    ));
 
     let mut inner_box = div()
         .size_full()

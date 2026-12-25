@@ -4,8 +4,9 @@
 //! Authentic Haiku `BMenuBar` matching `HaikuControlLook::DrawMenuBarBackground`
 //! and `DrawMenuItemBackground`.
 
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::menu::{MenuFieldState, MenuItem, renku_popup_menu};
-use crate::theme::{HaikuTheme, lerp_color, tint_color};
+use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
@@ -83,18 +84,11 @@ where
     let grad_bot = tint_color(base, 1.03);
     let bar_h = (m.plain_font + 10.0).ceil();
 
-    let grad = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .children((0..10).map(move |row| {
-            let t = row as f32 / 9.0;
-            div()
-                .w_full()
-                .flex_1()
-                .bg(rgb(lerp_color(grad_top, grad_bot, t)))
-        }));
+    let rows = (bar_h as usize).saturating_sub(2).max(1);
+    let grad = haiku_gradient_layer(haiku_vertical_gradient(
+        &[(grad_top, 0.0), (grad_bot, 255.0)],
+        rows,
+    ));
 
     let mut items_row = div()
         .size_full()

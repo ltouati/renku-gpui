@@ -58,7 +58,7 @@ pub fn renku_splitter(
     };
     let light = tint_color(bg, 0.60);
     let shadow = tint_color(bg, 1.21);
-    let dot_count = ((length_px - 4.0).max(0.0) / 3.0).floor() as usize;
+    let dot_count = (length_px / 3.0).floor() as usize;
 
     match orientation {
         // Horizontal SplitView splits left|right -> vertical splitter bar
@@ -67,7 +67,7 @@ pub fn renku_splitter(
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
+                .justify_start()
                 .children((0..dot_count).map(move |_| {
                     div()
                         .w(px(2.0))
@@ -100,8 +100,9 @@ pub fn renku_splitter(
                 .flex_shrink_0()
                 .bg(rgb(bg))
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
+                .justify_start()
                 .child(dots)
         }
         // Vertical SplitView splits top/bottom -> horizontal splitter bar
@@ -110,7 +111,7 @@ pub fn renku_splitter(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
+                .justify_start()
                 .children((0..dot_count).map(move |_| {
                     div()
                         .w(px(3.0))
@@ -143,8 +144,9 @@ pub fn renku_splitter(
                 .flex_shrink_0()
                 .bg(rgb(bg))
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
+                .justify_start()
                 .child(dots)
         }
     }

@@ -36,7 +36,7 @@ impl FrameColors {
         if enabled {
             Self::new(
                 tint_color(theme.panel_bg, 1.074),
-                tint_color(theme.panel_bg, 0.62),
+                tint_color(theme.panel_bg, 0.60),
             )
         } else {
             Self::uniform(theme.panel_bg)
@@ -67,6 +67,64 @@ pub fn recessed_outer_frame<C: IntoElement>(theme: &HaikuTheme, enabled: bool, i
     bevel_frame(FrameColors::outer_recessed(theme, enabled), inner)
 }
 
+/// Exact port of Haiku `Painter::_MakeGradient` (`Painter.cpp:2254`) for
+/// vertical `BGradientLinear` fills. Stop offsets are in `0.0..=255.0`.
+pub fn haiku_vertical_gradient(stops: &[(u32, f32)], count: usize) -> Vec<u32> {
+    if count == 0 || stops.is_empty() {
+        return Vec::new();
+    }
+    let mut colors = vec![stops[0].0; count];
+    let n = count as i32;
+    let mut index = ((count as f32) * stops[0].1 / 255.0 + 0.5).floor() as i32;
+    if index > n {
+        index = n;
+    }
+    if index > 0 {
+        for c in colors.iter_mut().take(index as usize) {
+            *c = stops[0].0;
+        }
+    }
+    let mut from_col = stops[0].0;
+    for &(to_col, to_off) in stops.iter().skip(1) {
+        let mut offset = (((count - 1) as f32) * to_off / 255.0 + 0.5).floor() as i32;
+        if offset > n - 1 {
+            offset = n - 1;
+        }
+        let dist = offset - index;
+        if dist >= 0 {
+            let start = index.max(0);
+            let stop = offset.min(n - 1);
+            let fr = ((from_col >> 16) & 0xff) as f32;
+            let fg = ((from_col >> 8) & 0xff) as f32;
+            let fb = (from_col & 0xff) as f32;
+            let tr = ((to_col >> 16) & 0xff) as f32;
+            let tg = ((to_col >> 8) & 0xff) as f32;
+            let tb = (to_col & 0xff) as f32;
+            for i in start..=stop {
+                let f = (offset - i) as f32 / (dist + 1) as f32;
+                let t = 1.0 - f;
+                let r = (fr * f + tr * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                let g = (fg * f + tg * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                let b = (fb * f + tb * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                colors[i as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        index = offset + 1;
+        from_col = to_col;
+    }
+    colors
+}
+
+/// Renders an exact 1px-per-row vertical gradient layer from `haiku_vertical_gradient`.
+pub fn haiku_gradient_layer(colors: Vec<u32>) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .children(colors.into_iter().map(|c| div().w_full().flex_1().bg(rgb(c))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +139,14 @@ mod tests {
         let disabled = FrameColors::outer_recessed(&theme, false);
         assert_eq!(disabled.top_left, theme.panel_bg);
         assert_eq!(disabled.bottom_right, theme.panel_bg);
+    }
+
+    #[test]
+    fn vertical_gradient_matches_haiku_painter_make_gradient() {
+        // menubar_normal: 26 rows from tint(216, 0.69)=228 to tint(216, 1.03)=209
+        let g = haiku_vertical_gradient(&[(0xe4e4e4, 0.0), (0xd1d1d1, 255.0)], 26);
+        assert_eq!(g.len(), 26);
+        assert_eq!(g[0], 0xe3e3e3); // 227 (exact Painter.cpp f = 25/26)
+        assert_eq!(g[25], 0xd1d1d1); // 209
     }
 }

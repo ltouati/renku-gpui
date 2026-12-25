@@ -4,6 +4,7 @@
 //! Core Haiku Interface Kit controls (`BSeparatorView`, `BBox`, `BCheckBox`,
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::theme::{
     B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
 };
@@ -315,15 +316,19 @@ where
         theme.panel_bg
     };
     let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.62)
+        tint_color(theme.panel_bg, 0.60)
     } else {
         theme.panel_bg
     };
-    let box_bg = if state.enabled {
-        0xfcfcfc
+    let (box_top, box_bot) = if state.enabled {
+        (0xf9f9f9, 0xffffff)
     } else {
-        0xf0f0f0
+        (0xf0f0f0, 0xf7f7f7)
     };
+    let box_grad = haiku_gradient_layer(haiku_vertical_gradient(
+        &[(box_top, 0.0), (box_bot, 255.0)],
+        (box_sz as usize).saturating_sub(4).max(4),
+    ));
     let box_border_tl = if !state.enabled {
         0xb7b7b7
     } else if state.focused {
@@ -341,7 +346,7 @@ where
     let mark_col = if state.enabled {
         theme.control_mark
     } else {
-        lerp_color(theme.control_mark, 0xf0f0f0, 0.50)
+        lerp_color(theme.control_mark, theme.panel_bg, 0.60)
     };
     let text_col = if state.enabled {
         theme.panel_text
@@ -351,12 +356,33 @@ where
 
     let mut interior = div()
         .size_full()
-        .bg(rgb(box_bg))
-        .flex()
-        .items_center()
-        .justify_center();
+        .relative()
+        .child(box_grad)
+        .child(
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center(),
+        );
     if checked {
-        interior = interior.child(renku_checkmark_x(mark_col));
+        interior = div()
+            .size_full()
+            .relative()
+            .child(haiku_gradient_layer(haiku_vertical_gradient(
+                &[(box_top, 0.0), (box_bot, 255.0)],
+                (box_sz as usize).saturating_sub(4).max(4),
+            )))
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(renku_checkmark_x(mark_col)),
+            );
     }
 
     let box_div = div()
@@ -452,7 +478,7 @@ where
     let dot_col = if state.enabled {
         theme.control_mark
     } else {
-        lerp_color(theme.control_mark, 0xf0f0f0, 0.50)
+        lerp_color(theme.control_mark, theme.panel_bg, 0.60)
     };
     let text_col = if state.enabled {
         theme.panel_text
@@ -547,8 +573,8 @@ pub fn renku_slider_full(
     let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xd0d0d0 };
     let ridge_dark = tint_color(theme.control_bg, if state.enabled { B_DARKEN_2_TINT } else { 1.12 });
     let ridge_light = tint_color(theme.control_bg, B_LIGHTEN_2_TINT);
-    let tick_dark = tint_color(theme.panel_bg, if state.enabled { 1.28 } else { 1.12 });
-    let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.65 } else { 0.88 });
+    let tick_dark = tint_color(theme.panel_bg, if state.enabled { 1.14 } else { 1.07 });
+    let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.80 } else { 0.90 });
 
     // Exact 6-row recessed HaikuControlLook::DrawSliderBar groove (y=4..10)
     let bar_rows: [u32; 6] = if state.enabled {
@@ -556,10 +582,10 @@ pub fn renku_slider_full(
     } else {
         [
             theme.panel_bg,
-            0xa4a4a4,
-            0xcccccc,
-            0xd4d4d4,
-            0xacacac,
+            0x989898,
+            0xc8c8c8,
+            0xd0d0d0,
+            0xa2a2a2,
             theme.panel_bg,
         ]
     };
@@ -578,27 +604,23 @@ pub fn renku_slider_full(
                 .map(|c| div().w_full().h(px(1.0)).bg(rgb(c))),
         );
     if let Some(fc) = fill_color {
-        let fc_top = if state.enabled {
-            tint_color(fc, 0.72)
-        } else {
-            lerp_color(fc, theme.panel_bg, 0.55)
-        };
-        let fc_bot = if state.enabled {
-            fc
-        } else {
-            lerp_color(fc, theme.panel_bg, 0.45)
-        };
+        let fc_top_b = tint_color(fc, 1.50);
+        let fc_top = tint_color(fc, 0.90);
+        let fc_bot = tint_color(fc, 0.80);
+        let fc_bot_b = tint_color(fc, 1.40);
         bar_groove = bar_groove.child(
             div()
                 .absolute()
-                .top(px(2.0))
+                .top(px(1.0))
                 .left(px(1.0))
                 .w(px((thumb_x + thumb_w * 0.5).clamp(0.0, width_px - 2.0)))
-                .h(px(2.0))
+                .h(px(4.0))
                 .flex()
                 .flex_col()
+                .child(div().w_full().h(px(1.0)).bg(rgb(fc_top_b)))
                 .child(div().w_full().h(px(1.0)).bg(rgb(fc_top)))
-                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot))),
+                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot)))
+                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot_b))),
         );
     }
 
@@ -692,10 +714,10 @@ pub fn renku_slider_full(
 
     let hash_row = div()
         .absolute()
-        .top(px(18.0))
+        .top(px(19.0))
         .left(px(5.0))
         .w(px((width_px - 10.0).max(0.0)))
-        .h(px(4.0))
+        .h(px(3.0))
         .flex()
         .flex_row()
         .justify_between()

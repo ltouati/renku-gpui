@@ -6,9 +6,8 @@
 //! disabled states.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::theme::{
-    B_DARKEN_1_TINT, ControlState, HaikuTheme, glossy_gradient_color, tint_color,
-};
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, tint_color};
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, div, px, rgb,
@@ -87,7 +86,7 @@ where
         theme.panel_bg
     };
     let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.62)
+        tint_color(theme.panel_bg, 0.60)
     } else {
         theme.panel_bg
     };
@@ -108,40 +107,49 @@ where
     } else if state.pressed {
         0xb8b8b8
     } else {
-        tint_color(base, 0.25)
+        0xf8f8f8
     };
     let bevel_bottom = if !state.enabled {
         tint_color(base, 1.05)
     } else if state.pressed {
         0xc6c6c6
     } else {
-        tint_color(base, B_DARKEN_1_TINT)
+        0xc6c6c6
     };
 
     let (t0, t1, t2, t3) = if !state.enabled {
-        (0.84, 0.90, 0.96, 1.00)
+        (0.80, 0.875, 0.95, 1.005)
     } else if state.pressed {
-        (1.17, 1.13, 1.12, 1.11)
+        (1.135, 1.12, 1.115, 1.105)
     } else if style == ButtonStyle::Primary {
         (0.82, 0.94, 1.00, 1.06)
     } else {
-        (0.63, 0.76, 0.94, 1.01)
+        (0.60, 0.75, 0.90, 1.01)
     };
     let surface_bottom = tint_color(base, t3);
 
-    let grad_bands = 18usize;
-    let smooth_grad = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .children((0..grad_bands).map(move |row| {
-            let t = row as f32 / ((grad_bands - 1) as f32);
-            div()
-                .w_full()
-                .flex_1()
-                .bg(rgb(glossy_gradient_color(base, t0, t1, t2, t3, t)))
-        }));
+    let grad_rows = (h as usize).saturating_sub(6).max(8);
+    let grad_colors = if state.pressed && state.enabled {
+        let mut g = haiku_vertical_gradient(
+            &[(tint_color(base, 1.135), 0.0), (tint_color(base, 1.105), 255.0)],
+            grad_rows,
+        );
+        if let Some(first) = g.first_mut() {
+            *first = 0xb8b8b8;
+        }
+        g
+    } else {
+        haiku_vertical_gradient(
+            &[
+                (tint_color(base, t0), 0.0),
+                (tint_color(base, t1), 132.0),
+                (tint_color(base, t2), 136.0),
+                (tint_color(base, t3), 255.0),
+            ],
+            grad_rows,
+        )
+    };
+    let smooth_grad = haiku_gradient_layer(grad_colors);
 
     let min_w = match style {
         ButtonStyle::Compact => 64.0,
@@ -260,7 +268,7 @@ where
         theme.panel_bg
     };
     let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.62)
+        tint_color(theme.panel_bg, 0.60)
     } else {
         theme.panel_bg
     };

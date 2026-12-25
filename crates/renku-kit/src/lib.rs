@@ -55,7 +55,9 @@ pub use controls::{
     renku_slider, renku_slider_full, renku_slider_with_state, renku_string_view, renku_tooltip,
 };
 pub use dragger::renku_dragger;
-pub use frame::{FrameColors, bevel_frame, recessed_outer_frame};
+pub use frame::{
+    FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
+};
 pub use layout::{
     Alignment, HAlignment, VAlignment, renku_grid_view, renku_group_view, renku_space_glue,
     renku_space_strut,
