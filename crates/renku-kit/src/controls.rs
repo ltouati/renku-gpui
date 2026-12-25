@@ -4,13 +4,14 @@
 //! Core Haiku Interface Kit controls (`BSeparatorView`, `BBox`, `BCheckBox`,
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
+use crate::aa::{AaCanvas, cached_aa_image};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::theme::{
     B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, div, px, rgb,
+    Styled, Window, div, img, px, rgb,
 };
 
 /// Authentic `BSeparatorView` 2px etched horizontal hairline divider (dark top, light bottom).
@@ -254,33 +255,19 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
         .child(label.into())
 }
 
-/// Pixel-exact 10x10 geometric diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
+/// Pure-Rust 4×4 supersampled antialiased diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
 fn renku_checkmark_x(color: u32) -> Div {
-    let mut grid = div().w(px(10.0)).h(px(10.0)).relative();
-    for i in 0..8 {
-        let a = i as f32;
-        let b = (7 - i) as f32;
-        grid = grid
-            .child(
-                div()
-                    .absolute()
-                    .left(px(a))
-                    .top(px(a))
-                    .w(px(3.0))
-                    .h(px(3.0))
-                    .bg(rgb(color)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(b))
-                    .top(px(a))
-                    .w(px(3.0))
-                    .h(px(3.0))
-                    .bg(rgb(color)),
-            );
-    }
-    grid
+    let key = 0x4348_4b58_0000_0000u64 | (color as u64);
+    let sprite = cached_aa_image(key, || {
+        let mut c = AaCanvas::new(16, 16, 0x000000, 0);
+        c.stroke_line(4.2, 4.2, 11.8, 11.8, 2.55, color);
+        c.stroke_line(11.8, 4.2, 4.2, 11.8, 2.55, color);
+        c
+    });
+    div()
+        .w(px(16.0))
+        .h(px(16.0))
+        .child(img(sprite).w(px(16.0)).h(px(16.0)))
 }
 
 /// Authentic `BCheckBox` with centered pixel-exact `B_CONTROL_MARK_COLOR` cross.
@@ -457,27 +444,18 @@ where
     let m = theme.metrics();
     let label_str: String = label.into();
     let sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
-    let dot_sz = 6.0;
+    let sz_u32 = sz as u32;
     let (ring_top, ring_bot) = if state.enabled {
         (0xf9f9f9, 0xffffff)
     } else {
         (0xf0f0f0, 0xf7f7f7)
     };
-    let ring_grad = haiku_gradient_layer(haiku_vertical_gradient(
-        &[(ring_top, 0.0), (ring_bot, 255.0)],
-        (sz as usize).saturating_sub(4).max(4),
-    ));
-    let ring_recess = if state.enabled {
-        0xcccccc
-    } else {
-        theme.panel_bg
-    };
-    let ring_border = if !state.enabled {
-        0xbcbcbc
+    let (border_tl, border_br) = if !state.enabled {
+        (0xbcbcbc, 0xbcbcbc)
     } else if state.focused {
-        theme.navigation_base
+        (theme.navigation_base, theme.navigation_base)
     } else {
-        0x828282
+        (0x828282, 0x8f8f8f)
     };
     let dot_col = if state.enabled {
         theme.control_mark
@@ -490,40 +468,42 @@ where
         tint_color(theme.panel_bg, 1.38)
     };
 
-    let mut dot_wrap = div()
-        .size_full()
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center();
-    if selected {
-        dot_wrap = dot_wrap.child(
-            div()
-                .w(px(dot_sz))
-                .h(px(dot_sz))
-                .rounded(px(dot_sz / 2.0))
-                .bg(rgb(dot_col)),
+    let key = 0x5241_4449_0000_0000u64
+        ^ ((sz_u32 as u64) << 28)
+        ^ ((selected as u64) << 27)
+        ^ ((state.enabled as u64) << 26)
+        ^ ((state.focused as u64) << 25)
+        ^ (theme.panel_bg as u64)
+        ^ ((dot_col as u64) << 8);
+    let panel_bg = theme.panel_bg;
+    let enabled = state.enabled;
+    let sprite = cached_aa_image(key, move || {
+        let mut c = AaCanvas::new(sz_u32, sz_u32, panel_bg, 255);
+        let center = sz * 0.5;
+        let r_outer = center - 0.05;
+        let r_border_out = center - 1.0;
+        let r_border_in = center - 2.0;
+        if enabled {
+            c.stroke_circle_directional(center, center, r_border_out, r_outer, 0xcccccc, 0xdfdfdf);
+        }
+        c.fill_circle_vertical_gradient(
+            center,
+            center,
+            r_border_in + 0.15,
+            &[(ring_top, 0.0), (ring_bot, 255.0)],
         );
-    }
-
-    let inner_circle = div()
-        .size_full()
-        .relative()
-        .overflow_hidden()
-        .rounded(px((sz - 2.0) / 2.0))
-        .border_1()
-        .border_color(rgb(ring_border))
-        .child(ring_grad)
-        .child(dot_wrap);
+        c.stroke_circle_directional(center, center, r_border_in, r_border_out, border_tl, border_br);
+        if selected {
+            c.fill_circle(center, center, (sz * 0.14).max(2.4), dot_col);
+        }
+        c
+    });
 
     let ring = div()
         .w(px(sz))
         .h(px(sz))
         .flex_shrink_0()
-        .rounded(px(sz / 2.0))
-        .border_1()
-        .border_color(rgb(ring_recess))
-        .child(inner_circle);
+        .child(img(sprite).w(px(sz)).h(px(sz)));
 
     let mut row = div().flex().flex_row().items_center().child(ring);
     if state.enabled {
@@ -774,41 +754,32 @@ pub enum ArrowDirection {
     Right,
 }
 
-/// Pixel-exact geometric triangle matching `HaikuControlLook::DrawArrowShape()`.
-/// Completely font-independent (never renders missing-glyph tofu boxes).
+/// Pure-Rust 4×4 supersampled antialiased triangle matching `HaikuControlLook::DrawArrowShape()`.
 pub fn renku_arrow(direction: ArrowDirection, color: u32) -> Div {
-    match direction {
-        ArrowDirection::Up => div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .children([1.0, 3.0, 5.0, 7.0, 9.0].into_iter().map(|w| {
-                div().w(px(w)).h(px(1.0)).bg(rgb(color))
-            })),
-        ArrowDirection::Down => div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .children([9.0, 7.0, 5.0, 3.0, 1.0].into_iter().map(|w| {
-                div().w(px(w)).h(px(1.0)).bg(rgb(color))
-            })),
-        ArrowDirection::Right => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .children([9.0, 7.0, 5.0, 3.0, 1.0].into_iter().map(|h| {
-                div().w(px(1.0)).h(px(h)).bg(rgb(color))
-            })),
-        ArrowDirection::Left => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .children([1.0, 3.0, 5.0, 7.0, 9.0].into_iter().map(|h| {
-                div().w(px(1.0)).h(px(h)).bg(rgb(color))
-            })),
-    }
+    let dir_id = match direction {
+        ArrowDirection::Up => 0u64,
+        ArrowDirection::Down => 1u64,
+        ArrowDirection::Left => 2u64,
+        ArrowDirection::Right => 3u64,
+    };
+    let (w, h) = match direction {
+        ArrowDirection::Up | ArrowDirection::Down => (9u32, 5u32),
+        ArrowDirection::Left | ArrowDirection::Right => (5u32, 9u32),
+    };
+    let key = 0x4152_5257_0000_0000u64 | (dir_id << 24) | (color as u64);
+    let sprite = cached_aa_image(key, move || {
+        let mut c = AaCanvas::new(w, h, 0x000000, 0);
+        match direction {
+            ArrowDirection::Up => c.fill_triangle((4.5, 0.3), (0.3, 4.7), (8.7, 4.7), color),
+            ArrowDirection::Down => c.fill_triangle((0.3, 0.3), (8.7, 0.3), (4.5, 4.7), color),
+            ArrowDirection::Left => c.fill_triangle((0.3, 4.5), (4.7, 0.3), (4.7, 8.7), color),
+            ArrowDirection::Right => c.fill_triangle((0.3, 0.3), (4.7, 4.5), (0.3, 8.7), color),
+        }
+        c
+    });
+    div()
+        .w(px(w as f32))
+        .h(px(h as f32))
+        .flex_shrink_0()
+        .child(img(sprite).w(px(w as f32)).h(px(h as f32)))
 }

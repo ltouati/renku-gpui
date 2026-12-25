@@ -1,0 +1,305 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure-Rust 4×4 supersampled anti-aliasing canvas (`AaCanvas`) for smooth
+//! non-axis-aligned Haiku Interface Kit primitives (diagonal `BCheckBox` X,
+//! concentric `BRadioButton` rings & dot, and `DrawArrowShape` triangles).
+//!
+//! Renders to a cached `gpui::RenderImage` (BGRA) displayed via GPUI's native
+//! Blade GPU polychrome sprite pipeline — 100% pure Rust, zero C++ dependencies.
+
+use crate::frame::haiku_vertical_gradient;
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
+use smallvec::smallvec;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const SS: usize = 4; // 4x4 = 16 subpixel samples per pixel
+
+/// Lightweight pure-Rust 2D software canvas with 4×4 supersampled antialiasing.
+#[derive(Debug, Clone)]
+pub struct AaCanvas {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied-free straight RGBA (`[r, g, b, a]`) per pixel.
+    pixels: Vec<[u8; 4]>,
+}
+
+impl AaCanvas {
+    pub fn new(width: u32, height: u32, fill_rgb: u32, alpha: u8) -> Self {
+        let px = [
+            ((fill_rgb >> 16) & 0xff) as u8,
+            ((fill_rgb >> 8) & 0xff) as u8,
+            (fill_rgb & 0xff) as u8,
+            alpha,
+        ];
+        Self {
+            width,
+            height,
+            pixels: vec![px; (width * height) as usize],
+        }
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: u32, y: u32, rgb: u32, cov: f32) {
+        if cov <= 0.0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cov = cov.clamp(0.0, 1.0);
+        let sr = ((rgb >> 16) & 0xff) as f32;
+        let sg = ((rgb >> 8) & 0xff) as f32;
+        let sb = (rgb & 0xff) as f32;
+        let idx = (y * self.width + x) as usize;
+        let dst = self.pixels[idx];
+        if dst[3] == 0 {
+            self.pixels[idx] = [
+                sr as u8,
+                sg as u8,
+                sb as u8,
+                (cov * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+            ];
+        } else {
+            let inv = 1.0 - cov;
+            let r = (sr * cov + dst[0] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
+            let g = (sg * cov + dst[1] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
+            let b = (sb * cov + dst[2] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
+            let a = (255.0 * cov + dst[3] as f32 * inv + 0.5)
+                .floor()
+                .clamp(0.0, 255.0) as u8;
+            self.pixels[idx] = [r, g, b, a];
+        }
+    }
+
+    /// Fill a circle with a vertical Haiku gradient (`Painter::_MakeGradient` rows)
+    /// using 4×4 supersampled circular coverage.
+    pub fn fill_circle_vertical_gradient(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stops: &[(u32, f32)],
+    ) {
+        let rows = haiku_vertical_gradient(stops, self.height as usize);
+        let r2 = radius * radius;
+        for y in 0..self.height {
+            let row_col = rows.get(y as usize).copied().unwrap_or(0xffffff);
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
+                        if px * px + py * py <= r2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(x, y, row_col, hits as f32 / (SS * SS) as f32);
+                }
+            }
+        }
+    }
+
+    /// Fill a solid antialiased circle using 4×4 supersampling.
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
+        let r2 = radius * radius;
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
+                        if px * px + py * py <= r2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                }
+            }
+        }
+    }
+
+    /// Stroke a directional 2-tone antialiased circular ring (`tl_color` along
+    /// top-left normal, `br_color` along bottom-right normal) matching Haiku's
+    /// `HaikuControlLook::DrawRadioButton`.
+    pub fn stroke_circle_directional(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_inner: f32,
+        r_outer: f32,
+        tl_color: u32,
+        br_color: u32,
+    ) {
+        let r_in2 = r_inner * r_inner;
+        let r_out2 = r_outer * r_outer;
+        let tlr = ((tl_color >> 16) & 0xff) as f32;
+        let tlg = ((tl_color >> 8) & 0xff) as f32;
+        let tlb = (tl_color & 0xff) as f32;
+        let brr = ((br_color >> 16) & 0xff) as f32;
+        let brg = ((br_color >> 8) & 0xff) as f32;
+        let brb = (br_color & 0xff) as f32;
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                let mut t_sum = 0.0f32;
+                for sy in 0..SS {
+                    let dy = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
+                    for sx in 0..SS {
+                        let dx = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 >= r_in2 && d2 <= r_out2 {
+                            hits += 1;
+                            // Project onto diagonal (-1,-1) -> (+1,+1)
+                            let d = d2.sqrt().max(1e-4);
+                            let diag = ((dx + dy) / (d * std::f32::consts::SQRT_2)) * 0.5 + 0.5;
+                            t_sum += diag.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let t = t_sum / hits as f32;
+                    let r = (tlr + (brr - tlr) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let g = (tlg + (brg - tlg) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let b = (tlb + (brb - tlb) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let col = (r << 16) | (g << 8) | b;
+                    self.blend_pixel(x, y, col, hits as f32 / (SS * SS) as f32);
+                }
+            }
+        }
+    }
+
+    /// Draw an antialiased line segment with rounded caps using 4×4 supersampling.
+    pub fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32) {
+        let half = width * 0.5;
+        let half2 = half * half;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len2 = (vx * vx + vy * vy).max(1e-6);
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                        let t = (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0);
+                        let dx = px - (x0 + t * vx);
+                        let dy = py - (y0 + t * vy);
+                        if dx * dx + dy * dy <= half2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                }
+            }
+        }
+    }
+
+    /// Fill an antialiased triangle using 4×4 supersampled edge functions.
+    pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: u32) {
+        let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| -> f32 {
+            (p.0 - a.0) * (b.1 - a.1) - (p.1 - a.1) * (b.0 - a.0)
+        };
+        let area = edge(p0, p1, p2);
+        let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                        let e0 = edge(p0, p1, (px, py)) * sign;
+                        let e1 = edge(p1, p2, (px, py)) * sign;
+                        let e2 = edge(p2, p0, (px, py)) * sign;
+                        if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                }
+            }
+        }
+    }
+
+    /// Convert to a GPUI `RenderImage` (BGRA byte order expected by `gpui-renku`).
+    pub fn into_render_image(self) -> Arc<RenderImage> {
+        let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for [r, g, b, a] in self.pixels {
+            bgra.push(b);
+            bgra.push(g);
+            bgra.push(r);
+            bgra.push(a);
+        }
+        let img = RgbaImage::from_raw(self.width, self.height, bgra)
+            .expect("AaCanvas dimensions always match pixel buffer");
+        Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
+    }
+}
+
+/// Global cache for pure-Rust antialiased widget sprites keyed by deterministic parameters.
+pub fn cached_aa_image<F>(key: u64, build: F) -> Arc<RenderImage>
+where
+    F: FnOnce() -> AaCanvas,
+{
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    if let Some(img) = guard.get(&key) {
+        return img.clone();
+    }
+    let img = build().into_render_image();
+    guard.insert(key, img.clone());
+    img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aa_line_produces_smooth_intermediate_edge_coverage() {
+        let mut canvas = AaCanvas::new(16, 16, 0xffffff, 255);
+        canvas.stroke_line(2.0, 2.0, 14.0, 14.0, 2.2, 0x1b528c);
+
+        // Center pixel on the diagonal must be fully covered (exact mark color)
+        let center = canvas.pixel(8, 8);
+        assert_eq!([center[0], center[1], center[2]], [0x1b, 0x52, 0x8c]);
+
+        // Adjacent edge pixel must be smoothly antialiased (between mark and white)
+        let edge = canvas.pixel(8, 6);
+        assert!(edge[0] > 0x1b && edge[0] < 0xff, "expected AA edge, got {:?}", edge);
+    }
+
+    #[test]
+    fn aa_circle_and_triangle_render_smooth_coverage() {
+        let mut circle = AaCanvas::new(20, 20, 0xd8d8d8, 255);
+        circle.fill_circle(10.0, 10.0, 7.5, 0xffffff);
+        circle.stroke_circle_directional(10.0, 10.0, 7.5, 8.6, 0x828282, 0x8f8f8f);
+        assert_eq!(circle.pixel(10, 10), [255, 255, 255, 255]);
+        let rim = circle.pixel(10, 2);
+        assert!(rim[0] < 255 && rim[0] > 0x60, "expected smooth rim, got {:?}", rim);
+
+        let mut tri = AaCanvas::new(9, 5, 0x000000, 0);
+        tri.fill_triangle((0.5, 0.5), (8.5, 0.5), (4.5, 4.5), 0x4d4d4d);
+        assert!(tri.pixel(4, 2)[3] == 255);
+        assert!(tri.pixel(2, 3)[3] < 255);
+    }
+}

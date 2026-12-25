@@ -8,6 +8,7 @@
 //! `BSeparatorView` using exact `InterfaceDefs.h` tint math and live
 //! system `ui_color` / `be_plain_font` / `scroll_bar_info` queries.
 
+pub mod aa;
 pub mod about_window;
 pub mod alert;
 pub mod button;
@@ -35,6 +36,7 @@ pub mod text_control;
 pub mod text_view;
 pub mod theme;
 
+pub use aa::{AaCanvas, cached_aa_image};
 pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
 pub use button::{
