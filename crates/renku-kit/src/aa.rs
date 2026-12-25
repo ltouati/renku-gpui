@@ -239,6 +239,67 @@ impl AaCanvas {
         }
     }
 
+    /// Render a 6px-tall horizontal Haiku `BSlider` pill bar with 4×4
+    /// supersampled rounded end caps and optional colored left fill.
+    pub fn draw_slider_pill_bar(
+        &mut self,
+        bar_rows: [u32; 6],
+        fill_rows: Option<([u32; 4], f32)>,
+        end_border_col: u32,
+    ) {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let r = h * 0.5;
+        let left_cx = r;
+        let right_cx = (w - r).max(r);
+        let cy = r;
+
+        for y in 0..self.height {
+            let base_col = bar_rows[(y as usize).min(5)];
+            for x in 0..self.width {
+                let mut hits = 0u32;
+                let mut border_hits = 0u32;
+                let mut fill_hits = 0u32;
+                for sy in 0..SS {
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    for sx in 0..SS {
+                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                        let cx = px.clamp(left_cx, right_cx);
+                        let dx = px - cx;
+                        let dy = py - cy;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist <= r {
+                            hits += 1;
+                            if dist >= r - 1.25 && (px < left_cx || px > right_cx) {
+                                border_hits += 1;
+                            }
+                            if let Some((_, fill_end_x)) = fill_rows {
+                                if px <= fill_end_x && y >= 1 && y <= 4 {
+                                    fill_hits += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let cov = hits as f32 / (SS * SS) as f32;
+                    let col = if border_hits * 2 >= hits {
+                        end_border_col
+                    } else if let Some((frows, _)) = fill_rows {
+                        if fill_hits * 2 >= hits && y >= 1 && y <= 4 {
+                            frows[(y - 1) as usize]
+                        } else {
+                            base_col
+                        }
+                    } else {
+                        base_col
+                    };
+                    self.blend_pixel(x, y, col, cov);
+                }
+            }
+        }
+    }
+
     /// Convert to a GPUI `RenderImage` (BGRA byte order expected by `gpui-renku`).
     pub fn into_render_image(self) -> Arc<RenderImage> {
         let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);

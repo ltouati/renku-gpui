@@ -583,43 +583,39 @@ pub fn renku_slider_full(
         [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
     };
     let bar_pad = 3.0f32;
-    let bar_w = (width_px - bar_pad * 2.0).max(0.0);
-    let mut bar_groove = div()
+    let bar_w = (width_px - bar_pad * 2.0).max(6.0);
+    let bar_w_u32 = bar_w as u32;
+    let fill_spec = fill_color.map(|fc| {
+        (
+            [
+                tint_color(fc, 1.50),
+                0x4499f2,
+                0x5babff,
+                tint_color(fc, 1.40),
+            ],
+            (thumb_x + thumb_w * 0.5 - bar_pad).clamp(0.0, bar_w),
+        )
+    });
+    let end_border_col = if state.enabled { 0x777777 } else { 0xa6a6a6 };
+    let bar_key = 0x534c_4944_0000_0000u64
+        ^ ((bar_w_u32 as u64) << 24)
+        ^ ((state.enabled as u64) << 23)
+        ^ ((fill_color.unwrap_or(0) as u64) << 4)
+        ^ ((fill_spec.map(|(_, fx)| fx as u64).unwrap_or(0)) << 16)
+        ^ (theme.panel_bg as u64);
+    let panel_bg = theme.panel_bg;
+    let bar_sprite = cached_aa_image(bar_key, move || {
+        let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
+        c.draw_slider_pill_bar(bar_rows, fill_spec, end_border_col);
+        c
+    });
+    let bar_groove = div()
         .absolute()
         .top(px(4.0))
         .left(px(bar_pad))
         .w(px(bar_w))
         .h(px(6.0))
-        .rounded(px(3.0))
-        .overflow_hidden()
-        .relative()
-        .flex()
-        .flex_col()
-        .children(
-            bar_rows
-                .into_iter()
-                .map(|c| div().w_full().h(px(1.0)).bg(rgb(c))),
-        );
-    if let Some(fc) = fill_color {
-        let fc_top_b = tint_color(fc, 1.50);
-        let fc_top = 0x4499f2;
-        let fc_bot = 0x5babff;
-        let fc_bot_b = tint_color(fc, 1.40);
-        bar_groove = bar_groove.child(
-            div()
-                .absolute()
-                .top(px(1.0))
-                .left(px(0.0))
-                .w(px((thumb_x + thumb_w * 0.5 - bar_pad).clamp(0.0, bar_w)))
-                .h(px(4.0))
-                .flex()
-                .flex_col()
-                .child(div().w_full().h(px(1.0)).bg(rgb(fc_top_b)))
-                .child(div().w_full().h(px(1.0)).bg(rgb(fc_top)))
-                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot)))
-                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot_b))),
-        );
-    }
+        .child(img(bar_sprite).w(px(bar_w)).h(px(6.0)));
 
     let thumb = match thumb_style {
         SliderThumbStyle::Block => {
@@ -719,13 +715,13 @@ pub fn renku_slider_full(
         }
     };
 
-    let hash_span = (width_px - 12.0).max(0.0);
+    let hash_span = (width_px - 11.0).max(0.0);
     let hash_row = div()
         .absolute()
         .top(px(19.0))
         .left(px(0.0))
         .w(px(width_px))
-        .h(px(3.0))
+        .h(px(5.0))
         .relative()
         .children((0..11).map(move |i| {
             let x = (5.0 + (i as f32) * hash_span / 10.0).floor();
@@ -734,7 +730,7 @@ pub fn renku_slider_full(
                 .top(px(0.0))
                 .left(px(x))
                 .w(px(2.0))
-                .h(px(3.0))
+                .h(px(5.0))
                 .flex()
                 .flex_row()
                 .child(div().w(px(1.0)).h_full().bg(rgb(tick_dark)))
