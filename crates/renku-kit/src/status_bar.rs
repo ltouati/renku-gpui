@@ -67,11 +67,13 @@ pub fn renku_status_bar(
     let m = theme.metrics();
     let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
     let frac = state.fraction();
-    let inner_w = width_px.max(0.0);
-    let filled_w = if frac >= 1.0 {
-        inner_w
+    let inner_w = (width_px - 2.0).max(0.0);
+    let filled_w = if frac <= 0.0 {
+        0.0
+    } else if frac >= 1.0 {
+        width_px - 1.0
     } else {
-        ((width_px - 1.0).max(0.0) * frac).floor()
+        ((width_px - 1.0).max(0.0) * frac).floor() - 1.0
     };
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
 
@@ -185,18 +187,22 @@ pub fn renku_status_bar(
         bar_row = bar_row.child(unfilled);
     }
 
-    let bar = div()
+    let mut outer = div()
         .w(px(width_px))
         .h(px(bar_h))
         .border_t_1()
-        .border_color(rgb(outer_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_color(rgb(outer_br))
-                .child(bar_row),
-        );
+        .border_color(rgb(outer_tl));
+    if frac > 0.0 {
+        outer = outer.border_l_1();
+    }
+    let mut inner_outer = div()
+        .size_full()
+        .border_b_1()
+        .border_color(rgb(outer_br));
+    if frac < 1.0 {
+        inner_outer = inner_outer.border_r_1();
+    }
+    let bar = outer.child(inner_outer.child(bar_row));
     container.child(bar)
 }
 

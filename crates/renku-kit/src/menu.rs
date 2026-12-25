@@ -135,10 +135,33 @@ where
     } else {
         (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
     };
-    let inner_hi = if ctrl_state.enabled { 0xf5f5f5 } else { 0xdfdfdf };
-    let inner_sh = if ctrl_state.enabled { 0xd7d7d7 } else { 0xcfcfcf };
-    let arrow_bg = if ctrl_state.enabled { 0xd2d2d2 } else { 0xd8d8d8 };
-    let arrow_col = if ctrl_state.enabled { 0x4d4d4d } else { 0x909090 };
+    let base = theme.control_bg;
+    let ind_base = if ctrl_state.enabled {
+        tint_color(base, 1.12)
+    } else {
+        tint_color(base, 1.05)
+    };
+    let (left_hi, left_sh, ind_hi, ind_sh) = if ctrl_state.enabled {
+        (
+            tint_color(base, 0.30),
+            tint_color(base, 1.03),
+            tint_color(ind_base, 0.30),
+            tint_color(ind_base, 1.03),
+        )
+    } else {
+        (
+            tint_color(base, 0.70),
+            tint_color(base, 1.01),
+            tint_color(ind_base, 0.70),
+            tint_color(ind_base, 1.01),
+        )
+    };
+    let divider_col = if ctrl_state.enabled { 0xc6c6c6 } else { 0xdedede };
+    let arrow_col = if ctrl_state.enabled {
+        tint_color(base, 1.65)
+    } else {
+        tint_color(base, 1.35)
+    };
     let text_col = if ctrl_state.enabled {
         theme.control_text
     } else {
@@ -165,17 +188,84 @@ where
     } else {
         (0.80, 0.875, 0.95, 1.005)
     };
-    let base = theme.control_bg;
-    let grad_rows = (field_h as usize).saturating_sub(6).max(8);
-    let grad = haiku_gradient_layer(haiku_vertical_gradient(
-        &[
-            (tint_color(base, t0), 0.0),
-            (tint_color(base, t1), 132.0),
-            (tint_color(base, t2), 136.0),
-            (tint_color(base, t3), 255.0),
-        ],
-        grad_rows,
-    ));
+    let full_rows = (field_h as usize).saturating_sub(4).max(8);
+    let make_btn_grad = |bcol: u32| {
+        let full = haiku_vertical_gradient(
+            &[
+                (tint_color(bcol, t0), 0.0),
+                (tint_color(bcol, t1), 132.0),
+                (tint_color(bcol, t2), 136.0),
+                (tint_color(bcol, t3), 255.0),
+            ],
+            full_rows,
+        );
+        haiku_gradient_layer(
+            full.get(1..full_rows.saturating_sub(1))
+                .unwrap_or(&full)
+                .to_vec(),
+        )
+    };
+
+    let left_pane = div()
+        .flex_1()
+        .h_full()
+        .border_b_1()
+        .border_color(rgb(left_sh))
+        .child(
+            div()
+                .size_full()
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(left_hi))
+                .child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .child(make_btn_grad(base))
+                        .child(
+                            div()
+                                .size_full()
+                                .relative()
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .text_size(px(m.plain_font))
+                                .text_color(rgb(text_col))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(state.selected_label().to_string()),
+                        ),
+                ),
+        );
+
+    let right_pane = div()
+        .w(px(15.0))
+        .h_full()
+        .border_b_1()
+        .border_r_1()
+        .border_color(rgb(ind_sh))
+        .child(
+            div()
+                .size_full()
+                .border_t_1()
+                .border_color(rgb(ind_hi))
+                .child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .child(make_btn_grad(ind_base))
+                        .child(
+                            div()
+                                .size_full()
+                                .relative()
+                                .pt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(renku_arrow(ArrowDirection::Down, arrow_col)),
+                        ),
+                ),
+        );
 
     let mut inner_box = div()
         .size_full()
@@ -189,47 +279,11 @@ where
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(frame_br))
-                .child(
-                    div()
-                        .size_full()
-                        .relative()
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(rgb(inner_sh))
-                        .child(grad)
-                        .child(
-                            div()
-                                .size_full()
-                                .relative()
-                                .border_t_1()
-                                .border_l_1()
-                                .border_color(rgb(inner_hi))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .px(px(10.0))
-                                        .text_size(px(m.plain_font))
-                                        .text_color(rgb(text_col))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(state.selected_label().to_string()),
-                                )
-                                .child(div().w(px(1.0)).h_full().bg(rgb(inner_sh)))
-                                .child(
-                                    div()
-                                        .w(px(15.0))
-                                        .h_full()
-                                        .bg(rgb(arrow_bg))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(renku_arrow(ArrowDirection::Down, arrow_col)),
-                                ),
-                        ),
-                ),
+                .flex()
+                .flex_row()
+                .child(left_pane)
+                .child(div().w(px(1.0)).h_full().bg(rgb(divider_col)))
+                .child(right_pane),
         );
     if ctrl_state.enabled {
         inner_box = inner_box.on_mouse_down(MouseButton::Left, on_toggle);

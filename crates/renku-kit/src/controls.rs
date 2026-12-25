@@ -308,9 +308,9 @@ where
         theme.panel_bg
     };
     let (box_top, box_bot) = if state.enabled {
-        (0xf9f9f9, 0xffffff)
+        (tint_color(theme.panel_bg, 0.15), tint_color(theme.panel_bg, 0.0))
     } else {
-        (0xf0f0f0, 0xf7f7f7)
+        (tint_color(theme.panel_bg, 0.40), tint_color(theme.panel_bg, 0.20))
     };
     let box_grad = haiku_gradient_layer(haiku_vertical_gradient(
         &[(box_top, 0.0), (box_bot, 255.0)],
@@ -446,17 +446,23 @@ where
     let sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
     let sz_u32 = sz as u32;
     let (ring_top, ring_bot) = if state.enabled {
-        (0xf9f9f9, 0xffffff)
+        (tint_color(theme.panel_bg, 0.15), tint_color(theme.panel_bg, 0.0))
     } else {
-        (0xf0f0f0, 0xf7f7f7)
+        (tint_color(theme.panel_bg, 0.40), tint_color(theme.panel_bg, 0.20))
     };
     let (border_tl, border_br) = if !state.enabled {
-        (0xbcbcbc, 0xbcbcbc)
+        let c = tint_color(theme.panel_bg, 1.15);
+        (c, tint_color(c, 0.80))
     } else if state.focused {
         (theme.navigation_base, theme.navigation_base)
     } else {
-        (0x828282, 0x8f8f8f)
+        let c = tint_color(theme.panel_bg, 1.45);
+        (c, tint_color(c, 0.80))
     };
+    let (recess_tl, recess_br) = (
+        tint_color(theme.panel_bg, 1.11),
+        tint_color(theme.panel_bg, 0.55),
+    );
     let dot_col = if state.enabled {
         theme.control_mark
     } else {
@@ -484,7 +490,7 @@ where
         let r_border_out = center - 1.0;
         let r_border_in = center - 2.0;
         if enabled {
-            c.stroke_circle_directional(center, center, r_border_out, r_outer, 0xcccccc, 0xdfdfdf);
+            c.stroke_circle_directional(center, center, r_border_out, r_outer, recess_tl, recess_br);
         }
         c.fill_circle_vertical_gradient(
             center,
@@ -556,14 +562,30 @@ pub fn renku_slider_full(
     let thumb_w = 17.0;
     let thumb_h = 14.0;
     let thumb_x = ((width_px - thumb_w) * frac).floor().max(0.0);
-    let thumb_tl = if state.enabled { 0x585858 } else { 0xb5b5b5 };
-    let thumb_br = if state.enabled { 0x4d4d4d } else { 0xa4a4a4 };
+    let thumb_tl = if state.enabled {
+        tint_color(theme.control_bg, 1.60)
+    } else {
+        tint_color(theme.control_bg, 1.30)
+    };
+    let thumb_br = if state.enabled {
+        tint_color(theme.control_bg, 1.65)
+    } else {
+        tint_color(theme.control_bg, 1.35)
+    };
     let thumb_top = tint_color(theme.control_bg, if state.enabled { 0.68 } else { 0.88 });
     let thumb_bot = tint_color(theme.control_bg, if state.enabled { 1.02 } else { 1.00 });
-    let thumb_hi = if state.enabled { 0xf8f8f8 } else { 0xe6e6e6 };
-    let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xd0d0d0 };
-    let ridge_dark = tint_color(theme.control_bg, if state.enabled { B_DARKEN_2_TINT } else { 1.12 });
-    let ridge_light = tint_color(theme.control_bg, B_LIGHTEN_2_TINT);
+    let thumb_hi = if state.enabled { 0xf8f8f8 } else { 0xebebeb };
+    let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xdedede };
+    let ridge_dark = lerp_color(
+        theme.control_bg,
+        tint_color(theme.control_bg, B_DARKEN_2_TINT),
+        0.5,
+    );
+    let ridge_light = lerp_color(
+        theme.control_bg,
+        tint_color(theme.control_bg, B_LIGHTEN_2_TINT),
+        0.5,
+    );
     let tick_dark = tint_color(theme.panel_bg, if state.enabled { 1.14 } else { 1.07 });
     let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.80 } else { 0.90 });
 
@@ -619,15 +641,15 @@ pub fn renku_slider_full(
 
     let thumb = match thumb_style {
         SliderThumbStyle::Block => {
-            let thumb_colors = if state.enabled {
+            let full_thumb = if state.enabled {
                 haiku_vertical_gradient(
                     &[
                         (tint_color(theme.control_bg, 0.60), 0.0),
                         (tint_color(theme.control_bg, 0.75), 132.0),
                         (tint_color(theme.control_bg, 0.90), 136.0),
-                        (tint_color(theme.control_bg, 1.005), 255.0),
+                        (tint_color(theme.control_bg, 1.01), 255.0),
                     ],
-                    9,
+                    11,
                 )
             } else {
                 haiku_vertical_gradient(
@@ -635,14 +657,16 @@ pub fn renku_slider_full(
                         (tint_color(theme.control_bg, 0.80), 0.0),
                         (tint_color(theme.control_bg, 0.875), 132.0),
                         (tint_color(theme.control_bg, 0.95), 136.0),
-                        (tint_color(theme.control_bg, 1.00), 255.0),
+                        (tint_color(theme.control_bg, 1.005), 255.0),
                     ],
-                    9,
+                    11,
                 )
             };
-            let thumb_grad = haiku_gradient_layer(thumb_colors);
+            let thumb_grad = haiku_gradient_layer(
+                full_thumb.get(1..10).unwrap_or(&full_thumb).to_vec(),
+            );
 
-            let shadow_col = if state.enabled { 0xa5a5a5 } else { theme.panel_bg };
+            let shadow_col = if state.enabled { 0xa5a5a5 } else { 0xbebebe };
             div()
                 .absolute()
                 .top(px(0.0))
@@ -667,25 +691,32 @@ pub fn renku_slider_full(
                                 .child(
                                     div()
                                         .size_full()
-                                        .relative()
-                                        .overflow_hidden()
                                         .border_b_1()
                                         .border_r_1()
                                         .border_color(rgb(thumb_sh))
-                                        .child(thumb_grad)
                                         .child(
                                             div()
                                                 .size_full()
-                                                .relative()
                                                 .border_t_1()
                                                 .border_l_1()
                                                 .border_color(rgb(thumb_hi))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
-                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                                                .child(
+                                                    div()
+                                                        .size_full()
+                                                        .relative()
+                                                        .child(thumb_grad)
+                                                        .child(
+                                                            div()
+                                                                .size_full()
+                                                                .relative()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(div().w(px(1.0)).h(px(7.0)).bg(rgb(ridge_dark)))
+                                                                .child(div().w(px(1.0)).h(px(7.0)).bg(rgb(ridge_light))),
+                                                        ),
+                                                ),
                                         ),
                                 ),
                         ),
@@ -715,7 +746,7 @@ pub fn renku_slider_full(
         }
     };
 
-    let hash_span = (width_px - 11.0).max(0.0);
+    let hash_span = (width_px - 11.1).max(0.0);
     let hash_row = div()
         .absolute()
         .top(px(19.0))

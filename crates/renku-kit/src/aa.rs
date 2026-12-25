@@ -76,7 +76,7 @@ impl AaCanvas {
     }
 
     /// Fill a circle with a vertical Haiku gradient (`Painter::_MakeGradient` rows)
-    /// using 4×4 supersampled circular coverage.
+    /// spanning `[grad_y0..=grad_y1]` using 4×4 supersampled circular coverage.
     pub fn fill_circle_vertical_gradient(
         &mut self,
         cx: f32,
@@ -84,10 +84,14 @@ impl AaCanvas {
         radius: f32,
         stops: &[(u32, f32)],
     ) {
-        let rows = haiku_vertical_gradient(stops, self.height as usize);
+        let y0 = (cy - radius).floor().max(0.0) as usize;
+        let y1 = (cy + radius).ceil().min(self.height as f32) as usize;
+        let span = y1.saturating_sub(y0).max(1);
+        let rows = haiku_vertical_gradient(stops, span);
         let r2 = radius * radius;
         for y in 0..self.height {
-            let row_col = rows.get(y as usize).copied().unwrap_or(0xffffff);
+            let row_idx = (y as usize).saturating_sub(y0).min(rows.len() - 1);
+            let row_col = rows[row_idx];
             for x in 0..self.width {
                 let mut hits = 0u32;
                 for sy in 0..SS {

@@ -71,28 +71,24 @@ where
     let active_bot = tint_color(theme.panel_bg, 1.03);
     let active_bevel_tl = tint_color(theme.panel_bg, 0.60);
     let active_bevel_br = tint_color(theme.panel_bg, 1.07);
-    let inactive_top = 0xbfbfbf;
-    let inactive_bot = 0xc6c6c6;
+    let inactive_top = tint_color(theme.panel_bg, 1.12);
+    let inactive_bot = tint_color(theme.panel_bg, 1.08);
     let tab_h = (m.plain_font + 18.0).ceil();
     let inactive_h = (tab_h - 4.0).max(20.0);
     let tab_pad_x = (m.plain_font * 0.88).round().max(12.0);
-
-    let make_grad = |top_col: u32, bot_col: u32, rows: usize| {
-        haiku_gradient_layer(haiku_vertical_gradient(
-            &[(top_col, 0.0), (bot_col, 255.0)],
-            rows,
-        ))
-    };
+    // HaikuControlLook::DrawActiveTab & DrawInactiveTab both evaluate fillGradient
+    // from rect.top+3 to rect.bottom-3 (tab_h - 6 rows).
+    let grad_span = (tab_h as usize).saturating_sub(6).max(8);
 
     if active {
-        let mut active_rows = haiku_vertical_gradient(
-            &[(active_top, 0.0), (active_bot, 255.0)],
-            (tab_h as usize).saturating_sub(6).max(8),
-        );
+        let mut active_rows =
+            haiku_vertical_gradient(&[(active_top, 0.0), (active_bot, 255.0)], grad_span);
         active_rows.push(active_bot);
         div()
             .h(px(tab_h))
             .w_full()
+            .rounded_tl(px(4.0))
+            .rounded_tr(px(4.0))
             .border_t_1()
             .border_l_1()
             .border_color(rgb(recess_tl))
@@ -100,12 +96,16 @@ where
             .child(
                 div()
                     .size_full()
+                    .rounded_tl(px(3.0))
+                    .rounded_tr(px(3.0))
                     .border_b_1()
                     .border_r_1()
                     .border_color(rgb(recess_br))
                     .child(
                         div()
                             .size_full()
+                            .rounded_tl(px(3.0))
+                            .rounded_tr(px(3.0))
                             .border_t_1()
                             .border_l_1()
                             .border_r_1()
@@ -114,31 +114,47 @@ where
                             .child(
                                 div()
                                     .size_full()
-                                    .relative()
                                     .border_b_1()
                                     .border_r_1()
                                     .border_color(rgb(active_bevel_br))
-                                    .child(haiku_gradient_layer(active_rows))
                                     .child(
                                         div()
                                             .size_full()
-                                            .relative()
-                                            .px(px(tab_pad_x))
                                             .border_t_1()
                                             .border_l_1()
                                             .border_color(rgb(active_bevel_tl))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(m.plain_font))
-                                            .text_color(rgb(theme.panel_text))
-                                            .child(label.into()),
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .relative()
+                                                    .child(haiku_gradient_layer(active_rows))
+                                                    .child(
+                                                        div()
+                                                            .size_full()
+                                                            .relative()
+                                                            .px(px(tab_pad_x))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(m.plain_font))
+                                                            .text_color(rgb(theme.panel_text))
+                                                            .child(label.into()),
+                                                    ),
+                                            ),
                                     ),
                             ),
                     ),
             )
     } else {
-        let inactive_rows = (inactive_h as usize).saturating_sub(4).max(8);
+        // DrawInactiveTab insets rect.top += 4 + 2px frame -> starts at y=6,
+        // so slice [3..] of the y=3..32 gradient + 1 clamped bottom row (y=33).
+        let full_inactive =
+            haiku_vertical_gradient(&[(inactive_top, 0.0), (inactive_bot, 255.0)], grad_span);
+        let mut inactive_rows = full_inactive
+            .get(3..)
+            .unwrap_or(&full_inactive)
+            .to_vec();
+        inactive_rows.push(inactive_bot);
         div()
             .h(px(tab_h))
             .w_full()
@@ -167,7 +183,7 @@ where
                                     .overflow_hidden()
                                     .border_1()
                                     .border_color(rgb(frame_border))
-                                    .child(make_grad(inactive_top, inactive_bot, inactive_rows))
+                                    .child(haiku_gradient_layer(inactive_rows))
                                     .child(
                                         div()
                                             .size_full()

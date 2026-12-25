@@ -128,23 +128,28 @@ where
     };
     let surface_bottom = tint_color(base, t3);
 
-    let grad_rows = (h as usize).saturating_sub(6).max(8);
+    let full_rows = (h as usize).saturating_sub(4).max(8);
     let grad_colors = if state.pressed && state.enabled {
         let full = haiku_vertical_gradient(
             &[(tint_color(base, 1.135), 0.0), (tint_color(base, 1.105), 255.0)],
-            (h as usize).saturating_sub(4).max(8),
+            full_rows,
         );
         full.get(2..).unwrap_or(&full).to_vec()
     } else {
-        haiku_vertical_gradient(
+        // HaikuControlLook::_DrawNonFlatButtonBackground computes _MakeButtonGradient
+        // over the full h-4 rect before the 1px top/bottom bevels inset it.
+        let full = haiku_vertical_gradient(
             &[
                 (tint_color(base, t0), 0.0),
                 (tint_color(base, t1), 132.0),
                 (tint_color(base, t2), 136.0),
                 (tint_color(base, t3), 255.0),
             ],
-            grad_rows,
-        )
+            full_rows,
+        );
+        full.get(1..full_rows.saturating_sub(1))
+            .unwrap_or(&full)
+            .to_vec()
     };
     let smooth_grad = haiku_gradient_layer(grad_colors);
 
@@ -183,16 +188,22 @@ where
     } else {
         div()
             .size_full()
-            .relative()
             .border_b_1()
             .border_r_1()
             .border_color(rgb(bevel_bottom))
-            .child(smooth_grad)
             .child(
-                label_el
+                div()
+                    .size_full()
                     .border_t_1()
                     .border_l_1()
-                    .border_color(rgb(bevel_top)),
+                    .border_color(rgb(bevel_top))
+                    .child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .child(smooth_grad)
+                            .child(label_el),
+                    ),
             )
     };
 

@@ -279,15 +279,18 @@ main(int argc, char** argv)
 
 	// ---- BSlider with fill color ----
 	RenderWidget(outDir, "slider_fill_blue", 300, 24, [&](BView* v, BRect b) {
-		BRect barRect(0, 4, 299, 9);
-		int32 thumbX = (int32)floorf((300 - 17) * 0.65f);
+		float thumbW = 17.0f;
+		float thumbH = 14.0f;
+		float barY = floorf((thumbH - 6.0f) * 0.5f);
+		BRect barRect(0.0f, barY, b.right, barY + 5.0f);
+		float thumbX = floorf((b.Width() - thumbW) * 0.65f);
 		be_control_look->DrawSliderBar(v, barRect, b, panelBg, barCol, panelBg,
 			0.65f, 0, B_HORIZONTAL);
-		BRect thumbRect(thumbX, 0, thumbX + 16, 13);
-		be_control_look->DrawSliderThumb(v, thumbRect, b, ctrlBg, 0, B_HORIZONTAL);
-		BRect hashRect(5, 18, 294, 21);
+		BRect hashRect(barRect.left + 4.0f, thumbH + 2.0f, barRect.right - 4.0f, b.bottom);
 		be_control_look->DrawSliderHashMarks(v, hashRect, b, panelBg, 11,
 			B_HASH_MARKS_BOTTOM, 0, B_HORIZONTAL);
+		BRect thumbRect(thumbX, 0.0f, thumbX + thumbW - 1.0f, thumbH - 1.0f);
+		be_control_look->DrawSliderThumb(v, thumbRect, b, ctrlBg, 0, B_HORIZONTAL);
 	});
 
 	return 0;
