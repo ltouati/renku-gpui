@@ -42,6 +42,40 @@ pub fn tint_color(color: u32, tint: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+/// Linearly interpolate between two `0xRRGGBB` colors (`t` in `0.0..=1.0`).
+pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Sample Haiku's 4-stop `_FillGlossyGradient(base, top, mid1, mid2, bottom)` at `t in 0.0..=1.0`.
+/// Mirrors `HaikuControlLook::_FillGlossyGradient` (stops at 0.0, 0.45, 0.55, 1.0).
+pub fn glossy_gradient_color(
+    base: u32,
+    top_tint: f32,
+    mid1_tint: f32,
+    mid2_tint: f32,
+    bottom_tint: f32,
+    t: f32,
+) -> u32 {
+    let c0 = tint_color(base, top_tint);
+    let c1 = tint_color(base, mid1_tint);
+    let c2 = tint_color(base, mid2_tint);
+    let c3 = tint_color(base, bottom_tint);
+    if t <= 0.45 {
+        lerp_color(c0, c1, t / 0.45)
+    } else if t <= 0.55 {
+        lerp_color(c1, c2, (t - 0.45) / 0.10)
+    } else {
+        lerp_color(c2, c3, (t - 0.55) / 0.45)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HaikuTheme {
     pub panel_bg: u32,

@@ -83,7 +83,7 @@ impl GalleryApp {
             .map(|i| format!("Interface Kit Sample Row #{i:02}"))
             .collect();
         let mut scrollbar = ScrollBarState::new();
-        scrollbar.update_bounds(scroll_items.len(), 6);
+        scrollbar.update_bounds(scroll_items.len(), 13);
 
         let mut alert = AlertState::new(
             AlertType::Warning,
@@ -458,7 +458,7 @@ impl GalleryApp {
                     .flex_row()
                     .items_end()
                     .gap(px(m.label_spacing))
-                    .child(renku_status_bar(&t, &self.status_bar, 620.0, None))
+                    .child(renku_status_bar(&t, &self.status_bar, 650.0, None))
                     .child(bar_dec)
                     .child(bar_inc),
             )
@@ -507,7 +507,7 @@ impl GalleryApp {
         );
 
         let border = tint_color(t.panel_bg, B_DARKEN_2_TINT);
-        let row_h = (m.plain_font + 12.0).ceil();
+        let row_h = (m.plain_font + 10.0).ceil();
         let visible_rows = self.scrollbar.visible_items;
         let offset = self.scrollbar.offset;
 
@@ -592,6 +592,29 @@ impl GalleryApp {
             .child(list_rows)
             .child(sb);
 
+        let mut outline_sb_state = ScrollBarState::new();
+        outline_sb_state.update_bounds(self.outline.visible_indices().len(), visible_rows);
+        let outline_sb = renku_vertical_scrollbar(
+            &t,
+            &outline_sb_state,
+            track_h,
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+        );
+        let outline_box = div()
+            .w_full()
+            .h(px(track_h + 2.0))
+            .bg(rgb(t.list_bg))
+            .border_1()
+            .border_color(rgb(border))
+            .rounded(px(2.0))
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(div().flex_1().h_full().child(outline))
+            .child(outline_sb);
+
         div()
             .w_full()
             .flex()
@@ -616,7 +639,7 @@ impl GalleryApp {
                                     .text_color(rgb(t.panel_text))
                                     .child("BOutlineListView (click > / v to collapse)"),
                             )
-                            .child(outline),
+                            .child(outline_box),
                     )
                     .child(
                         div()

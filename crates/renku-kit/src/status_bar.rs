@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Authentic Haiku `BStatusBar` progress indicator matching
-//! `HaikuControlLook::DrawStatusBar`.
+//! `HaikuControlLook::DrawStatusBar` (`_FillGlossyGradient(0.55, 0.68, 0.76, 0.90)`
+//! and `_FillGradient(0.25, 0.06)`).
 
-use crate::theme::{HaikuTheme, tint_color};
+use crate::theme::{HaikuTheme, glossy_gradient_color, lerp_color, tint_color};
 use gpui::{Div, ParentElement, Styled, div, px, rgb};
 
 /// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(80, 150, 255)`).
@@ -53,7 +54,9 @@ impl StatusBarState {
     }
 }
 
-/// Renders an authentic Haiku `BStatusBar` matching `HaikuControlLook::DrawStatusBar`.
+/// Renders an authentic Haiku `BStatusBar` matching `HaikuControlLook::DrawStatusBar`
+/// pixel-for-pixel: 4-stop glossy blue gradient, 4-sided tinted bar border,
+/// recessed white track gradient, and 1px shadow edge next to the filled bar.
 pub fn renku_status_bar(
     theme: &HaikuTheme,
     state: &StatusBarState,
@@ -65,14 +68,16 @@ pub fn renku_status_bar(
     let frac = state.fraction();
     let inner_w = (width_px - 2.0).max(0.0);
     let filled_w = (inner_w * frac).round();
-    let bar_h = (m.plain_font + 4.0).clamp(14.0, 22.0);
+    let bar_h = (m.plain_font + 8.0).clamp(16.0, 26.0);
 
-    let outer_border = tint_color(theme.panel_bg, 1.30);
-    let unfilled_bg = 0xfafafa;
-    let filled_border = tint_color(fill_col, 1.30);
-    let filled_hi = tint_color(fill_col, 0.62);
-    let filled_lo = tint_color(fill_col, 1.06);
-    let half_h = (bar_h * 0.48).round();
+    // Exact HaikuControlLook::DrawStatusBar border colors:
+    let outer_recess = tint_color(theme.panel_bg, 1.15);
+    let track_border = tint_color(theme.panel_bg, 1.30);
+    let filled_tl_border = tint_color(fill_col, 1.20);
+    let filled_br_border = tint_color(fill_col, 1.45);
+    let track_top = tint_color(theme.panel_bg, 0.25);
+    let track_bot = tint_color(theme.panel_bg, 0.06);
+    let edge_shadow = tint_color(theme.panel_bg, 1.18);
 
     let mut container = div().w(px(width_px)).flex().flex_col().gap(px(4.0));
 
@@ -86,14 +91,12 @@ pub fn renku_status_bar(
                 .justify_between()
                 .child(
                     div()
-                        .pb(px(2.0))
                         .text_size(px(m.plain_font))
                         .text_color(rgb(theme.panel_text))
                         .child(state.label.clone()),
                 )
                 .child(
                     div()
-                        .pb(px(2.0))
                         .text_size(px(m.plain_font))
                         .text_color(rgb(theme.panel_text))
                         .child(state.trailing_label.clone()),
@@ -101,31 +104,81 @@ pub fn renku_status_bar(
         );
     }
 
+    let inner_h = (bar_h - 4.0).max(8.0) as usize;
     let mut bar = div()
         .w(px(width_px))
         .h(px(bar_h))
-        .bg(rgb(unfilled_bg))
+        .bg(rgb(track_bot))
         .border_1()
-        .border_color(rgb(outer_border))
+        .border_color(rgb(outer_recess))
         .rounded(px(1.0))
         .overflow_hidden()
         .flex()
         .flex_row();
 
-    if filled_w >= 1.0 {
+    if filled_w >= 2.0 {
+        let bands = inner_h.max(1);
+        let filled_grad = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children((0..bands).map(|row| {
+                let t = row as f32 / (bands.saturating_sub(1).max(1) as f32);
+                let col = glossy_gradient_color(fill_col, 0.55, 0.68, 0.76, 0.90, t);
+                div().w_full().flex_1().bg(rgb(col))
+            }));
+
         bar = bar.child(
             div()
                 .w(px(filled_w))
                 .h_full()
-                .bg(rgb(filled_lo))
+                .border_b_1()
                 .border_r_1()
-                .border_color(rgb(filled_border))
-                .flex()
-                .flex_col()
-                .child(div().w_full().h(px(half_h)).bg(rgb(filled_hi))),
+                .border_color(rgb(filled_br_border))
+                .child(
+                    div()
+                        .size_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(filled_tl_border))
+                        .child(filled_grad),
+                ),
         );
     }
 
+    let unfilled_bands = 6usize;
+    let unfilled_grad = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .children((0..unfilled_bands).map(|row| {
+            let t = row as f32 / ((unfilled_bands - 1) as f32);
+            div()
+                .w_full()
+                .flex_1()
+                .bg(rgb(lerp_color(track_top, track_bot, t)))
+        }));
+
+    let mut unfilled = div()
+        .flex_1()
+        .h_full()
+        .border_t_1()
+        .border_r_1()
+        .border_b_1()
+        .border_color(rgb(track_border));
+    if filled_w >= 2.0 {
+        unfilled = unfilled.child(
+            div()
+                .size_full()
+                .border_l_1()
+                .border_color(rgb(edge_shadow))
+                .child(unfilled_grad),
+        );
+    } else {
+        unfilled = unfilled.border_l_1().child(unfilled_grad);
+    }
+
+    bar = bar.child(unfilled);
     container.child(bar)
 }
 

@@ -4,7 +4,9 @@
 //! Authentic `BButton` widget mirroring `HaikuControlLook::_DrawButtonFrame`
 //! and `_DrawButtonBackground`.
 
-use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
+use crate::theme::{
+    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, lerp_color, tint_color,
+};
 use gpui::{
     Div, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled,
     Window, div, px, rgb,
@@ -63,15 +65,29 @@ where
     let bevel_top = tint_color(base, B_LIGHTEN_MAX_TINT);
     let bevel_bottom = tint_color(base, B_DARKEN_1_TINT);
     let surface_top = if style == ButtonStyle::Primary {
-        tint_color(base, 0.88)
+        tint_color(base, 0.85)
     } else {
-        tint_color(base, 0.72)
+        tint_color(base, 0.70)
     };
     let surface_bottom = if style == ButtonStyle::Primary {
-        base
+        tint_color(base, 1.05)
     } else {
-        tint_color(base, 0.96)
+        tint_color(base, 1.03)
     };
+
+    let grad_bands = 8usize;
+    let smooth_grad = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .children((0..grad_bands).map(|row| {
+            let t = row as f32 / ((grad_bands - 1) as f32);
+            div()
+                .w_full()
+                .flex_1()
+                .bg(rgb(lerp_color(surface_top, surface_bottom, t)))
+        }));
 
     let core = div()
         .h(px(h))
@@ -89,15 +105,7 @@ where
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(bevel_bottom))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px((h * 0.48).round()))
-                        .bg(rgb(surface_top)),
-                )
+                .child(smooth_grad)
                 .child(
                     div()
                         .size_full()

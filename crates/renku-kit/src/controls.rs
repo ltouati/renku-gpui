@@ -56,6 +56,7 @@ pub fn renku_labeled_box<C: IntoElement>(
 
     let mut wrapper = div()
         .w_full()
+        .h_full()
         .relative()
         .pt(px(label_offset))
         .flex()

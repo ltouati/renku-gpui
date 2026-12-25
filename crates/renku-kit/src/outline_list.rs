@@ -4,7 +4,7 @@
 //! Authentic Haiku `BOutlineListView` collapsible tree list.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::theme::{B_DARKEN_2_TINT, HaikuTheme, tint_color};
+use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
@@ -133,7 +133,6 @@ where
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let m = theme.metrics();
-    let border = tint_color(theme.panel_bg, B_DARKEN_2_TINT);
     let row_h = (m.plain_font + 12.0).ceil();
     let latch_col = tint_color(theme.list_text, 0.55);
     let sub_col = tint_color(theme.list_text, 0.50);
@@ -143,9 +142,6 @@ where
     div()
         .w_full()
         .bg(rgb(theme.list_bg))
-        .border_1()
-        .border_color(rgb(border))
-        .rounded(px(2.0))
         .flex()
         .flex_col()
         .overflow_hidden()

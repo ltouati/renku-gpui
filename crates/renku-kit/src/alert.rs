@@ -6,7 +6,7 @@
 
 use crate::button::{ButtonStyle, renku_button};
 use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
-use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, px, rgb};
+use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, px, rgb, rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertType {
@@ -164,31 +164,38 @@ where
         )
         .child(btn_row);
 
-    // Classic Haiku double-beveled modal window frame (outer dark -> 3px light bevel -> inner border)
+    // Classic Haiku double-beveled modal window frame with subtle outer shadow
     let dialog = div()
-        .w(px(dialog_w))
-        .bg(rgb(tint_color(theme.panel_bg, 0.72)))
-        .p(px(3.0))
-        .border_1()
-        .border_color(rgb(border))
-        .rounded(px(2.0))
+        .pb(px(4.0))
+        .pr(px(4.0))
+        .bg(rgba(0x00000024))
+        .rounded(px(3.0))
         .child(
             div()
-                .w_full()
-                .bg(rgb(theme.panel_bg))
+                .w(px(dialog_w))
+                .bg(rgb(tint_color(theme.panel_bg, 0.72)))
+                .p(px(3.0))
                 .border_1()
-                .border_color(rgb(tint_color(theme.panel_bg, 1.25)))
-                .overflow_hidden()
+                .border_color(rgb(border))
+                .rounded(px(2.0))
                 .child(
                     div()
                         .w_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(inner_hi))
-                        .flex()
-                        .flex_row()
-                        .child(stripe)
-                        .child(right_col),
+                        .bg(rgb(theme.panel_bg))
+                        .border_1()
+                        .border_color(rgb(tint_color(theme.panel_bg, 1.25)))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(inner_hi))
+                                .flex()
+                                .flex_row()
+                                .child(stripe)
+                                .child(right_col),
+                        ),
                 ),
         );
 
