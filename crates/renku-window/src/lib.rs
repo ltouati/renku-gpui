@@ -70,6 +70,7 @@ pub enum Event {
     MouseUp { x: f32, y: f32 },
     MouseWheel { delta_x: f32, delta_y: f32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
+    AppearanceChanged,
 }
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
@@ -116,6 +117,7 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
                 utf8,
             })
         }
+        9 => Some(Event::AppearanceChanged),
         _ => None,
     }
 }
@@ -139,6 +141,7 @@ mod sys {
             flags: u32,
         ) -> *mut RenkuWindowHandle;
         pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
+        pub fn renku_window_set_title(handle: *mut RenkuWindowHandle, title: *const c_char);
         pub fn renku_window_present_bgra(
             handle: *mut RenkuWindowHandle,
             pixels: *const u8,
@@ -166,6 +169,8 @@ mod sys {
             style_cap: u32,
         ) -> i32;
         pub fn renku_kit_query_theme(out: *mut SystemThemeRaw) -> i32;
+        pub fn renku_kit_is_dark() -> i32;
+        pub fn renku_kit_apply_theme(theme: *const SystemThemeRaw, is_dark: i32) -> i32;
         pub fn renku_kit_load_icon_bgra(
             path: *const c_char,
             size: u32,
@@ -233,6 +238,32 @@ pub fn query_system_theme() -> Option<SystemThemeRaw> {
         }
     }
     None
+}
+
+/// Returns `true` when the live RenkuOS system panel uses a dark theme (`ui_is_dark()`).
+pub fn is_system_dark() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_kit_is_dark() != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+/// Applies `theme` system-wide via Haiku `set_ui_colors()`, persisting in
+/// `DesktopSettings` and broadcasting `B_COLORS_UPDATED` to all running apps.
+pub fn apply_system_theme(theme: &SystemThemeRaw, is_dark: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_kit_apply_theme(theme, i32::from(is_dark)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (theme, is_dark);
+        false
+    }
 }
 
 /// Rasterize a native Haiku file/app HVIF icon via `BNodeInfo::GetTrackerIcon`
@@ -416,6 +447,19 @@ impl Window {
         }
     }
 
+    pub fn set_title(&mut self, title: &str) {
+        #[cfg(target_os = "haiku")]
+        {
+            if let Ok(ctitle) = CString::new(title) {
+                unsafe { sys::renku_window_set_title(self.raw, ctitle.as_ptr()) };
+            }
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = title;
+        }
+    }
+
     pub fn poll_event(&mut self) -> Option<Event> {
         #[cfg(target_os = "haiku")]
         {
@@ -522,7 +566,20 @@ mod tests {
             decode_raw_event(&full_utf8),
             Some(Event::KeyDown { key_code: 0, modifiers: 0, utf8: "12345678".into() })
         );
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 9, ..Default::default() }),
+            Some(Event::AppearanceChanged)
+        );
         assert_eq!(decode_raw_event(&RawEvent { kind: 99, ..Default::default() }), None);
+    }
+
+    #[test]
+    fn window_title_and_system_theme_apis_work_safely() {
+        let app = App::init("application/x-vnd.RenkuOS-Test").unwrap();
+        let mut win = Window::create(&app, "Initial", 32, 32, WindowFlags::TITLED).unwrap();
+        win.set_title("Updated");
+        assert!(!is_system_dark());
+        assert!(!apply_system_theme(&SystemThemeRaw::default(), true));
     }
 
     #[test]

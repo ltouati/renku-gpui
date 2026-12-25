@@ -207,7 +207,248 @@ pub struct ControlLookMetrics {
     pub list_row_height: f32,
 }
 
+/// Semantic system-wide appearance mode mirroring RenkuOS `B_APPEARANCE_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceMode {
+    #[default]
+    Light,
+    Dark,
+    Auto,
+}
+
+impl AppearanceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// Curated RenkuOS accent colors verified to maintain WCAG AA (>= 4.5:1)
+/// contrast against white foreground text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentPreset {
+    RenkuBlue,
+    Amber,
+    Forest,
+    Graphite,
+    Plum,
+}
+
+impl AccentPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::RenkuBlue,
+        Self::Amber,
+        Self::Forest,
+        Self::Graphite,
+        Self::Plum,
+    ];
+
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::RenkuBlue => 0x336698,
+            Self::Amber => 0x9a5b00,
+            Self::Forest => 0x2d6e42,
+            Self::Graphite => 0x525c66,
+            Self::Plum => 0x734691,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RenkuBlue => "Renku Blue",
+            Self::Amber => "Amber",
+            Self::Forest => "Forest",
+            Self::Graphite => "Graphite",
+            Self::Plum => "Plum",
+        }
+    }
+}
+
+/// Local-hour schedule used when `AppearanceMode::Auto` is active.
+/// Default: Dark from 19:00 through 06:59, Light from 07:00 through 18:59.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSchedule {
+    pub dark_start_hour: u8,
+    pub dark_end_hour: u8,
+}
+
+impl Default for AutoSchedule {
+    fn default() -> Self {
+        Self {
+            dark_start_hour: 19,
+            dark_end_hour: 7,
+        }
+    }
+}
+
+impl AutoSchedule {
+    pub fn is_dark_at(self, local_hour: u8) -> bool {
+        let h = local_hour % 24;
+        let start = self.dark_start_hour % 24;
+        let end = self.dark_end_hour % 24;
+        if start == end {
+            false
+        } else if start > end {
+            h >= start || h < end
+        } else {
+            h >= start && h < end
+        }
+    }
+}
+
+/// Computes sRGB relative luminance per WCAG 2.1 (`0.0` black .. `1.0` white).
+pub fn relative_luminance(rgb: u32) -> f64 {
+    fn linearize(channel: u8) -> f64 {
+        let s = f64::from(channel) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = linearize(((rgb >> 16) & 0xff) as u8);
+    let g = linearize(((rgb >> 8) & 0xff) as u8);
+    let b = linearize((rgb & 0xff) as u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0` .. `21.0`) between two `0xRRGGBB` colors.
+pub fn wcag_contrast_ratio(fg: u32, bg: u32) -> f64 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Resolves the canonical `HaikuTheme` for a given `AppearanceMode`, local hour,
+/// schedule, and optional accent override without performing side effects.
+pub fn resolve_appearance_theme(
+    mode: AppearanceMode,
+    local_hour: u8,
+    schedule: AutoSchedule,
+    accent: Option<u32>,
+) -> HaikuTheme {
+    let dark = match mode {
+        AppearanceMode::Light => false,
+        AppearanceMode::Dark => true,
+        AppearanceMode::Auto => schedule.is_dark_at(local_hour),
+    };
+    let base = if dark {
+        HaikuTheme::dark()
+    } else {
+        HaikuTheme::light()
+    };
+    match accent {
+        Some(rgb) => base.with_accent(rgb),
+        None => base,
+    }
+}
+
+/// Resolves and applies the system-wide RenkuOS palette via `set_ui_colors()`,
+/// broadcasting `B_COLORS_UPDATED` to all running legacy and GPUI applications.
+pub fn apply_system_appearance(
+    mode: AppearanceMode,
+    local_hour: u8,
+    schedule: AutoSchedule,
+    accent: Option<u32>,
+) -> HaikuTheme {
+    let theme = resolve_appearance_theme(mode, local_hour, schedule, accent);
+    theme.apply_to_system();
+    theme
+}
+
 impl HaikuTheme {
+    /// Canonical RenkuOS curated Light palette (WCAG AA verified).
+    pub fn light() -> Self {
+        Self::default()
+    }
+
+    /// Canonical RenkuOS curated Dark palette (WCAG AA verified).
+    pub fn dark() -> Self {
+        Self {
+            panel_bg: 0x2b2b2b,
+            panel_text: 0xf0f0f0,
+            doc_bg: 0x1c1c1e,
+            doc_text: 0xededed,
+            control_bg: 0x363638,
+            control_text: 0xf0f0f0,
+            control_border: 0x5a5a5e,
+            control_highlight: 0x336698,
+            control_mark: 0x5da0e6,
+            navigation_base: 0x5da0e6,
+            list_bg: 0x1e1e20,
+            list_selected_bg: 0x336698,
+            list_text: 0xf0f0f0,
+            list_selected_text: 0xffffff,
+            scrollbar_thumb: 0x454548,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a copy of this theme with the accent color applied to highlight,
+    /// control mark, keyboard navigation, and (in dark mode) list selection.
+    pub fn with_accent(mut self, accent_rgb: u32) -> Self {
+        self.control_highlight = accent_rgb;
+        self.navigation_base = accent_rgb;
+        if self.is_dark() {
+            self.list_selected_bg = accent_rgb;
+            self.list_selected_text = 0xffffff;
+            self.control_mark = tint_color(accent_rgb, 0.65);
+        } else {
+            self.control_mark = tint_color(accent_rgb, B_DARKEN_2_TINT);
+        }
+        self
+    }
+
+    /// Returns `true` when panel text is brighter than panel background (mirrors `ui_is_dark()`).
+    pub fn is_dark(&self) -> bool {
+        relative_luminance(self.panel_text) > relative_luminance(self.panel_bg)
+    }
+
+    /// Converts this theme into the FFI-safe `SystemThemeRaw` layout.
+    pub fn to_system_raw(&self) -> renku_window::SystemThemeRaw {
+        renku_window::SystemThemeRaw {
+            panel_bg: self.panel_bg,
+            panel_text: self.panel_text,
+            doc_bg: self.doc_bg,
+            doc_text: self.doc_text,
+            control_bg: self.control_bg,
+            control_text: self.control_text,
+            control_border: self.control_border,
+            control_highlight: self.control_highlight,
+            control_mark: self.control_mark,
+            navigation_base: self.navigation_base,
+            list_bg: self.list_bg,
+            list_selected_bg: self.list_selected_bg,
+            list_text: self.list_text,
+            list_selected_text: self.list_selected_text,
+            scrollbar_thumb: self.scrollbar_thumb,
+            plain_font_size: self.plain_font_size,
+            bold_font_size: self.bold_font_size,
+            double_arrows: u32::from(self.double_arrows),
+            proportional: u32::from(self.proportional_scrollbar),
+            knob_style: self.knob_style,
+            min_knob_size: self.min_knob_size,
+        }
+    }
+
+    /// Applies this theme system-wide on RenkuOS via `set_ui_colors()`.
+    pub fn apply_to_system(&self) -> bool {
+        renku_window::apply_system_theme(&self.to_system_raw(), self.is_dark())
+    }
+
     /// Query live configured Haiku/RenkuOS colors, font sizes, and scrollbar preferences.
     pub fn from_system() -> Self {
         if let Some(raw) = renku_window::query_system_theme() {
@@ -503,5 +744,67 @@ mod tests {
     fn tint_and_lerp_handle_nan_deterministically() {
         assert_eq!(tint_color(0x336698, f32::NAN), 0x336698);
         assert_eq!(lerp_color(0x112233, 0x445566, f32::NAN), 0x112233);
+    }
+
+    #[test]
+    fn canonical_light_and_dark_palettes_meet_wcag_aa_contrast() {
+        assert!((wcag_contrast_ratio(0x000000, 0xffffff) - 21.0).abs() < 0.05);
+        assert!((wcag_contrast_ratio(0x777777, 0x777777) - 1.0).abs() < 0.01);
+
+        let light = HaikuTheme::light();
+        let dark = HaikuTheme::dark();
+        assert!(!light.is_dark());
+        assert!(dark.is_dark());
+
+        for (name, t) in [("light", light), ("dark", dark)] {
+            for (role, fg, bg) in [
+                ("panel", t.panel_text, t.panel_bg),
+                ("document", t.doc_text, t.doc_bg),
+                ("control", t.control_text, t.control_bg),
+                ("list", t.list_text, t.list_bg),
+                ("list_selected", t.list_selected_text, t.list_selected_bg),
+                ("accent_on_white_text", 0xffffff, t.control_highlight),
+            ] {
+                let ratio = wcag_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} palette role `{role}` failed WCAG AA ({ratio:.2}:1 < 4.5:1)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_mode_schedule_and_accent_presets_resolve_accurately() {
+        assert_eq!(AppearanceMode::parse("light"), Some(AppearanceMode::Light));
+        assert_eq!(AppearanceMode::parse("DARK"), Some(AppearanceMode::Dark));
+        assert_eq!(AppearanceMode::parse("Auto"), Some(AppearanceMode::Auto));
+        assert_eq!(AppearanceMode::parse("invalid"), None);
+
+        let sched = AutoSchedule::default(); // 19:00..07:00
+        assert!(sched.is_dark_at(22));
+        assert!(sched.is_dark_at(0));
+        assert!(sched.is_dark_at(6));
+        assert!(!sched.is_dark_at(7));
+        assert!(!sched.is_dark_at(12));
+        assert!(!sched.is_dark_at(18));
+        assert!(sched.is_dark_at(19));
+
+        // Daytime schedule (no midnight wrap)
+        let day_sched = AutoSchedule {
+            dark_start_hour: 10,
+            dark_end_hour: 16,
+        };
+        assert!(day_sched.is_dark_at(12));
+        assert!(!day_sched.is_dark_at(20));
+
+        let accent = AccentPreset::Forest.rgb();
+        let themed = HaikuTheme::dark().with_accent(accent);
+        assert_eq!(themed.control_highlight, accent);
+        assert!(wcag_contrast_ratio(0xffffff, accent) >= 4.5);
+
+        let resolved = resolve_appearance_theme(AppearanceMode::Auto, 23, sched, Some(accent));
+        assert!(resolved.is_dark());
+        assert_eq!(resolved.control_highlight, accent);
     }
 }

@@ -83,7 +83,9 @@ pub use tab_view::{TabViewState, renku_tab, renku_tab_bar, renku_tab_view};
 pub use text_control::{TextInputState, renku_text_control, renku_text_control_with_state};
 pub use text_view::{TextViewState, renku_text_view};
 pub use theme::{
-    B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_DARKEN_4_TINT, B_DARKEN_MAX_TINT,
-    B_LIGHTEN_1_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT, ControlLookMetrics, ControlState,
-    HaikuTheme, IconCache, MAX_ICON_SIZE, tint_color, validated_icon_buf_len,
+    AccentPreset, AppearanceMode, AutoSchedule, B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT,
+    B_DARKEN_4_TINT, B_DARKEN_MAX_TINT, B_LIGHTEN_1_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT,
+    ControlLookMetrics, ControlState, HaikuTheme, IconCache, MAX_ICON_SIZE,
+    apply_system_appearance, relative_luminance, resolve_appearance_theme, tint_color,
+    validated_icon_buf_len, wcag_contrast_ratio,
 };

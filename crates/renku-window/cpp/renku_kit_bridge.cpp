@@ -13,6 +13,7 @@
 #include <Font.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
+#include <Message.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Rect.h>
@@ -50,6 +51,107 @@ rgb_to_u32(rgb_color c)
 	return (static_cast<uint32_t>(c.red) << 16)
 		| (static_cast<uint32_t>(c.green) << 8)
 		| static_cast<uint32_t>(c.blue);
+}
+
+static rgb_color
+u32_to_rgb(uint32_t c)
+{
+	rgb_color out = {
+		static_cast<uint8>((c >> 16) & 0xff),
+		static_cast<uint8>((c >> 8) & 0xff),
+		static_cast<uint8>(c & 0xff),
+		255,
+	};
+	return out;
+}
+
+extern "C" int32_t
+renku_kit_is_dark(void)
+{
+	rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+	rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
+	return (text.Brightness() > bg.Brightness()) ? 1 : 0;
+}
+
+extern "C" int32_t
+renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
+{
+	if (theme == nullptr)
+		return -1;
+
+	BMessage colors;
+	const rgb_color panelBg = u32_to_rgb(theme->panel_bg);
+	const rgb_color panelText = u32_to_rgb(theme->panel_text);
+	const rgb_color highlight = u32_to_rgb(theme->control_highlight);
+
+	colors.SetColor(ui_color_name(B_PANEL_BACKGROUND_COLOR), panelBg);
+	colors.SetColor(ui_color_name(B_PANEL_TEXT_COLOR), panelText);
+	colors.SetColor(ui_color_name(B_MENU_BACKGROUND_COLOR), panelBg);
+	colors.SetColor(ui_color_name(B_MENU_ITEM_TEXT_COLOR), panelText);
+	colors.SetColor(ui_color_name(B_MENU_SELECTED_BACKGROUND_COLOR),
+		u32_to_rgb(theme->list_selected_bg));
+	colors.SetColor(ui_color_name(B_MENU_SELECTED_ITEM_TEXT_COLOR),
+		u32_to_rgb(theme->list_selected_text));
+	colors.SetColor(ui_color_name(B_DOCUMENT_BACKGROUND_COLOR),
+		u32_to_rgb(theme->doc_bg));
+	colors.SetColor(ui_color_name(B_DOCUMENT_TEXT_COLOR),
+		u32_to_rgb(theme->doc_text));
+	colors.SetColor(ui_color_name(B_CONTROL_BACKGROUND_COLOR),
+		u32_to_rgb(theme->control_bg));
+	colors.SetColor(ui_color_name(B_CONTROL_TEXT_COLOR),
+		u32_to_rgb(theme->control_text));
+	colors.SetColor(ui_color_name(B_CONTROL_BORDER_COLOR),
+		u32_to_rgb(theme->control_border));
+	colors.SetColor(ui_color_name(B_CONTROL_HIGHLIGHT_COLOR), highlight);
+	colors.SetColor(ui_color_name(B_CONTROL_MARK_COLOR),
+		u32_to_rgb(theme->control_mark));
+	colors.SetColor(ui_color_name(B_KEYBOARD_NAVIGATION_COLOR),
+		u32_to_rgb(theme->navigation_base));
+	colors.SetColor(ui_color_name(B_LIST_BACKGROUND_COLOR),
+		u32_to_rgb(theme->list_bg));
+	colors.SetColor(ui_color_name(B_LIST_SELECTED_BACKGROUND_COLOR),
+		u32_to_rgb(theme->list_selected_bg));
+	colors.SetColor(ui_color_name(B_LIST_ITEM_TEXT_COLOR),
+		u32_to_rgb(theme->list_text));
+	colors.SetColor(ui_color_name(B_LIST_SELECTED_ITEM_TEXT_COLOR),
+		u32_to_rgb(theme->list_selected_text));
+	colors.SetColor(ui_color_name(B_SCROLL_BAR_THUMB_COLOR),
+		u32_to_rgb(theme->scrollbar_thumb));
+
+	if (is_dark != 0) {
+		colors.SetColor(ui_color_name(B_WINDOW_TAB_COLOR), highlight);
+		colors.SetColor(ui_color_name(B_WINDOW_TEXT_COLOR), u32_to_rgb(0xffffff));
+		colors.SetColor(ui_color_name(B_WINDOW_BORDER_COLOR),
+			tint_color(panelBg, 0.75f));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TAB_COLOR),
+			u32_to_rgb(0x3a3a3c));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TEXT_COLOR),
+			u32_to_rgb(0xd0d0d0));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_BORDER_COLOR),
+			u32_to_rgb(0x3a3a3c));
+		colors.SetColor(ui_color_name(B_TOOL_TIP_BACKGROUND_COLOR),
+			u32_to_rgb(0x3a3a3c));
+		colors.SetColor(ui_color_name(B_TOOL_TIP_TEXT_COLOR),
+			u32_to_rgb(0xf0f0f0));
+	} else {
+		colors.SetColor(ui_color_name(B_WINDOW_TAB_COLOR), u32_to_rgb(0xffcb00));
+		colors.SetColor(ui_color_name(B_WINDOW_TEXT_COLOR), u32_to_rgb(0x000000));
+		colors.SetColor(ui_color_name(B_WINDOW_BORDER_COLOR),
+			u32_to_rgb(0xd8d8d8));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TAB_COLOR),
+			u32_to_rgb(0xe8e8e8));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TEXT_COLOR),
+			u32_to_rgb(0x505050));
+		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_BORDER_COLOR),
+			u32_to_rgb(0xe8e8e8));
+		colors.SetColor(ui_color_name(B_TOOL_TIP_BACKGROUND_COLOR),
+			u32_to_rgb(0xffffd8));
+		colors.SetColor(ui_color_name(B_TOOL_TIP_TEXT_COLOR),
+			u32_to_rgb(0x000000));
+	}
+
+	set_ui_colors(&colors);
+	return 0;
 }
 
 extern "C" int32_t

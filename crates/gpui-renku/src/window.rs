@@ -87,6 +87,7 @@ pub struct RenkuWindowState {
     pub modifiers: Modifiers,
     pub active: bool,
     pub hovered: bool,
+    pub appearance: WindowAppearance,
     pub background_appearance: WindowBackgroundAppearance,
     pub input_handler: Option<PlatformInputHandler>,
     pub native: Option<NativeWindow>,
@@ -155,6 +156,7 @@ impl RenkuWindow {
             modifiers: Modifiers::default(),
             active: true,
             hovered: true,
+            appearance: appearance_from_dark_flag(renku_window::is_system_dark()),
             background_appearance: WindowBackgroundAppearance::Opaque,
             input_handler: None,
             native,
@@ -343,6 +345,13 @@ impl RenkuWindow {
                         }));
                     }
                 }
+                RenkuEvent::AppearanceChanged => {
+                    let next = appearance_from_dark_flag(renku_window::is_system_dark());
+                    self.state.lock().appearance = next;
+                    if let Some(cb) = self.callbacks.borrow_mut().appearance_changed.as_mut() {
+                        cb();
+                    }
+                }
             }
         }
         true
@@ -401,7 +410,7 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        self.state.lock().appearance
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -459,7 +468,11 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        self.state.lock().title = title.to_string();
+        let mut st = self.state.lock();
+        st.title = title.to_string();
+        if let Some(native) = st.native.as_mut() {
+            native.set_title(title);
+        }
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
@@ -599,6 +612,14 @@ impl UnderlaySink for NativeSink<'_> {
         row_stride_bytes: u32,
     ) -> Result<(), String> {
         self.0.present_bgra(pixels, width, height, row_stride_bytes)
+    }
+}
+
+fn appearance_from_dark_flag(is_dark: bool) -> WindowAppearance {
+    if is_dark {
+        WindowAppearance::Dark
+    } else {
+        WindowAppearance::Light
     }
 }
 
@@ -766,5 +787,11 @@ mod tests {
         assert!(bgra_rows_to_rgb24(&[0u8; 400], 100, 10_000, 200).is_empty());
         // Huge declared dims on empty slice must return empty without pre-allocating gigabytes
         assert!(bgra_rows_to_rgb24(&[], 50_000, 50_000, 200_000).is_empty());
+    }
+
+    #[test]
+    fn appearance_maps_system_dark_flag_to_window_appearance() {
+        assert_eq!(appearance_from_dark_flag(false), WindowAppearance::Light);
+        assert_eq!(appearance_from_dark_flag(true), WindowAppearance::Dark);
     }
 }

@@ -27,8 +27,9 @@ enum RenkuEventKind {
 	RENKU_EVENT_MOUSE_DOWN  = 4,
 	RENKU_EVENT_MOUSE_UP    = 5,
 	RENKU_EVENT_MOUSE_WHEEL = 6,
-	RENKU_EVENT_KEY_DOWN    = 7,
-	RENKU_EVENT_KEY_UP      = 8,
+	RENKU_EVENT_KEY_DOWN       = 7,
+	RENKU_EVENT_KEY_UP         = 8,
+	RENKU_EVENT_COLORS_UPDATED = 9,
 };
 
 typedef struct RenkuEvent {
@@ -49,6 +50,7 @@ void    renku_app_shutdown(void);
 RenkuWindowHandle* renku_window_create(const char* title, uint32_t width,
 	uint32_t height, uint32_t flags);
 void    renku_window_destroy(RenkuWindowHandle* handle);
+void    renku_window_set_title(RenkuWindowHandle* handle, const char* title);
 
 int32_t renku_window_present_bgra(RenkuWindowHandle* handle,
 	const uint8_t* pixels, uint32_t width, uint32_t height,

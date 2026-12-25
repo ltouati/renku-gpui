@@ -181,6 +181,11 @@ public:
 			_PushEvent(ev);
 			return;
 		}
+		if (message->what == B_COLORS_UPDATED) {
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_COLORS_UPDATED;
+			_PushEvent(ev);
+		}
 		BView::MessageReceived(message);
 	}
 
@@ -487,6 +492,17 @@ renku_window_destroy(RenkuWindowHandle* handle)
 		handle->window = nullptr;
 	}
 	delete handle;
+}
+
+void
+renku_window_set_title(RenkuWindowHandle* handle, const char* title)
+{
+	if (handle == nullptr || handle->window == nullptr || title == nullptr)
+		return;
+	if (handle->window->Lock()) {
+		handle->window->SetTitle(title);
+		handle->window->Unlock();
+	}
 }
 
 int32_t
