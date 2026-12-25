@@ -67,12 +67,12 @@ where
     let surface_top = if style == ButtonStyle::Primary {
         tint_color(base, 0.85)
     } else {
-        tint_color(base, 0.70)
+        tint_color(base, 0.78)
     };
     let surface_bottom = if style == ButtonStyle::Primary {
         tint_color(base, 1.05)
     } else {
-        tint_color(base, 1.03)
+        tint_color(base, 1.02)
     };
 
     let grad_bands = 8usize;

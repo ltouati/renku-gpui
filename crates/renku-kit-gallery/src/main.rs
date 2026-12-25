@@ -38,23 +38,45 @@ struct GalleryApp {
     scrollbar: ScrollBarState,
     alert: AlertState,
     last_alert_summary: String,
+    no_text: bool,
 }
 
 impl GalleryApp {
-    fn new(initial_tab: usize, show_alert: bool, open_menu: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        initial_tab: usize,
+        show_alert: bool,
+        open_menu: bool,
+        no_text: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let t_str = |s: &str| -> String {
+            if no_text {
+                String::new()
+            } else {
+                s.to_string()
+            }
+        };
         let theme = HaikuTheme::from_system();
-        let mut tabs = TabViewState::new(vec![
-            "Controls & Input".into(),
-            "Menus & Lists".into(),
-            "Alerts & Dialogs".into(),
-        ]);
+        let mut tabs = TabViewState::new(if no_text {
+            vec![
+                "                       ".into(),
+                "                    ".into(),
+                "                      ".into(),
+            ]
+        } else {
+            vec![
+                "Controls & Input".into(),
+                "Menus & Lists".into(),
+                "Alerts & Dialogs".into(),
+            ]
+        });
         tabs.select(initial_tab);
 
-        let mut input = TextInputState::new("Hello from RenkuOS!");
+        let mut input = TextInputState::new(t_str("Hello from RenkuOS!"));
         input.move_end();
 
-        let mut status_bar = StatusBarState::new("Installing renku_spotlight.hpkg...", 100.0)
-            .with_trailing_label("68%");
+        let mut status_bar = StatusBarState::new(t_str("Installing renku_spotlight.hpkg..."), 100.0)
+            .with_trailing_label(t_str("68%"));
         status_bar.set_value(68.0);
 
         let mut menu_field = MenuFieldState::new(vec![
@@ -113,6 +135,7 @@ impl GalleryApp {
             scrollbar,
             alert,
             last_alert_summary: "No alert dismissed yet.".into(),
+            no_text,
         }
     }
 
@@ -238,11 +261,13 @@ impl GalleryApp {
         let t = self.theme;
         let m = t.metrics();
         let sub_fg = tint_color(t.panel_text, 0.65);
+        let no_text = self.no_text;
+        let lbl = |s: String| -> String { if no_text { String::new() } else { s } };
 
         let text_ctrl = renku_text_control(
             &t,
             &self.input,
-            "Type text here...",
+            if no_text { "" } else { "Type text here..." },
             m.plain_font,
             true,
             None,
@@ -250,7 +275,7 @@ impl GalleryApp {
 
         let clear_btn = renku_button(
             &t,
-            "Clear",
+            lbl("Clear".into()),
             ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.input.clear();
@@ -260,7 +285,7 @@ impl GalleryApp {
 
         let primary_btn = renku_button(
             &t,
-            format!("Primary ({})", self.button_clicks),
+            lbl(format!("Primary ({})", self.button_clicks)),
             ButtonStyle::Default,
             cx.listener(|this, _, _, cx| {
                 this.button_clicks += 1;
@@ -269,7 +294,7 @@ impl GalleryApp {
         );
         let std_btn = renku_button(
             &t,
-            "Standard",
+            lbl("Standard".into()),
             ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.button_clicks += 1;
@@ -278,7 +303,7 @@ impl GalleryApp {
         );
         let compact_btn = renku_button(
             &t,
-            "Compact",
+            lbl("Compact".into()),
             ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.button_clicks = 0;
@@ -288,7 +313,7 @@ impl GalleryApp {
 
         let cb1 = renku_checkbox(
             &t,
-            "Subpixel antialiasing",
+            lbl("Subpixel antialiasing".into()),
             self.check_antialias,
             cx.listener(|this, _, _, cx| {
                 this.check_antialias = !this.check_antialias;
@@ -297,7 +322,7 @@ impl GalleryApp {
         );
         let cb2 = renku_checkbox(
             &t,
-            "Live BFS query indexing",
+            lbl("Live BFS query indexing".into()),
             self.check_live_query,
             cx.listener(|this, _, _, cx| {
                 this.check_live_query = !this.check_live_query;
@@ -307,7 +332,7 @@ impl GalleryApp {
 
         let r0 = renku_radio_button(
             &t,
-            "Haiku Light",
+            lbl("Haiku Light".into()),
             self.radio_choice == 0,
             cx.listener(|this, _, _, cx| {
                 this.radio_choice = 0;
@@ -316,7 +341,7 @@ impl GalleryApp {
         );
         let r1 = renku_radio_button(
             &t,
-            "Renku Default",
+            lbl("Renku Default".into()),
             self.radio_choice == 1,
             cx.listener(|this, _, _, cx| {
                 this.radio_choice = 1;
@@ -325,7 +350,7 @@ impl GalleryApp {
         );
         let r2 = renku_radio_button(
             &t,
-            "Dark Slate",
+            lbl("Dark Slate".into()),
             self.radio_choice == 2,
             cx.listener(|this, _, _, cx| {
                 this.radio_choice = 2;
@@ -354,7 +379,7 @@ impl GalleryApp {
 
         let bar_dec = renku_button(
             &t,
-            "-15%",
+            lbl("-15%".into()),
             ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.status_bar.update(-15.0);
@@ -364,7 +389,7 @@ impl GalleryApp {
         );
         let bar_inc = renku_button(
             &t,
-            "+15%",
+            lbl("+15%".into()),
             ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.status_bar.update(15.0);
@@ -374,6 +399,21 @@ impl GalleryApp {
         );
 
         let _ = (sub_fg, slider_dec, slider_inc);
+
+        let mut slider_col = div().w_full().flex().flex_col().gap(px(4.0));
+        if !no_text {
+            slider_col = slider_col.child(
+                div()
+                    .pb(px(2.0))
+                    .text_size(px(m.plain_font))
+                    .text_color(rgb(t.panel_text))
+                    .child(format!(
+                        "BSlider: {}%",
+                        (self.slider_val * 100.0).round() as i32
+                    )),
+            );
+        }
+        slider_col = slider_col.child(renku_slider(&t, self.slider_val, 820.0));
 
         div()
             .w_full()
@@ -410,7 +450,7 @@ impl GalleryApp {
                     .child(
                         div().flex_1().child(renku_labeled_box(
                             &t,
-                            Some("BCheckBox"),
+                            if no_text { None } else { Some("BCheckBox") },
                             div()
                                 .flex()
                                 .flex_col()
@@ -422,7 +462,7 @@ impl GalleryApp {
                     .child(
                         div().flex_1().child(renku_labeled_box(
                             &t,
-                            Some("BRadioButton"),
+                            if no_text { None } else { Some("BRadioButton") },
                             div()
                                 .flex()
                                 .flex_col()
@@ -433,30 +473,13 @@ impl GalleryApp {
                         )),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .pb(px(2.0))
-                            .text_size(px(m.plain_font))
-                            .text_color(rgb(t.panel_text))
-                            .child(format!(
-                                "BSlider: {}%",
-                                (self.slider_val * 100.0).round() as i32
-                            )),
-                    )
-                    .child(renku_slider(&t, self.slider_val, 820.0)),
-            )
+            .child(slider_col)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
-                    .items_end()
+                    .items_center()
                     .gap(px(m.label_spacing))
                     .child(renku_status_bar(&t, &self.status_bar, 588.0, None))
                     .child(bar_dec)
@@ -802,6 +825,7 @@ fn main() {
     let mut show_alert = false;
     let mut open_menu = false;
     let mut borderless = false;
+    let mut no_text = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -819,6 +843,10 @@ fn main() {
             }
             "--borderless" => {
                 borderless = true;
+                i += 1;
+            }
+            "--no-text" => {
+                no_text = true;
                 i += 1;
             }
             _ => i += 1,
@@ -845,7 +873,9 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| GalleryApp::new(initial_tab, show_alert, open_menu, cx));
+                let view = cx.new(|cx| {
+                    GalleryApp::new(initial_tab, show_alert, open_menu, no_text, cx)
+                });
                 let focus = view.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
                 view

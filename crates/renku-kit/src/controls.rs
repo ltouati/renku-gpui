@@ -53,7 +53,11 @@ pub fn renku_labeled_box<C: IntoElement>(
     let m = theme.metrics();
     let border_col = tint_color(theme.panel_bg, 1.26);
     let inner_hi = tint_color(theme.panel_bg, 0.65);
-    let label_offset = (m.plain_font * 0.55).round();
+    let label_offset = if label.is_some() {
+        (m.plain_font * 0.55).round()
+    } else {
+        0.0
+    };
 
     let mut wrapper = div()
         .w_full()
@@ -146,18 +150,18 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
 
 /// Pixel-exact geometric diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
 fn renku_checkmark_x(color: u32) -> Div {
-    let mut grid = div().w(px(10.0)).h(px(10.0)).relative();
-    for i in 0..9 {
+    let mut grid = div().w(px(12.0)).h(px(12.0)).relative();
+    for i in 0..10 {
         let a = i as f32;
-        let b = (8 - i) as f32;
+        let b = (9 - i) as f32;
         grid = grid
             .child(
                 div()
                     .absolute()
                     .left(px(a))
                     .top(px(a))
-                    .w(px(2.0))
-                    .h(px(2.0))
+                    .w(px(3.0))
+                    .h(px(3.0))
                     .bg(rgb(color)),
             )
             .child(
@@ -165,8 +169,8 @@ fn renku_checkmark_x(color: u32) -> Div {
                     .absolute()
                     .left(px(b))
                     .top(px(a))
-                    .w(px(2.0))
-                    .h(px(2.0))
+                    .w(px(3.0))
+                    .h(px(3.0))
                     .bg(rgb(color)),
             );
     }

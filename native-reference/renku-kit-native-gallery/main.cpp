@@ -60,34 +60,46 @@ ComputeGalleryFrame(bool borderless)
 
 class NativeGalleryWindow : public BWindow {
 public:
-	NativeGalleryWindow(int initialTab, bool showAlert, bool borderless)
+	NativeGalleryWindow(int initialTab, bool showAlert, bool borderless, bool noText)
 		: BWindow(ComputeGalleryFrame(borderless),
 			"RenkuOS Interface Kit Gallery (Native C++)",
 			borderless ? B_NO_BORDER_WINDOW_LOOK : B_TITLED_WINDOW_LOOK,
 			B_NORMAL_WINDOW_FEEL, B_QUIT_ON_WINDOW_CLOSE),
 		  fTabView(NULL),
-		  fShowAlert(showAlert)
+		  fShowAlert(showAlert),
+		  fNoText(noText)
 	{
+		auto T = [noText](const char* s) -> const char* { return noText ? "" : s; };
+		auto setBtnMin = [noText](BButton* b) {
+			if (noText)
+				b->SetExplicitSize(BSize(111, 44));
+		};
+
 		fTabView = new BTabView("tabs", B_WIDTH_FROM_LABEL);
 		fTabView->SetBorder(B_FANCY_BORDER);
 
 		// ---- Tab 0: Controls & Input ----
-		BView* tab0 = new BView("Controls & Input", B_WILL_DRAW);
+		BView* tab0 = new BView(noText ? "                       " : "Controls & Input", B_WILL_DRAW);
 		tab0->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
-		BTextControl* textCtrl = new BTextControl("input", NULL, "Hello from RenkuOS!", NULL);
-		BButton* clearBtn = new BButton("clear", "Clear", NULL);
+		BTextControl* textCtrl = new BTextControl("input", NULL, T("Hello from RenkuOS!"), NULL);
+		BButton* clearBtn = new BButton("clear", T("Clear"), NULL);
+		setBtnMin(clearBtn);
 
-		BButton* primaryBtn = new BButton("primary", "Primary (0)", NULL);
+		BButton* primaryBtn = new BButton("primary", T("Primary (0)"), NULL);
+		setBtnMin(primaryBtn);
 		primaryBtn->MakeDefault(true);
-		BButton* stdBtn = new BButton("std", "Standard", NULL);
-		BButton* compactBtn = new BButton("compact", "Compact", NULL);
+		BButton* stdBtn = new BButton("std", T("Standard"), NULL);
+		setBtnMin(stdBtn);
+		BButton* compactBtn = new BButton("compact", T("Compact"), NULL);
+		setBtnMin(compactBtn);
 
 		BBox* checkBoxGroup = new BBox("checkbox_group");
-		checkBoxGroup->SetLabel("BCheckBox");
-		BCheckBox* cb1 = new BCheckBox("cb1", "Subpixel antialiasing", NULL);
+		if (!noText)
+			checkBoxGroup->SetLabel("BCheckBox");
+		BCheckBox* cb1 = new BCheckBox("cb1", T("Subpixel antialiasing"), NULL);
 		cb1->SetValue(B_CONTROL_ON);
-		BCheckBox* cb2 = new BCheckBox("cb2", "Live BFS query indexing", NULL);
+		BCheckBox* cb2 = new BCheckBox("cb2", T("Live BFS query indexing"), NULL);
 		BLayoutBuilder::Group<>(checkBoxGroup, B_VERTICAL, B_USE_HALF_ITEM_SPACING)
 			.SetInsets(B_USE_DEFAULT_SPACING, B_USE_BIG_INSETS, B_USE_DEFAULT_SPACING,
 				B_USE_DEFAULT_SPACING)
@@ -96,11 +108,12 @@ public:
 			.AddGlue();
 
 		BBox* radioGroup = new BBox("radio_group");
-		radioGroup->SetLabel("BRadioButton");
-		BRadioButton* r0 = new BRadioButton("r0", "Haiku Light", NULL);
-		BRadioButton* r1 = new BRadioButton("r1", "Renku Default", NULL);
+		if (!noText)
+			radioGroup->SetLabel("BRadioButton");
+		BRadioButton* r0 = new BRadioButton("r0", T("Haiku Light"), NULL);
+		BRadioButton* r1 = new BRadioButton("r1", T("Renku Default"), NULL);
 		r1->SetValue(B_CONTROL_ON);
-		BRadioButton* r2 = new BRadioButton("r2", "Dark Slate", NULL);
+		BRadioButton* r2 = new BRadioButton("r2", T("Dark Slate"), NULL);
 		BLayoutBuilder::Group<>(radioGroup, B_VERTICAL, B_USE_HALF_ITEM_SPACING)
 			.SetInsets(B_USE_DEFAULT_SPACING, B_USE_BIG_INSETS, B_USE_DEFAULT_SPACING,
 				B_USE_DEFAULT_SPACING)
@@ -109,18 +122,20 @@ public:
 			.Add(r2)
 			.AddGlue();
 
-		BSlider* slider = new BSlider("slider", "BSlider: 65%", NULL, 0, 100, B_HORIZONTAL);
+		BSlider* slider = new BSlider("slider", noText ? NULL : "BSlider: 65%", NULL, 0, 100, B_HORIZONTAL);
 		slider->SetValue(65);
 		slider->SetHashMarks(B_HASH_MARKS_BOTTOM);
 		slider->SetHashMarkCount(11);
 		slider->UseFillColor(true);
 
-		BStatusBar* statusBar = new BStatusBar("status", "Installing renku_spotlight.hpkg...", "68%");
+		BStatusBar* statusBar = new BStatusBar("status", T("Installing renku_spotlight.hpkg..."), T("68%"));
 		statusBar->SetMaxValue(100.0f);
 		statusBar->SetTo(68.0f);
 
-		BButton* barDec = new BButton("bar_dec", "-15%", NULL);
-		BButton* barInc = new BButton("bar_inc", "+15%", NULL);
+		BButton* barDec = new BButton("bar_dec", T("-15%"), NULL);
+		setBtnMin(barDec);
+		BButton* barInc = new BButton("bar_inc", T("+15%"), NULL);
+		setBtnMin(barInc);
 
 		BLayoutBuilder::Group<>(tab0, B_VERTICAL, B_USE_DEFAULT_SPACING)
 			.SetInsets(B_USE_WINDOW_SPACING)
@@ -150,7 +165,7 @@ public:
 		fTabView->AddTab(tab0);
 
 		// ---- Tab 1: Menus & Lists ----
-		BView* tab1 = new BView("Menus & Lists", B_WILL_DRAW);
+		BView* tab1 = new BView(noText ? "                    " : "Menus & Lists", B_WILL_DRAW);
 		tab1->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
 		BPopUpMenu* popup = new BPopUpMenu("HiDPI (2x)");
@@ -213,7 +228,7 @@ public:
 		fTabView->AddTab(tab1);
 
 		// ---- Tab 2: Alerts & Dialogs ----
-		BView* tab2 = new BView("Alerts & Dialogs", B_WILL_DRAW);
+		BView* tab2 = new BView(noText ? "                      " : "Alerts & Dialogs", B_WILL_DRAW);
 		tab2->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
 		BButton* infoBtn = new BButton("info", "Info Alert", new BMessage(MSG_BTN_INFO));
@@ -247,7 +262,8 @@ public:
 		if (initialTab == 0) {
 			primaryBtn->MakeDefault(true);
 			textCtrl->MakeFocus(true);
-			textCtrl->TextView()->Select(19, 19);
+			if (!noText)
+				textCtrl->TextView()->Select(19, 19);
 		}
 	}
 
@@ -299,6 +315,7 @@ public:
 private:
 	BTabView* fTabView;
 	bool fShowAlert;
+	bool fNoText;
 };
 
 int
@@ -307,6 +324,7 @@ main(int argc, char** argv)
 	int initialTab = 0;
 	bool showAlert = false;
 	bool borderless = false;
+	bool noText = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--tab") == 0 && i + 1 < argc) {
 			initialTab = atoi(argv[++i]);
@@ -314,11 +332,13 @@ main(int argc, char** argv)
 			showAlert = true;
 		} else if (strcmp(argv[i], "--borderless") == 0) {
 			borderless = true;
+		} else if (strcmp(argv[i], "--no-text") == 0) {
+			noText = true;
 		}
 	}
 
 	BApplication app("application/x-vnd.RenkuOS-KitNativeGallery");
-	NativeGalleryWindow* win = new NativeGalleryWindow(initialTab, showAlert, borderless);
+	NativeGalleryWindow* win = new NativeGalleryWindow(initialTab, showAlert, borderless, noText);
 	win->Show();
 	app.Run();
 	return 0;
