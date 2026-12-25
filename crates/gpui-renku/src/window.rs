@@ -110,6 +110,14 @@ pub struct RenkuWindow {
 }
 
 impl RenkuWindow {
+    pub(crate) fn set_window_title_native(&self, title: &str) {
+        let mut st = self.state.lock();
+        st.title = title.to_string();
+        if let Some(native) = st.native.as_mut() {
+            native.set_title(title);
+        }
+    }
+
     pub fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -468,11 +476,7 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        let mut st = self.state.lock();
-        st.title = title.to_string();
-        if let Some(native) = st.native.as_mut() {
-            native.set_title(title);
-        }
+        self.set_window_title_native(title);
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {

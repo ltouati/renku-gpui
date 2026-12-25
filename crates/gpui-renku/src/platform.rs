@@ -415,7 +415,7 @@ impl PlatformWindow for WindowProxy {
         self.0.background_appearance()
     }
     fn set_title(&mut self, title: &str) {
-        self.0.state.lock().title = title.to_string();
+        self.0.set_window_title_native(title);
     }
     fn set_background_appearance(&self, background_appearance: gpui::WindowBackgroundAppearance) {
         self.0.state.lock().background_appearance = background_appearance;
