@@ -67,10 +67,10 @@ where
     let recess_tl = 0xd1d1d1;
     let recess_br = 0xdfdfdf;
     let frame_border = 0x979797;
-    let active_top = 0xe1e1e1;
-    let active_bot = 0xd1d1d1;
-    let active_bevel_tl = 0xe7e7e7;
-    let active_bevel_br = 0xc8c8c8;
+    let active_top = tint_color(theme.panel_bg, 0.75);
+    let active_bot = tint_color(theme.panel_bg, 1.03);
+    let active_bevel_tl = tint_color(theme.panel_bg, 0.60);
+    let active_bevel_br = tint_color(theme.panel_bg, 1.07);
     let inactive_top = 0xbfbfbf;
     let inactive_bot = 0xc6c6c6;
     let tab_h = (m.plain_font + 18.0).ceil();
@@ -85,7 +85,11 @@ where
     };
 
     if active {
-        let active_rows = (tab_h as usize).saturating_sub(5).max(8);
+        let mut active_rows = haiku_vertical_gradient(
+            &[(active_top, 0.0), (active_bot, 255.0)],
+            (tab_h as usize).saturating_sub(6).max(8),
+        );
+        active_rows.push(active_bot);
         div()
             .h(px(tab_h))
             .w_full()
@@ -114,7 +118,7 @@ where
                                     .border_b_1()
                                     .border_r_1()
                                     .border_color(rgb(active_bevel_br))
-                                    .child(make_grad(active_top, active_bot, active_rows))
+                                    .child(haiku_gradient_layer(active_rows))
                                     .child(
                                         div()
                                             .size_full()

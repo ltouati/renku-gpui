@@ -458,11 +458,15 @@ where
     let label_str: String = label.into();
     let sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
     let dot_sz = 6.0;
-    let ring_bg = if state.enabled {
-        0xfcfcfc
+    let (ring_top, ring_bot) = if state.enabled {
+        (0xf9f9f9, 0xffffff)
     } else {
-        0xf0f0f0
+        (0xf0f0f0, 0xf7f7f7)
     };
+    let ring_grad = haiku_gradient_layer(haiku_vertical_gradient(
+        &[(ring_top, 0.0), (ring_bot, 255.0)],
+        (sz as usize).saturating_sub(4).max(4),
+    ));
     let ring_recess = if state.enabled {
         0xcccccc
     } else {
@@ -486,17 +490,14 @@ where
         tint_color(theme.panel_bg, 1.38)
     };
 
-    let mut inner_circle = div()
+    let mut dot_wrap = div()
         .size_full()
-        .rounded(px((sz - 2.0) / 2.0))
-        .bg(rgb(ring_bg))
-        .border_1()
-        .border_color(rgb(ring_border))
+        .relative()
         .flex()
         .items_center()
         .justify_center();
     if selected {
-        inner_circle = inner_circle.child(
+        dot_wrap = dot_wrap.child(
             div()
                 .w(px(dot_sz))
                 .h(px(dot_sz))
@@ -504,6 +505,16 @@ where
                 .bg(rgb(dot_col)),
         );
     }
+
+    let inner_circle = div()
+        .size_full()
+        .relative()
+        .overflow_hidden()
+        .rounded(px((sz - 2.0) / 2.0))
+        .border_1()
+        .border_color(rgb(ring_border))
+        .child(ring_grad)
+        .child(dot_wrap);
 
     let ring = div()
         .w(px(sz))
@@ -577,9 +588,7 @@ pub fn renku_slider_full(
     let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.80 } else { 0.90 });
 
     // Exact 6-row recessed HaikuControlLook::DrawSliderBar groove (y=4..10)
-    let bar_rows: [u32; 6] = if state.enabled {
-        [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
-    } else {
+    let bar_rows: [u32; 6] = if !state.enabled {
         [
             theme.panel_bg,
             0x989898,
@@ -588,6 +597,10 @@ pub fn renku_slider_full(
             0xa2a2a2,
             theme.panel_bg,
         ]
+    } else if fill_color.is_some() {
+        [0xc8c8c8, 0x6c6c6c, 0xd1d1d1, 0xdfdfdf, 0x818181, 0xe5e5e5]
+    } else {
+        [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
     };
     let mut bar_groove = div()
         .absolute()
@@ -605,8 +618,8 @@ pub fn renku_slider_full(
         );
     if let Some(fc) = fill_color {
         let fc_top_b = tint_color(fc, 1.50);
-        let fc_top = tint_color(fc, 0.90);
-        let fc_bot = tint_color(fc, 0.80);
+        let fc_top = 0x4499f2;
+        let fc_bot = 0x5babff;
         let fc_bot_b = tint_color(fc, 1.40);
         bar_groove = bar_groove.child(
             div()
@@ -626,18 +639,28 @@ pub fn renku_slider_full(
 
     let thumb = match thumb_style {
         SliderThumbStyle::Block => {
-            let thumb_grad = div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .flex_col()
-                .children((0..8).map(move |row| {
-                    let t = row as f32 / 7.0;
-                    div()
-                        .w_full()
-                        .flex_1()
-                        .bg(rgb(lerp_color(thumb_top, thumb_bot, t)))
-                }));
+            let thumb_colors = if state.enabled {
+                haiku_vertical_gradient(
+                    &[
+                        (tint_color(theme.control_bg, 0.60), 0.0),
+                        (tint_color(theme.control_bg, 0.75), 132.0),
+                        (tint_color(theme.control_bg, 0.90), 136.0),
+                        (tint_color(theme.control_bg, 1.005), 255.0),
+                    ],
+                    9,
+                )
+            } else {
+                haiku_vertical_gradient(
+                    &[
+                        (tint_color(theme.control_bg, 0.80), 0.0),
+                        (tint_color(theme.control_bg, 0.875), 132.0),
+                        (tint_color(theme.control_bg, 0.95), 136.0),
+                        (tint_color(theme.control_bg, 1.00), 255.0),
+                    ],
+                    9,
+                )
+            };
+            let thumb_grad = haiku_gradient_layer(thumb_colors);
 
             let shadow_col = if state.enabled { 0xa5a5a5 } else { theme.panel_bg };
             div()
@@ -712,19 +735,22 @@ pub fn renku_slider_full(
         }
     };
 
+    let hash_span = (width_px - 12.0).max(0.0);
     let hash_row = div()
         .absolute()
         .top(px(19.0))
-        .left(px(5.0))
-        .w(px((width_px - 10.0).max(0.0)))
+        .left(px(0.0))
+        .w(px(width_px))
         .h(px(3.0))
-        .flex()
-        .flex_row()
-        .justify_between()
-        .children((0..11).map(|_| {
+        .relative()
+        .children((0..11).map(move |i| {
+            let x = (5.0 + (i as f32) * hash_span / 10.0).floor();
             div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(x))
                 .w(px(2.0))
-                .h(px(4.0))
+                .h(px(3.0))
                 .flex()
                 .flex_row()
                 .child(div().w(px(1.0)).h_full().bg(rgb(tick_dark)))

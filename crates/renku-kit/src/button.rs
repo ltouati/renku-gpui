@@ -103,14 +103,14 @@ where
     };
 
     let bevel_top = if !state.enabled {
-        tint_color(base, 0.72)
+        0xebebeb
     } else if state.pressed {
         0xb8b8b8
     } else {
         0xf8f8f8
     };
     let bevel_bottom = if !state.enabled {
-        tint_color(base, 1.05)
+        0xdedede
     } else if state.pressed {
         0xc6c6c6
     } else {

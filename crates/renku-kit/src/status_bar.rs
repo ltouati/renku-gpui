@@ -67,8 +67,12 @@ pub fn renku_status_bar(
     let m = theme.metrics();
     let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
     let frac = state.fraction();
-    let inner_w = (width_px - 2.0).max(0.0);
-    let filled_w = (inner_w * frac).floor();
+    let inner_w = width_px.max(0.0);
+    let filled_w = if frac >= 1.0 {
+        inner_w
+    } else {
+        ((width_px - 1.0).max(0.0) * frac).floor()
+    };
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
 
     // Exact HaikuControlLook::DrawStatusBar border colors:
@@ -80,7 +84,7 @@ pub fn renku_status_bar(
     let filled_br_border = tint_color(fill_col, 1.45);
     let track_top = tint_color(theme.panel_bg, 0.25);
     let track_bot = tint_color(theme.panel_bg, 0.06);
-    let edge_shadow = tint_color(theme.panel_bg, 1.18);
+    let edge_shadow = tint_color(theme.panel_bg, 0.50);
 
     let mut container = div().w(px(width_px)).flex().flex_col().gap(px(4.0));
 
@@ -185,13 +189,11 @@ pub fn renku_status_bar(
         .w(px(width_px))
         .h(px(bar_h))
         .border_t_1()
-        .border_l_1()
         .border_color(rgb(outer_tl))
         .child(
             div()
                 .size_full()
                 .border_b_1()
-                .border_r_1()
                 .border_color(rgb(outer_br))
                 .child(bar_row),
         );
