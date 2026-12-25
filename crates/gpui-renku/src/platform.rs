@@ -282,10 +282,16 @@ impl Platform for RenkuPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        if let Some(text) = renku_window::clipboard_get_text() {
+            return Some(ClipboardItem::new_string(text));
+        }
         self.clipboard.lock().clone()
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
+        if let Some(text) = item.text() {
+            let _ = renku_window::clipboard_set_text(&text);
+        }
         *self.clipboard.lock() = Some(item);
     }
 

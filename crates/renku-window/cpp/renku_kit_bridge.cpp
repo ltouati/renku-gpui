@@ -10,6 +10,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Clipboard.h>
 #include <Entry.h>
 #include <Font.h>
 #include <IconUtils.h>
@@ -292,4 +293,63 @@ renku_kit_load_system_icon_bgra(const char* icon_name, uint32_t size,
 		return -3;
 
 	return copy_bitmap_bgra(bitmap, size, out_bgra);
+}
+
+static constexpr uint32_t kMaxClipboardBytes = 4U * 1024U * 1024U;
+
+extern "C" int32_t
+renku_clipboard_set_text(const char* text, uint32_t len)
+{
+	if (be_app == nullptr || be_clipboard == nullptr || len > kMaxClipboardBytes)
+		return -1;
+	if (len > 0 && text == nullptr)
+		return -1;
+	if (!be_clipboard->Lock())
+		return -2;
+
+	status_t st = be_clipboard->Clear();
+	if (st == B_OK) {
+		BMessage* clip = be_clipboard->Data();
+		if (clip != nullptr) {
+			st = clip->AddData("text/plain", B_MIME_TYPE,
+				len > 0 ? text : "", len);
+			if (st == B_OK)
+				st = be_clipboard->Commit();
+		} else {
+			st = B_ERROR;
+		}
+	}
+	be_clipboard->Unlock();
+	return st == B_OK ? 0 : -3;
+}
+
+extern "C" int32_t
+renku_clipboard_get_text(char* out_buf, uint32_t out_cap, uint32_t* out_len)
+{
+	if (out_len != nullptr)
+		*out_len = 0;
+	if (be_app == nullptr || be_clipboard == nullptr || out_buf == nullptr
+		|| out_cap == 0 || out_len == nullptr) {
+		return -1;
+	}
+	if (!be_clipboard->Lock())
+		return -2;
+
+	int32_t rc = -3;
+	BMessage* clip = be_clipboard->Data();
+	if (clip != nullptr) {
+		const void* data = nullptr;
+		ssize_t size = 0;
+		if (clip->FindData("text/plain", B_MIME_TYPE, &data, &size) == B_OK
+			&& data != nullptr && size >= 0) {
+			uint32_t copyLen = static_cast<uint32_t>(
+				size > static_cast<ssize_t>(out_cap) ? out_cap : size);
+			if (copyLen > 0)
+				std::memcpy(out_buf, data, copyLen);
+			*out_len = copyLen;
+			rc = 0;
+		}
+	}
+	be_clipboard->Unlock();
+	return rc;
 }

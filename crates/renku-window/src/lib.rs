@@ -13,6 +13,9 @@ use std::path::Path;
 /// Maximum supported native HVIF icon rasterization size (`512×512` = 1 MiB BGRA).
 pub const MAX_ICON_SIZE: u32 = 512;
 
+/// Maximum UTF-8 byte length accepted for native `be_clipboard` text reads/writes (4 MiB).
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
 /// Validates `size` against `1..=MAX_ICON_SIZE` and computes the required BGRA
 /// byte buffer length without integer overflow.
 pub fn validated_icon_buf_len(size: u32) -> Option<usize> {
@@ -183,6 +186,12 @@ mod sys {
             out_bgra: *mut u8,
             out_len: u32,
         ) -> i32;
+        pub fn renku_clipboard_set_text(text: *const c_char, len: u32) -> i32;
+        pub fn renku_clipboard_get_text(
+            out_buf: *mut c_char,
+            out_cap: u32,
+            out_len: *mut u32,
+        ) -> i32;
     }
 }
 
@@ -308,6 +317,48 @@ pub fn load_system_icon_bgra(icon_name: &str, size: u32) -> Option<Vec<u8>> {
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = (icon_name, byte_len);
+    }
+    None
+}
+
+/// Writes UTF-8 plain text into Haiku/RenkuOS's system `be_clipboard`.
+/// Returns `false` if the payload exceeds `MAX_CLIPBOARD_BYTES` or on non-Haiku hosts.
+pub fn clipboard_set_text(text: &str) -> bool {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let Ok(len) = u32::try_from(text.len()) else {
+            return false;
+        };
+        unsafe { sys::renku_clipboard_set_text(text.as_ptr().cast::<c_char>(), len) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+/// Reads UTF-8 plain text from Haiku/RenkuOS's system `be_clipboard` (up to 64 KiB).
+pub fn clipboard_get_text() -> Option<String> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut out_len: u32 = 0;
+        let rc = unsafe {
+            sys::renku_clipboard_get_text(
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as u32,
+                &mut out_len,
+            )
+        };
+        if rc == 0 {
+            let n = (out_len as usize).min(buf.len());
+            buf.truncate(n);
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
     }
     None
 }
@@ -580,6 +631,12 @@ mod tests {
         win.set_title("Updated");
         assert!(!is_system_dark());
         assert!(!apply_system_theme(&SystemThemeRaw::default(), true));
+        const { assert!(MAX_CLIPBOARD_BYTES >= 1024 * 1024) };
+        assert!(!clipboard_set_text("hello"));
+        assert_eq!(clipboard_get_text(), None);
+        // Oversized payload rejected before FFI
+        let huge = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(!clipboard_set_text(&huge));
     }
 
     #[test]
