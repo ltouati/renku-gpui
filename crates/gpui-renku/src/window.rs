@@ -572,6 +572,21 @@ impl PlatformWindow for RenkuWindow {
             if let Ok(path) = present.present_frame(&mut sink, None, pixels, w, h, stride) {
                 *last_present_path = path;
             }
+        } else if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for y in 0..h as usize {
+                let row = &pixels[y * (stride as usize)..y * (stride as usize) + (w as usize) * 4];
+                for px in row.chunks_exact(4) {
+                    rgb.push(px[2]); // R
+                    rgb.push(px[1]); // G
+                    rgb.push(px[0]); // B
+                }
+            }
+            let header = format!("P6\n{w} {h}\n255\n");
+            let mut out = Vec::with_capacity(header.len() + rgb.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(&rgb);
+            let _ = std::fs::write(dump_path, out);
         }
     }
 

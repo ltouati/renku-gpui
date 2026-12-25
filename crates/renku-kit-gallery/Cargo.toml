@@ -9,3 +9,4 @@ description = "Interactive Interface Kit widget gallery showcasing every renku-k
 gpui = { version = "0.3.0", default-features = false }
 gpui-renku = { path = "../gpui-renku" }
 renku-kit = { path = "../renku-kit" }
+renku-window = { path = "../renku-window" }

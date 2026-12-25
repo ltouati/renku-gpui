@@ -2481,6 +2481,7 @@ dependencies = [
  "gpui",
  "gpui-renku",
  "renku-kit",
+ "renku-window",
 ]
 
 [[package]]
