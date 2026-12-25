@@ -6,18 +6,30 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 WIDGETS = [
-    ("button_standard",     10,  10, 111, 44),
-    ("button_default",     140,  10, 117, 50),
-    ("checkbox_off",       280,  10,  20, 20),
-    ("checkbox_on",        320,  10,  20, 20),
-    ("radio_off",          360,  10,  20, 20),
-    ("radio_on",           400,  10,  20, 20),
-    ("slider_65",           10,  80, 300, 24),
-    ("statusbar_68",       340,  80, 300, 29),
-    ("tab_active",          10, 140, 140, 36),
-    ("tab_inactive",       180, 140, 140, 36),
-    ("menufield",           10, 200, 220, 34),
-    ("textcontrol_focused",260, 200, 300, 32),
+    ("button_standard",      10,  10, 111, 44),
+    ("button_default",      135,  10, 117, 50),
+    ("button_pressed",      265,  10, 111, 44),
+    ("button_focused",      390,  10, 111, 44),
+    ("button_disabled",     515,  10, 111, 44),
+    ("checkbox_off",         10,  75,  20, 20),
+    ("checkbox_on",          45,  75,  20, 20),
+    ("checkbox_disabled_on", 80,  75,  20, 20),
+    ("radio_off",           130,  75,  20, 20),
+    ("radio_on",            165,  75,  20, 20),
+    ("radio_disabled_on",   200,  75,  20, 20),
+    ("slider_65",            10, 115, 300, 24),
+    ("slider_disabled",     330, 115, 300, 24),
+    ("statusbar_0",          10, 155, 300, 29),
+    ("statusbar_68",        330, 155, 300, 29),
+    ("statusbar_100",        10, 195, 300, 29),
+    ("tab_active",           10, 240, 140, 36),
+    ("tab_inactive",        170, 240, 140, 36),
+    ("menufield_normal",     10, 295, 220, 34),
+    ("menufield_disabled",  250, 295, 220, 34),
+    ("textcontrol_normal",   10, 345, 300, 32),
+    ("textcontrol_focused", 330, 345, 300, 32),
+    ("textcontrol_disabled", 10, 390, 300, 32),
+    ("separator_horizontal",330, 405, 220,  2),
 ]
 
 
@@ -44,8 +56,8 @@ def main():
         nat = Image.open(g_path).convert("RGB")
         gpu = sheet.crop((x, y, x + w, y + h))
 
-        a = np.asarray(nat, dtype=np.int16)
-        b = np.asarray(gpu, dtype=np.int16)
+        a = np.asarray(nat, dtype=np.float32)
+        b = np.asarray(gpu, dtype=np.float32)
         diff = np.abs(a - b)
         max_ch = diff.max(axis=2)
 

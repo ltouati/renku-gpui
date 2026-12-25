@@ -5,12 +5,11 @@
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT,
-    HaikuTheme, lerp_color, tint_color,
+    B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, div, px, rgb, rgba,
+    Styled, Window, div, px, rgb,
 };
 
 /// Authentic `BSeparatorView` 2px etched hairline divider (dark top, light bottom).
@@ -148,12 +147,12 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
         .child(label.into())
 }
 
-/// Pixel-exact geometric diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
+/// Pixel-exact 10x10 geometric diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
 fn renku_checkmark_x(color: u32) -> Div {
-    let mut grid = div().w(px(12.0)).h(px(12.0)).relative();
-    for i in 0..10 {
+    let mut grid = div().w(px(10.0)).h(px(10.0)).relative();
+    for i in 0..8 {
         let a = i as f32;
-        let b = (9 - i) as f32;
+        let b = (7 - i) as f32;
         grid = grid
             .child(
                 div()
@@ -187,34 +186,116 @@ pub fn renku_checkbox<F>(
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    renku_checkbox_with_state(theme, label, checked, ControlState::NORMAL, on_toggle)
+}
+
+/// Authentic `BCheckBox` with `ControlState` support (normal, focused, disabled).
+pub fn renku_checkbox_with_state<F>(
+    theme: &HaikuTheme,
+    label: impl Into<String>,
+    checked: bool,
+    state: ControlState,
+    on_toggle: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
     let m = theme.metrics();
+    let label_str: String = label.into();
     let box_sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
-    let mut box_div = div()
-        .w(px(box_sz))
-        .h(px(box_sz))
-        .bg(rgb(theme.doc_bg))
-        .border_1()
-        .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_3_TINT)))
-        .rounded(px(1.0))
+    let recess_tl = if state.enabled {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let recess_br = if state.enabled {
+        tint_color(theme.panel_bg, 0.62)
+    } else {
+        theme.panel_bg
+    };
+    let box_bg = if state.enabled {
+        0xfcfcfc
+    } else {
+        0xf0f0f0
+    };
+    let box_border_tl = if !state.enabled {
+        0xb7b7b7
+    } else if state.focused {
+        theme.navigation_base
+    } else {
+        0x818181
+    };
+    let box_border_br = if !state.enabled {
+        0xb7b7b7
+    } else if state.focused {
+        theme.navigation_base
+    } else {
+        0x858585
+    };
+    let mark_col = if state.enabled {
+        theme.control_mark
+    } else {
+        lerp_color(theme.control_mark, 0xf0f0f0, 0.50)
+    };
+    let text_col = if state.enabled {
+        theme.panel_text
+    } else {
+        tint_color(theme.panel_bg, 1.38)
+    };
+
+    let mut interior = div()
+        .size_full()
+        .bg(rgb(box_bg))
         .flex()
         .items_center()
         .justify_center();
     if checked {
-        box_div = box_div.child(renku_checkmark_x(theme.control_mark));
+        interior = interior.child(renku_checkmark_x(mark_col));
     }
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(m.label_spacing))
-        .on_mouse_down(MouseButton::Left, on_toggle)
-        .child(box_div)
+
+    let box_div = div()
+        .w(px(box_sz))
+        .h(px(box_sz))
+        .flex_shrink_0()
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(recess_tl))
         .child(
             div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(recess_br))
+                .child(
+                    div()
+                        .size_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(box_border_tl))
+                        .child(
+                            div()
+                                .size_full()
+                                .border_b_1()
+                                .border_r_1()
+                                .border_color(rgb(box_border_br))
+                                .child(interior),
+                        ),
+                ),
+        );
+
+    let mut row = div().flex().flex_row().items_center().child(box_div);
+    if state.enabled {
+        row = row.on_mouse_down(MouseButton::Left, on_toggle);
+    }
+    if !label_str.is_empty() {
+        row = row.gap(px(m.label_spacing)).child(
+            div()
                 .text_size(px(m.plain_font))
-                .text_color(rgb(theme.panel_text))
-                .child(label.into()),
-        )
+                .text_color(rgb(text_col))
+                .child(label_str),
+        );
+    }
+    row
 }
 
 /// Authentic `BRadioButton` with circular dot indicator.
@@ -227,152 +308,236 @@ pub fn renku_radio_button<F>(
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    renku_radio_button_with_state(theme, label, selected, ControlState::NORMAL, on_select)
+}
+
+/// Authentic `BRadioButton` with `ControlState` support (normal, focused, disabled).
+pub fn renku_radio_button_with_state<F>(
+    theme: &HaikuTheme,
+    label: impl Into<String>,
+    selected: bool,
+    state: ControlState,
+    on_select: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
     let m = theme.metrics();
+    let label_str: String = label.into();
     let sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
-    let dot_sz = (sz * 0.45).round().max(7.0);
-    let mut ring = div()
-        .w(px(sz))
-        .h(px(sz))
-        .rounded(px(sz / 2.0))
-        .bg(rgb(theme.doc_bg))
+    let dot_sz = 6.0;
+    let ring_bg = if state.enabled {
+        0xfcfcfc
+    } else {
+        0xf0f0f0
+    };
+    let ring_recess = if state.enabled {
+        0xcccccc
+    } else {
+        theme.panel_bg
+    };
+    let ring_border = if !state.enabled {
+        0xbcbcbc
+    } else if state.focused {
+        theme.navigation_base
+    } else {
+        0x828282
+    };
+    let dot_col = if state.enabled {
+        theme.control_mark
+    } else {
+        lerp_color(theme.control_mark, 0xf0f0f0, 0.50)
+    };
+    let text_col = if state.enabled {
+        theme.panel_text
+    } else {
+        tint_color(theme.panel_bg, 1.38)
+    };
+
+    let mut inner_circle = div()
+        .size_full()
+        .rounded(px((sz - 2.0) / 2.0))
+        .bg(rgb(ring_bg))
         .border_1()
-        .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_3_TINT)))
+        .border_color(rgb(ring_border))
         .flex()
         .items_center()
         .justify_center();
     if selected {
-        ring = ring.child(
+        inner_circle = inner_circle.child(
             div()
                 .w(px(dot_sz))
                 .h(px(dot_sz))
                 .rounded(px(dot_sz / 2.0))
-                .bg(rgb(theme.control_mark)),
+                .bg(rgb(dot_col)),
         );
     }
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(m.label_spacing))
-        .on_mouse_down(MouseButton::Left, on_select)
-        .child(ring)
-        .child(
+
+    let ring = div()
+        .w(px(sz))
+        .h(px(sz))
+        .flex_shrink_0()
+        .rounded(px(sz / 2.0))
+        .border_1()
+        .border_color(rgb(ring_recess))
+        .child(inner_circle);
+
+    let mut row = div().flex().flex_row().items_center().child(ring);
+    if state.enabled {
+        row = row.on_mouse_down(MouseButton::Left, on_select);
+    }
+    if !label_str.is_empty() {
+        row = row.gap(px(m.label_spacing)).child(
             div()
                 .text_size(px(m.plain_font))
-                .text_color(rgb(theme.panel_text))
-                .child(label.into()),
-        )
+                .text_color(rgb(text_col))
+                .child(label_str),
+        );
+    }
+    row
 }
 
-/// Authentic Haiku `BSlider` horizontal bar matching `HaikuControlLook::DrawSliderBar`
-/// and `DrawSliderThumb`: 5-row recessed groove with bottom highlight, 17x14 beveled
-/// gradient thumb with 2px embossed center ridge + drop shadow, and 11 bottom hash marks.
+/// Authentic Haiku `BSlider` horizontal bar (enabled).
 pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
+    renku_slider_with_state(theme, fraction, width_px, ControlState::NORMAL)
+}
+
+/// Authentic Haiku `BSlider` horizontal bar with `ControlState` support (normal, disabled).
+pub fn renku_slider_with_state(
+    theme: &HaikuTheme,
+    fraction: f32,
+    width_px: f32,
+    state: ControlState,
+) -> Div {
     let frac = fraction.clamp(0.0, 1.0);
     let thumb_w = 17.0;
     let thumb_h = 14.0;
-    let fill_w = ((width_px - thumb_w) * frac).round().max(0.0);
-    let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
-    let track_bg = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
-    let thumb_frame = tint_color(theme.control_bg, 1.62);
-    let thumb_top = tint_color(theme.control_bg, 0.68);
-    let thumb_bot = tint_color(theme.control_bg, 1.04);
-    let thumb_hi = tint_color(theme.control_bg, B_LIGHTEN_MAX_TINT);
-    let ridge_dark = tint_color(theme.control_bg, B_DARKEN_2_TINT);
+    let thumb_x = ((width_px - thumb_w) * frac).floor().max(0.0);
+    let thumb_tl = if state.enabled { 0x585858 } else { 0xb5b5b5 };
+    let thumb_br = if state.enabled { 0x4d4d4d } else { 0xa4a4a4 };
+    let thumb_top = tint_color(theme.control_bg, if state.enabled { 0.68 } else { 0.88 });
+    let thumb_bot = tint_color(theme.control_bg, if state.enabled { 1.02 } else { 1.00 });
+    let thumb_hi = if state.enabled { 0xf8f8f8 } else { 0xe6e6e6 };
+    let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xd0d0d0 };
+    let ridge_dark = tint_color(theme.control_bg, if state.enabled { B_DARKEN_2_TINT } else { 1.12 });
     let ridge_light = tint_color(theme.control_bg, B_LIGHTEN_2_TINT);
-    let tick_col = tint_color(theme.panel_bg, 1.28);
+    let tick_dark = tint_color(theme.panel_bg, if state.enabled { 1.28 } else { 1.12 });
+    let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.65 } else { 0.88 });
 
-    let left_groove = div()
-        .w(px(fill_w))
+    // Exact 6-row recessed HaikuControlLook::DrawSliderBar groove (y=4..10)
+    let bar_rows: [u32; 6] = if state.enabled {
+        [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
+    } else {
+        [
+            theme.panel_bg,
+            0xa4a4a4,
+            0xcccccc,
+            0xd4d4d4,
+            0xacacac,
+            theme.panel_bg,
+        ]
+    };
+    let bar_groove = div()
+        .absolute()
+        .top(px(4.0))
+        .left(px(0.0))
+        .w(px(width_px))
         .h(px(6.0))
-        .rounded_l(px(3.0))
-        .overflow_hidden()
         .flex()
         .flex_col()
-        .child(div().w_full().h(px(1.0)).bg(rgb(0x000000)))
-        .child(div().w_full().h(px(1.0)).bg(rgb(0x111111)))
-        .child(div().w_full().h(px(1.0)).bg(rgb(0x222222)))
-        .child(div().w_full().h(px(1.0)).bg(rgb(0x333333)))
-        .child(div().w_full().h(px(1.0)).bg(rgb(0x000000)))
-        .child(div().w_full().h(px(1.0)).bg(rgb(0xe5e5e5)));
+        .children(
+            bar_rows
+                .into_iter()
+                .map(|c| div().w_full().h(px(1.0)).bg(rgb(c))),
+        );
 
     let thumb_grad = div()
         .absolute()
         .inset_0()
         .flex()
         .flex_col()
-        .children((0..6).map(move |row| {
-            let t = row as f32 / 5.0;
+        .children((0..8).map(move |row| {
+            let t = row as f32 / 7.0;
             div()
                 .w_full()
                 .flex_1()
                 .bg(rgb(lerp_color(thumb_top, thumb_bot, t)))
         }));
 
+    let shadow_col = if state.enabled { 0xa5a5a5 } else { theme.panel_bg };
     let thumb = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(thumb_x))
+        .w(px(thumb_w))
+        .h(px(thumb_h))
         .pb(px(1.0))
         .pr(px(1.0))
-        .bg(rgba(0x0000003c))
-        .rounded(px(1.0))
+        .bg(rgb(shadow_col))
         .child(
             div()
-                .w(px(thumb_w))
-                .h(px(thumb_h))
-                .relative()
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgb(thumb_frame))
-                .rounded(px(1.0))
-                .child(thumb_grad)
+                .size_full()
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(thumb_tl))
                 .child(
                     div()
                         .size_full()
-                        .relative()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(thumb_hi))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
-                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(rgb(thumb_br))
+                        .child(
+                            div()
+                                .size_full()
+                                .relative()
+                                .overflow_hidden()
+                                .border_b_1()
+                                .border_r_1()
+                                .border_color(rgb(thumb_sh))
+                                .child(thumb_grad)
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .relative()
+                                        .border_t_1()
+                                        .border_l_1()
+                                        .border_color(rgb(thumb_hi))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
+                                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                                ),
+                        ),
                 ),
         );
 
-    let bar = div()
-        .w(px(width_px))
-        .h(px(18.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .child(left_groove)
-        .child(thumb)
-        .child(
-            div()
-                .flex_1()
-                .h(px(5.0))
-                .rounded_r(px(2.0))
-                .bg(rgb(track_bg))
-                .border_1()
-                .border_color(rgb(border_col)),
-        );
-
     let hash_row = div()
-        .w(px(width_px))
-        .h(px(5.0))
-        .px(px(5.0))
+        .absolute()
+        .top(px(18.0))
+        .left(px(5.0))
+        .w(px((width_px - 10.0).max(0.0)))
+        .h(px(4.0))
         .flex()
         .flex_row()
         .justify_between()
-        .children((0..11).map(|_| div().w(px(1.0)).h(px(4.0)).bg(rgb(tick_col))));
+        .children((0..11).map(|_| {
+            div()
+                .w(px(2.0))
+                .h(px(4.0))
+                .flex()
+                .flex_row()
+                .child(div().w(px(1.0)).h_full().bg(rgb(tick_dark)))
+                .child(div().w(px(1.0)).h_full().bg(rgb(tick_light)))
+        }));
 
     div()
         .w(px(width_px))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(bar)
+        .h(px(24.0))
+        .relative()
+        .child(bar_groove)
+        .child(thumb)
         .child(hash_row)
 }
 

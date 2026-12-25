@@ -6,9 +6,7 @@
 //! - 500 ms `BTextView::Pulse()` blinking caret (resets solid on any edit/move)
 //! - Exact `HaikuControlLook::DrawTextControlBorder` 2-layer inset 3D border + focus ring
 
-use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_4_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color,
-};
+use crate::theme::{ControlState, HaikuTheme, tint_color};
 use gpui::{Div, ParentElement, Styled, div, prelude::FluentBuilder, px, rgb};
 use std::time::Instant;
 
@@ -124,8 +122,7 @@ impl TextInputState {
     }
 }
 
-/// Render an authentic Haiku `BTextControl` with `HaikuControlLook::DrawTextControlBorder`
-/// (2-layer inset 3D frame + `B_KEYBOARD_NAVIGATION_COLOR` focus ring) and 500 ms blinking caret.
+/// Render an authentic Haiku `BTextControl` with `HaikuControlLook::DrawTextControlBorder`.
 pub fn renku_text_control(
     theme: &HaikuTheme,
     state: &TextInputState,
@@ -134,14 +131,52 @@ pub fn renku_text_control(
     focused: bool,
     trailing: Option<Div>,
 ) -> Div {
-    let outer_tl = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
-    let outer_br = tint_color(theme.panel_bg, B_LIGHTEN_MAX_TINT);
-    let inner_border = if focused {
-        theme.navigation_base
+    let ctrl_state = if focused {
+        ControlState::FOCUSED
     } else {
-        tint_color(theme.panel_bg, B_DARKEN_4_TINT)
+        ControlState::NORMAL
     };
-    let caret_visible = focused && state.caret_visible();
+    renku_text_control_with_state(theme, state, placeholder, font_size, ctrl_state, trailing)
+}
+
+/// Render an authentic Haiku `BTextControl` with full `ControlState` support
+/// (normal, focused, disabled).
+pub fn renku_text_control_with_state(
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    placeholder: &str,
+    font_size: f32,
+    ctrl_state: ControlState,
+    trailing: Option<Div>,
+) -> Div {
+    let outer_tl = if ctrl_state.enabled {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let outer_br = if ctrl_state.enabled {
+        tint_color(theme.panel_bg, 0.62)
+    } else {
+        theme.panel_bg
+    };
+    let (inner_tl, inner_br) = if !ctrl_state.enabled {
+        (0xb7b7b7, 0xb7b7b7)
+    } else if ctrl_state.focused {
+        (theme.navigation_base, theme.navigation_base)
+    } else {
+        (0x818181, 0x858585)
+    };
+    let bg_col = if ctrl_state.enabled {
+        theme.doc_bg
+    } else {
+        0xe9e9e9
+    };
+    let fg_col = if ctrl_state.enabled {
+        theme.doc_text
+    } else {
+        tint_color(theme.panel_bg, 1.38)
+    };
+    let caret_visible = ctrl_state.enabled && ctrl_state.focused && state.caret_visible();
     let (before, after) = state.split_at_cursor();
 
     let field_content = if state.is_empty() {
@@ -200,15 +235,13 @@ pub fn renku_text_control(
     let mut inner = div()
         .size_full()
         .px(px(10.0))
-        .bg(rgb(theme.doc_bg))
-        .border_1()
-        .border_color(rgb(inner_border))
-        .rounded(px(1.0))
+        .bg(rgb(bg_col))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(8.0))
+        .text_color(rgb(fg_col))
         .child(field_content);
 
     if let Some(el) = trailing {
@@ -217,15 +250,32 @@ pub fn renku_text_control(
 
     div()
         .w_full()
-        .h(px((font_size + 22.0).ceil()))
+        .h(px((font_size + 14.0).ceil()))
         .border_t_1()
         .border_l_1()
         .border_color(rgb(outer_tl))
-        .border_b_1()
-        .border_r_1()
-        .border_color(rgb(outer_br))
-        .rounded(px(2.0))
-        .child(inner)
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(outer_br))
+                .child(
+                    div()
+                        .size_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(inner_tl))
+                        .child(
+                            div()
+                                .size_full()
+                                .border_b_1()
+                                .border_r_1()
+                                .border_color(rgb(inner_br))
+                                .child(inner),
+                        ),
+                ),
+        )
 }
 
 #[cfg(test)]

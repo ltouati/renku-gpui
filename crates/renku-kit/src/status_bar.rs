@@ -67,12 +67,13 @@ pub fn renku_status_bar(
     let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
     let frac = state.fraction();
     let inner_w = (width_px - 2.0).max(0.0);
-    let filled_w = (inner_w * frac).round();
+    let filled_w = (inner_w * frac).floor();
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
 
     // Exact HaikuControlLook::DrawStatusBar border colors:
-    let outer_recess = tint_color(theme.panel_bg, 1.15);
-    let track_border = tint_color(theme.panel_bg, 1.30);
+    let outer_tl = tint_color(theme.panel_bg, 1.01);
+    let outer_br = tint_color(theme.panel_bg, 0.38);
+    let track_border = tint_color(theme.panel_bg, 1.38);
     let filled_tl_border = tint_color(fill_col, 1.20);
     let filled_br_border = tint_color(fill_col, 1.45);
     let track_top = tint_color(theme.panel_bg, 0.25);
@@ -105,16 +106,7 @@ pub fn renku_status_bar(
     }
 
     let inner_h = (bar_h - 4.0).max(8.0) as usize;
-    let mut bar = div()
-        .w(px(width_px))
-        .h(px(bar_h))
-        .bg(rgb(track_bot))
-        .border_1()
-        .border_color(rgb(outer_recess))
-        .rounded(px(1.0))
-        .overflow_hidden()
-        .flex()
-        .flex_row();
+    let mut bar_row = div().size_full().overflow_hidden().flex().flex_row();
 
     if filled_w >= 2.0 {
         let bands = inner_h.max(1);
@@ -128,7 +120,7 @@ pub fn renku_status_bar(
                 div().w_full().flex_1().bg(rgb(col))
             }));
 
-        bar = bar.child(
+        bar_row = bar_row.child(
             div()
                 .w(px(filled_w))
                 .h_full()
@@ -146,39 +138,55 @@ pub fn renku_status_bar(
         );
     }
 
-    let unfilled_bands = 6usize;
-    let unfilled_grad = div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .children((0..unfilled_bands).map(|row| {
-            let t = row as f32 / ((unfilled_bands - 1) as f32);
-            div()
-                .w_full()
-                .flex_1()
-                .bg(rgb(lerp_color(track_top, track_bot, t)))
-        }));
+    if filled_w < inner_w {
+        let unfilled_bands = 6usize;
+        let unfilled_grad = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children((0..unfilled_bands).map(|row| {
+                let t = row as f32 / ((unfilled_bands - 1) as f32);
+                div()
+                    .w_full()
+                    .flex_1()
+                    .bg(rgb(lerp_color(track_top, track_bot, t)))
+            }));
 
-    let mut unfilled = div()
-        .flex_1()
-        .h_full()
-        .border_t_1()
-        .border_r_1()
-        .border_b_1()
-        .border_color(rgb(track_border));
-    if filled_w >= 2.0 {
-        unfilled = unfilled.child(
-            div()
-                .size_full()
-                .border_l_1()
-                .border_color(rgb(edge_shadow))
-                .child(unfilled_grad),
-        );
-    } else {
-        unfilled = unfilled.border_l_1().child(unfilled_grad);
+        let mut unfilled = div()
+            .flex_1()
+            .h_full()
+            .border_t_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(rgb(track_border));
+        if filled_w >= 2.0 {
+            unfilled = unfilled.child(
+                div()
+                    .size_full()
+                    .border_l_1()
+                    .border_color(rgb(edge_shadow))
+                    .child(unfilled_grad),
+            );
+        } else {
+            unfilled = unfilled.border_l_1().child(unfilled_grad);
+        }
+        bar_row = bar_row.child(unfilled);
     }
 
-    bar = bar.child(unfilled);
+    let bar = div()
+        .w(px(width_px))
+        .h(px(bar_h))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(outer_tl))
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(outer_br))
+                .child(bar_row),
+        );
     container.child(bar)
 }
 

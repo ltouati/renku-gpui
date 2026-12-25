@@ -7,7 +7,7 @@
 
 use crate::controls::{ArrowDirection, renku_arrow};
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, lerp_color, tint_color,
+    B_DARKEN_3_TINT, ControlState, HaikuTheme, glossy_gradient_color, tint_color,
 };
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -79,8 +79,7 @@ impl MenuFieldState {
     }
 }
 
-/// Renders an authentic Haiku `BMenuField` (optional left label + beveled selector
-/// with right-hand dropdown indicator) plus its inline `BPopUpMenu` when open.
+/// Renders an authentic Haiku `BMenuField` in its normal enabled state.
 pub fn renku_menu_field<FT, FS>(
     theme: &HaikuTheme,
     label: Option<&str>,
@@ -93,11 +92,59 @@ where
     FT: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
+    renku_menu_field_with_state(
+        theme,
+        label,
+        state,
+        min_width_px,
+        ControlState::NORMAL,
+        on_toggle,
+        on_select,
+    )
+}
+
+/// Renders an authentic Haiku `BMenuField` with full `ControlState` support
+/// (normal, focused, disabled) and 4-stop glossy HaikuControlLook gradient.
+pub fn renku_menu_field_with_state<FT, FS>(
+    theme: &HaikuTheme,
+    label: Option<&str>,
+    state: &MenuFieldState,
+    min_width_px: f32,
+    ctrl_state: ControlState,
+    on_toggle: FT,
+    on_select: FS,
+) -> Div
+where
+    FT: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
     let m = theme.metrics();
-    let border = tint_color(theme.panel_bg, 1.30);
-    let inner_hi = tint_color(theme.control_bg, B_LIGHTEN_MAX_TINT);
-    let inner_sh = tint_color(theme.control_bg, B_DARKEN_1_TINT);
-    let arrow_col = tint_color(theme.control_text, 0.72);
+    let recess_tl = if ctrl_state.enabled {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let recess_br = if ctrl_state.enabled {
+        tint_color(theme.panel_bg, 0.62)
+    } else {
+        theme.panel_bg
+    };
+    let (frame_tl, frame_br) = if !ctrl_state.enabled {
+        (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
+    } else if ctrl_state.focused {
+        (theme.navigation_base, theme.navigation_base)
+    } else {
+        (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
+    };
+    let inner_hi = if ctrl_state.enabled { 0xeeeeee } else { 0xdfdfdf };
+    let inner_sh = if ctrl_state.enabled { 0xc6c6c6 } else { 0xcfcfcf };
+    let arrow_bg = if ctrl_state.enabled { 0xd2d2d2 } else { 0xd8d8d8 };
+    let arrow_col = if ctrl_state.enabled { 0x4d4d4d } else { 0x909090 };
+    let text_col = if ctrl_state.enabled {
+        theme.control_text
+    } else {
+        tint_color(theme.panel_bg, 1.38)
+    };
     let field_h = (m.plain_font + 16.0).ceil();
 
     let mut row = div().flex().flex_row().items_start().gap(px(m.label_spacing));
@@ -109,66 +156,101 @@ where
                 .flex()
                 .items_center()
                 .text_size(px(m.plain_font))
-                .text_color(rgb(theme.panel_text))
+                .text_color(rgb(text_col))
                 .child(lbl.to_string()),
         );
     }
 
-    let surf_top = tint_color(theme.control_bg, 0.70);
-    let surf_bot = tint_color(theme.control_bg, 1.03);
+    let (t0, t1, t2, t3) = if ctrl_state.enabled {
+        (0.63, 0.76, 0.94, 1.01)
+    } else {
+        (0.84, 0.90, 0.96, 1.00)
+    };
+    let base = theme.control_bg;
     let grad = div()
         .absolute()
         .inset_0()
         .flex()
         .flex_col()
-        .children((0..8).map(move |row| {
-            let t = row as f32 / 7.0;
+        .children((0..14).map(move |r| {
+            let t = r as f32 / 13.0;
             div()
                 .w_full()
                 .flex_1()
-                .bg(rgb(lerp_color(surf_top, surf_bot, t)))
+                .bg(rgb(glossy_gradient_color(base, t0, t1, t2, t3, t)))
         }));
+
+    let mut inner_box = div()
+        .size_full()
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(frame_tl))
+        .overflow_hidden()
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(frame_br))
+                .child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(rgb(inner_sh))
+                        .child(grad)
+                        .child(
+                            div()
+                                .size_full()
+                                .relative()
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(inner_hi))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .px(px(10.0))
+                                        .text_size(px(m.plain_font))
+                                        .text_color(rgb(text_col))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(state.selected_label().to_string()),
+                                )
+                                .child(div().w(px(1.0)).h_full().bg(rgb(inner_sh)))
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .h_full()
+                                        .bg(rgb(arrow_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(renku_arrow(ArrowDirection::Down, arrow_col)),
+                                ),
+                        ),
+                ),
+        );
+    if ctrl_state.enabled {
+        inner_box = inner_box.on_mouse_down(MouseButton::Left, on_toggle);
+    }
 
     let button_box = div()
         .w(px(min_width_px))
         .h(px(field_h))
-        .relative()
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(border))
-        .rounded(px(3.0))
-        .on_mouse_down(MouseButton::Left, on_toggle)
-        .child(grad)
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(recess_tl))
         .child(
             div()
                 .size_full()
-                .relative()
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(inner_hi))
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .px(px(10.0))
-                        .text_size(px(m.plain_font))
-                        .text_color(rgb(theme.control_text))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(state.selected_label().to_string()),
-                )
-                .child(div().w(px(1.0)).h_full().bg(rgb(inner_sh)))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(renku_arrow(ArrowDirection::Down, arrow_col)),
-                ),
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(recess_br))
+                .child(inner_box),
         );
 
     let mut col = div().flex().flex_col().gap(px(2.0)).child(button_box);

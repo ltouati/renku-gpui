@@ -76,6 +76,46 @@ pub fn glossy_gradient_color(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlState {
+    pub enabled: bool,
+    pub focused: bool,
+    pub pressed: bool,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            focused: false,
+            pressed: false,
+        }
+    }
+}
+
+impl ControlState {
+    pub const NORMAL: Self = Self {
+        enabled: true,
+        focused: false,
+        pressed: false,
+    };
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        focused: false,
+        pressed: false,
+    };
+    pub const FOCUSED: Self = Self {
+        enabled: true,
+        focused: true,
+        pressed: false,
+    };
+    pub const PRESSED: Self = Self {
+        enabled: true,
+        focused: false,
+        pressed: true,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HaikuTheme {
     pub panel_bg: u32,

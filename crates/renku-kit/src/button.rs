@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Authentic `BButton` widget mirroring `HaikuControlLook::_DrawButtonFrame`
-//! and `_DrawButtonBackground`.
+//! and `_DrawButtonBackground` across normal, default, pressed, focused, and
+//! disabled states.
 
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, glossy_gradient_color,
-    tint_color,
+    B_DARKEN_1_TINT, ControlState, HaikuTheme, glossy_gradient_color, tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled,
@@ -26,8 +26,7 @@ pub enum ButtonStyle {
     Compact,
 }
 
-/// Build an authentic Haiku `BButton` element with `HaikuControlLook` 2-layer bevel,
-/// font-proportional BeOS HIG padding, and click handler.
+/// Build an authentic Haiku `BButton` element in its normal enabled state.
 pub fn renku_button<F>(
     theme: &HaikuTheme,
     label: impl Into<String>,
@@ -37,8 +36,23 @@ pub fn renku_button<F>(
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    renku_button_with_state(theme, label, style, ControlState::NORMAL, on_click)
+}
+
+/// Build an authentic Haiku `BButton` with full `ControlState` support
+/// (normal, default, pressed/activated, focused, disabled).
+pub fn renku_button_with_state<F>(
+    theme: &HaikuTheme,
+    label: impl Into<String>,
+    style: ButtonStyle,
+    state: ControlState,
+    on_click: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
     let m = theme.metrics();
-    let (base, fg, h, pad_x, fs) = match style {
+    let (base, mut fg, h, pad_x, fs) = match style {
         ButtonStyle::Primary => (
             theme.control_highlight,
             0xffffff,
@@ -62,17 +76,59 @@ where
         ),
     };
 
-    let outer_border = tint_color(base, B_DARKEN_3_TINT);
-    let bevel_top = tint_color(base, B_LIGHTEN_MAX_TINT);
-    let bevel_bottom = tint_color(base, B_DARKEN_1_TINT);
-    let (t0, t1, t2, t3) = if style == ButtonStyle::Primary {
+    if !state.enabled {
+        fg = tint_color(theme.panel_bg, 1.38);
+    }
+
+    let recess_tl = if state.enabled {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let recess_br = if state.enabled {
+        tint_color(theme.panel_bg, 0.62)
+    } else {
+        theme.panel_bg
+    };
+    let (frame_tl, frame_br) = if !state.enabled {
+        (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
+    } else if state.focused {
+        (theme.navigation_base, theme.navigation_base)
+    } else if state.pressed {
+        (tint_color(theme.panel_bg, 1.47), tint_color(theme.panel_bg, 1.33))
+    } else if style == ButtonStyle::Default {
+        (0x5d5d5d, 0x4a4a4a)
+    } else {
+        (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
+    };
+
+    let bevel_top = if !state.enabled {
+        tint_color(base, 0.72)
+    } else if state.pressed {
+        0xb8b8b8
+    } else {
+        tint_color(base, 0.25)
+    };
+    let bevel_bottom = if !state.enabled {
+        tint_color(base, 1.05)
+    } else if state.pressed {
+        0xc6c6c6
+    } else {
+        tint_color(base, B_DARKEN_1_TINT)
+    };
+
+    let (t0, t1, t2, t3) = if !state.enabled {
+        (0.84, 0.90, 0.96, 1.00)
+    } else if state.pressed {
+        (1.17, 1.13, 1.12, 1.11)
+    } else if style == ButtonStyle::Primary {
         (0.82, 0.94, 1.00, 1.06)
     } else {
         (0.63, 0.76, 0.94, 1.01)
     };
     let surface_bottom = tint_color(base, t3);
 
-    let grad_bands = 12usize;
+    let grad_bands = 18usize;
     let smooth_grad = div()
         .absolute()
         .inset_0()
@@ -90,52 +146,94 @@ where
         ButtonStyle::Compact => 64.0,
         _ => (74.0 * (m.plain_font / 12.0).max(1.0)).round(),
     };
-    let core = div()
-        .h(px(h))
-        .min_w(px(min_w))
-        .rounded(px(2.0))
+    let mut inner_btn = div()
+        .size_full()
         .bg(rgb(surface_bottom))
-        .border_1()
-        .border_color(rgb(outer_border))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(frame_tl))
         .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, on_click)
         .child(
             div()
                 .size_full()
-                .relative()
                 .border_b_1()
                 .border_r_1()
-                .border_color(rgb(bevel_bottom))
-                .child(smooth_grad)
+                .border_color(rgb(frame_br))
                 .child(
                     div()
                         .size_full()
                         .relative()
-                        .px(px(pad_x))
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(bevel_top))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(fs))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(fg))
-                        .child(label.into()),
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(rgb(bevel_bottom))
+                        .child(smooth_grad)
+                        .child(
+                            div()
+                                .size_full()
+                                .relative()
+                                .px(px(pad_x))
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(bevel_top))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(fs))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(fg))
+                                .child(label.into()),
+                        ),
                 ),
         );
+    if state.enabled {
+        inner_btn = inner_btn.on_mouse_down(MouseButton::Left, on_click);
+    }
 
     if style == ButtonStyle::Default {
-        let default_ring = tint_color(theme.panel_bg, 1.32);
-        let default_inner = tint_color(theme.panel_bg, 1.16);
+        let default_band = tint_color(theme.panel_bg, 1.20);
+        let default_recess_tl = tint_color(theme.panel_bg, 1.33);
+        let default_recess_br = tint_color(theme.panel_bg, 1.175);
         div()
-            .p(px(2.0))
-            .rounded(px(3.0))
-            .bg(rgb(default_inner))
-            .border_1()
-            .border_color(rgb(default_ring))
-            .child(core)
+            .h(px(h + 6.0))
+            .min_w(px(min_w + 6.0))
+            .p(px(1.0))
+            .bg(rgb(theme.panel_bg))
+            .child(
+                div()
+                    .size_full()
+                    .p(px(2.0))
+                    .bg(rgb(default_band))
+                    .child(
+                        div()
+                            .size_full()
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(rgb(default_recess_tl))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .border_b_1()
+                                    .border_r_1()
+                                    .border_color(rgb(default_recess_br))
+                                    .child(inner_btn),
+                            ),
+                    ),
+            )
     } else {
-        core
+        // Exact 1px outer recessed frame matching HaikuControlLook::_DrawOuterResessedFrame
+        div()
+            .h(px(h))
+            .min_w(px(min_w))
+            .border_t_1()
+            .border_l_1()
+            .border_color(rgb(recess_tl))
+            .child(
+                div()
+                    .size_full()
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(rgb(recess_br))
+                    .child(inner_btn),
+            )
     }
 }
