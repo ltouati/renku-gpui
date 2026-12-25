@@ -8,6 +8,7 @@
 //! - Interactive thumb drag (`begin_drag` / `drag_to` / `end_drag`)
 //! - Clickable track page-up/page-down & arrow buttons
 
+use crate::controls::{ArrowDirection, renku_arrow};
 use crate::theme::{B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -145,23 +146,20 @@ where
     let arrow_fg = theme.control_text;
     let page = state.visible_items.max(1) as isize;
 
-    let make_arrow = |glyph: &'static str, delta: isize, cb: FStep| {
+    let make_arrow = |dir: ArrowDirection, delta: isize, cb: FStep| {
         div()
             .w_full()
             .h(px(breadth))
-            .pb(px(1.0))
             .bg(rgb(arrow_bg))
             .border_b_1()
             .border_color(rgb(border_col))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px((breadth * 0.62).clamp(9.0, 12.0)))
-            .text_color(rgb(arrow_fg))
             .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
                 cb(delta, win, cx);
             })
-            .child(glyph)
+            .child(renku_arrow(dir, arrow_fg))
     };
 
     let page_up = on_page.clone();
@@ -175,10 +173,10 @@ where
         .border_color(rgb(border_col))
         .flex()
         .flex_col()
-        .child(make_arrow("\u{25B4}", -1, on_step.clone()));
+        .child(make_arrow(ArrowDirection::Up, -1, on_step.clone()));
 
     if theme.double_arrows {
-        bar = bar.child(make_arrow("\u{25BE}", 1, on_step.clone()));
+        bar = bar.child(make_arrow(ArrowDirection::Down, 1, on_step.clone()));
     }
 
     bar = bar.child(
@@ -223,9 +221,9 @@ where
     );
 
     if theme.double_arrows {
-        bar = bar.child(make_arrow("\u{25B4}", -1, on_step.clone()));
+        bar = bar.child(make_arrow(ArrowDirection::Up, -1, on_step.clone()));
     }
-    bar.child(make_arrow("\u{25BE}", 1, on_step))
+    bar.child(make_arrow(ArrowDirection::Down, 1, on_step))
 }
 
 #[cfg(test)]

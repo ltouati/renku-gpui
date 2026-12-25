@@ -5,6 +5,7 @@
 //! `HaikuControlLook::DrawMenuFieldBackground`, `DrawMenuBackground`, and
 //! `DrawMenuItemBackground`.
 
+use crate::controls::{ArrowDirection, renku_arrow};
 use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -145,13 +146,10 @@ where
                     div()
                         .w(px(18.0))
                         .h_full()
-                        .pb(px(2.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(m.sub_font - 1.0))
-                        .text_color(rgb(arrow_col))
-                        .child("\u{25BE}"),
+                        .child(renku_arrow(ArrowDirection::Down, arrow_col)),
                 ),
         );
 

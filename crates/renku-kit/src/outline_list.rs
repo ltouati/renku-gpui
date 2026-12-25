@@ -3,6 +3,7 @@
 
 //! Authentic Haiku `BOutlineListView` collapsible tree list.
 
+use crate::controls::{ArrowDirection, renku_arrow};
 use crate::theme::{B_DARKEN_2_TINT, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -163,34 +164,27 @@ where
                 theme.list_text
             };
             let indent_px = (node.level as f32) * 18.0 + 8.0;
-            let latch = if has_kids {
-                if node.expanded {
-                    "\u{25BE}"
-                } else {
-                    "\u{25B8}"
-                }
-            } else {
-                ""
-            };
-
             let toggle_cb = on_toggle.clone();
             let select_cb = on_select.clone();
 
             let mut latch_box = div()
                 .w(px(16.0))
                 .h_full()
-                .pb(px(2.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(m.sub_font))
-                .text_color(rgb(latch_col))
-                .child(latch);
+                .justify_center();
             if has_kids {
-                latch_box = latch_box.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    cx.stop_propagation();
-                    toggle_cb(idx, ev, window, cx);
-                });
+                let dir = if node.expanded {
+                    ArrowDirection::Down
+                } else {
+                    ArrowDirection::Right
+                };
+                latch_box = latch_box
+                    .child(renku_arrow(dir, latch_col))
+                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        cx.stop_propagation();
+                        toggle_cb(idx, ev, window, cx);
+                    });
             }
 
             let mut row = div()

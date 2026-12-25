@@ -307,3 +307,50 @@ pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
         .child(bar)
         .child(hash_row)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Pixel-exact geometric triangle matching `HaikuControlLook::DrawArrowShape()`.
+/// Completely font-independent (never renders missing-glyph tofu boxes).
+pub fn renku_arrow(direction: ArrowDirection, color: u32) -> Div {
+    match direction {
+        ArrowDirection::Up => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .children([1.0, 3.0, 5.0, 7.0, 9.0].into_iter().map(|w| {
+                div().w(px(w)).h(px(1.0)).bg(rgb(color))
+            })),
+        ArrowDirection::Down => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .children([9.0, 7.0, 5.0, 3.0, 1.0].into_iter().map(|w| {
+                div().w(px(w)).h(px(1.0)).bg(rgb(color))
+            })),
+        ArrowDirection::Right => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .children([9.0, 7.0, 5.0, 3.0, 1.0].into_iter().map(|h| {
+                div().w(px(1.0)).h(px(h)).bg(rgb(color))
+            })),
+        ArrowDirection::Left => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .children([1.0, 3.0, 5.0, 7.0, 9.0].into_iter().map(|h| {
+                div().w(px(1.0)).h(px(h)).bg(rgb(color))
+            })),
+    }
+}
