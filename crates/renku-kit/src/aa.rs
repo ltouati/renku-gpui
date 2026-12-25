@@ -15,9 +15,13 @@ use smallvec::smallvec;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::simd::{StdFloat, prelude::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SS: usize = 4; // 4x4 = 16 subpixel samples per pixel
+const SUBPIXEL_OFFSETS: f32x4 = f32x4::from_array([0.125, 0.375, 0.625, 0.875]);
+const SUBPIXEL_Y: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+const INV_SAMPLES: f32 = 1.0 / (SS * SS) as f32;
 
 /// Upper bound on software AA sprite dimensions (matches `ATLAS_DIM = 1024`,
 /// capping each canvas at 4 MiB and preventing integer overflow or OOM DoS).
@@ -71,29 +75,43 @@ impl AaCanvas {
         let sr = ((rgb >> 16) & 0xff) as f32;
         let sg = ((rgb >> 8) & 0xff) as f32;
         let sb = (rgb & 0xff) as f32;
-        let idx = (y * self.width + x) as usize;
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
         let dst = self.pixels[idx];
         if dst[3] == 0 {
             self.pixels[idx] = [
                 sr as u8,
                 sg as u8,
                 sb as u8,
-                (cov * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+                (cov * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
             ];
         } else {
-            let inv = 1.0 - cov;
-            let r = (sr * cov + dst[0] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
-            let g = (sg * cov + dst[1] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
-            let b = (sb * cov + dst[2] as f32 * inv + 0.5).floor().clamp(0.0, 255.0) as u8;
-            let a = (255.0 * cov + dst[3] as f32 * inv + 0.5)
-                .floor()
-                .clamp(0.0, 255.0) as u8;
-            self.pixels[idx] = [r, g, b, a];
+            // Vectorized 4-channel straight-alpha blend via f32x4 SIMD.
+            let src_v = f32x4::from_array([sr, sg, sb, 255.0]);
+            let dst_v = f32x4::from_array([
+                dst[0] as f32,
+                dst[1] as f32,
+                dst[2] as f32,
+                dst[3] as f32,
+            ]);
+            let cov_v = f32x4::splat(cov);
+            let inv_v = f32x4::splat(1.0 - cov);
+            let blended = src_v * cov_v + dst_v * inv_v + f32x4::splat(0.5);
+            self.pixels[idx] = blended
+                .simd_clamp(f32x4::splat(0.0), f32x4::splat(255.0))
+                .cast::<u8>()
+                .to_array();
         }
     }
 
+    #[inline]
+    fn bbox_range(min_f: f32, max_f: f32, limit: u32) -> (u32, u32) {
+        let start = (min_f.floor().max(0.0) as u32).min(limit);
+        let end = (max_f.ceil().max(0.0) as u32).min(limit);
+        (start, end)
+    }
+
     /// Fill a circle with a vertical Haiku gradient (`Painter::_MakeGradient` rows)
-    /// spanning `[grad_y0..=grad_y1]` using 4×4 supersampled circular coverage.
+    /// spanning `[grad_y0..=grad_y1]` using `f32x4` SIMD 4×4 supersampled coverage.
     pub fn fill_circle_vertical_gradient(
         &mut self,
         cx: f32,
@@ -101,6 +119,9 @@ impl AaCanvas {
         radius: f32,
         stops: &[(u32, f32)],
     ) {
+        if radius <= 0.0 {
+            return;
+        }
         let y0 = (cy - radius).floor().max(0.0) as usize;
         let y1 = (cy + radius).ceil().min(self.height as f32) as usize;
         let span = y1.saturating_sub(y0).max(1);
@@ -108,45 +129,58 @@ impl AaCanvas {
         if rows.is_empty() {
             return;
         }
-        let r2 = radius * radius;
-        for y in 0..self.height {
+        let (x_start, x_end) = Self::bbox_range(cx - radius, cx + radius, self.width);
+        let (y_start, y_end) = Self::bbox_range(cy - radius, cy + radius, self.height);
+        let r2_v = f32x4::splat(radius * radius);
+
+        for y in y_start..y_end {
             let row_idx = (y as usize).saturating_sub(y0).min(rows.len() - 1);
             let row_col = rows[row_idx];
-            for x in 0..self.width {
+            let mut py2 = [0.0f32; 4];
+            for (i, &oy) in SUBPIXEL_Y.iter().enumerate() {
+                let dy = y as f32 + oy - cy;
+                py2[i] = dy * dy;
+            }
+            for x in x_start..x_end {
+                let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
+                let dx2 = dx * dx;
                 let mut hits = 0u32;
-                for sy in 0..SS {
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
-                    for sx in 0..SS {
-                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
-                        if px * px + py * py <= r2 {
-                            hits += 1;
-                        }
-                    }
+                for &dy2 in &py2 {
+                    let mask = (dx2 + f32x4::splat(dy2)).simd_le(r2_v);
+                    hits += mask.to_bitmask().count_ones();
                 }
                 if hits > 0 {
-                    self.blend_pixel(x, y, row_col, hits as f32 / (SS * SS) as f32);
+                    self.blend_pixel(x, y, row_col, hits as f32 * INV_SAMPLES);
                 }
             }
         }
     }
 
-    /// Fill a solid antialiased circle using 4×4 supersampling.
+    /// Fill a solid antialiased circle using `f32x4` SIMD 4×4 supersampling.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        let r2 = radius * radius;
-        for y in 0..self.height {
-            for x in 0..self.width {
+        if radius <= 0.0 {
+            return;
+        }
+        let (x_start, x_end) = Self::bbox_range(cx - radius, cx + radius, self.width);
+        let (y_start, y_end) = Self::bbox_range(cy - radius, cy + radius, self.height);
+        let r2_v = f32x4::splat(radius * radius);
+
+        for y in y_start..y_end {
+            let mut py2 = [0.0f32; 4];
+            for (i, &oy) in SUBPIXEL_Y.iter().enumerate() {
+                let dy = y as f32 + oy - cy;
+                py2[i] = dy * dy;
+            }
+            for x in x_start..x_end {
+                let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
+                let dx2 = dx * dx;
                 let mut hits = 0u32;
-                for sy in 0..SS {
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
-                    for sx in 0..SS {
-                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
-                        if px * px + py * py <= r2 {
-                            hits += 1;
-                        }
-                    }
+                for &dy2 in &py2 {
+                    let mask = (dx2 + f32x4::splat(dy2)).simd_le(r2_v);
+                    hits += mask.to_bitmask().count_ones();
                 }
                 if hits > 0 {
-                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                    self.blend_pixel(x, y, color, hits as f32 * INV_SAMPLES);
                 }
             }
         }
@@ -154,7 +188,7 @@ impl AaCanvas {
 
     /// Stroke a directional 2-tone antialiased circular ring (`tl_color` along
     /// top-left normal, `br_color` along bottom-right normal) matching Haiku's
-    /// `HaikuControlLook::DrawRadioButton`.
+    /// `HaikuControlLook::DrawRadioButton`, vectorized with `f32x4` SIMD.
     pub fn stroke_circle_directional(
         &mut self,
         cx: f32,
@@ -164,100 +198,145 @@ impl AaCanvas {
         tl_color: u32,
         br_color: u32,
     ) {
-        let r_in2 = r_inner * r_inner;
-        let r_out2 = r_outer * r_outer;
-        let tlr = ((tl_color >> 16) & 0xff) as f32;
-        let tlg = ((tl_color >> 8) & 0xff) as f32;
-        let tlb = (tl_color & 0xff) as f32;
-        let brr = ((br_color >> 16) & 0xff) as f32;
-        let brg = ((br_color >> 8) & 0xff) as f32;
-        let brb = (br_color & 0xff) as f32;
+        if r_outer <= 0.0 || r_outer < r_inner {
+            return;
+        }
+        let (x_start, x_end) = Self::bbox_range(cx - r_outer, cx + r_outer, self.width);
+        let (y_start, y_end) = Self::bbox_range(cy - r_outer, cy + r_outer, self.height);
+        let r_in2 = f32x4::splat(r_inner * r_inner);
+        let r_out2 = f32x4::splat(r_outer * r_outer);
+        let eps = f32x4::splat(1e-4);
+        let sqrt2 = f32x4::splat(std::f32::consts::SQRT_2);
+        let half = f32x4::splat(0.5);
+        let zero = f32x4::splat(0.0);
+        let one = f32x4::splat(1.0);
+        let max255 = f32x4::splat(255.0);
 
-        for y in 0..self.height {
-            for x in 0..self.width {
+        let tl_v = f32x4::from_array([
+            ((tl_color >> 16) & 0xff) as f32,
+            ((tl_color >> 8) & 0xff) as f32,
+            (tl_color & 0xff) as f32,
+            0.0,
+        ]);
+        let br_v = f32x4::from_array([
+            ((br_color >> 16) & 0xff) as f32,
+            ((br_color >> 8) & 0xff) as f32,
+            (br_color & 0xff) as f32,
+            0.0,
+        ]);
+        let diff_v = br_v - tl_v;
+
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let dx = f32x4::splat(x as f32 - cx) + SUBPIXEL_OFFSETS;
+                let dx2 = dx * dx;
                 let mut hits = 0u32;
                 let mut t_sum = 0.0f32;
-                for sy in 0..SS {
-                    let dy = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
-                    for sx in 0..SS {
-                        let dx = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
-                        let d2 = dx * dx + dy * dy;
-                        if d2 >= r_in2 && d2 <= r_out2 {
-                            hits += 1;
-                            // Project onto diagonal (-1,-1) -> (+1,+1)
-                            let d = d2.sqrt().max(1e-4);
-                            let diag = ((dx + dy) / (d * std::f32::consts::SQRT_2)) * 0.5 + 0.5;
-                            t_sum += diag.clamp(0.0, 1.0);
-                        }
+                for &oy in &SUBPIXEL_Y {
+                    let dy = f32x4::splat(y as f32 + oy - cy);
+                    let d2 = dx2 + dy * dy;
+                    let mask = d2.simd_ge(r_in2) & d2.simd_le(r_out2);
+                    let bits = mask.to_bitmask();
+                    if bits != 0 {
+                        hits += bits.count_ones();
+                        let d = d2.sqrt().simd_max(eps);
+                        let diag = (((dx + dy) / (d * sqrt2)) * half + half).simd_clamp(zero, one);
+                        t_sum += mask.select(diag, zero).reduce_sum();
                     }
                 }
                 if hits > 0 {
-                    let t = t_sum / hits as f32;
-                    let r = (tlr + (brr - tlr) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
-                    let g = (tlg + (brg - tlg) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
-                    let b = (tlb + (brb - tlb) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
-                    let col = (r << 16) | (g << 8) | b;
-                    self.blend_pixel(x, y, col, hits as f32 / (SS * SS) as f32);
+                    let t = f32x4::splat(t_sum / hits as f32);
+                    let rgb: [u32; 4] = (tl_v + diff_v * t + half)
+                        .simd_clamp(zero, max255)
+                        .cast::<u32>()
+                        .to_array();
+                    let col = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+                    self.blend_pixel(x, y, col, hits as f32 * INV_SAMPLES);
                 }
             }
         }
     }
 
-    /// Draw an antialiased line segment with rounded caps using 4×4 supersampling.
+    /// Draw an antialiased line segment with rounded caps using `f32x4` SIMD 4×4 supersampling.
     pub fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32) {
         let half = width * 0.5;
-        let half2 = half * half;
+        let half2 = f32x4::splat(half * half);
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len2 = (vx * vx + vy * vy).max(1e-6);
+        let vx_v = f32x4::splat(vx);
+        let vy_v = f32x4::splat(vy);
+        let inv_len2 = f32x4::splat(1.0 / len2);
+        let x0_v = f32x4::splat(x0);
+        let y0_v = f32x4::splat(y0);
+        let zero = f32x4::splat(0.0);
+        let one = f32x4::splat(1.0);
 
-        for y in 0..self.height {
-            for x in 0..self.width {
+        let pad = half + 1.0;
+        let (x_start, x_end) = Self::bbox_range(x0.min(x1) - pad, x0.max(x1) + pad, self.width);
+        let (y_start, y_end) = Self::bbox_range(y0.min(y1) - pad, y0.max(y1) + pad, self.height);
+
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let px = f32x4::splat(x as f32) + SUBPIXEL_OFFSETS;
+                let px_x0 = px - x0_v;
                 let mut hits = 0u32;
-                for sy in 0..SS {
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                    for sx in 0..SS {
-                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                        let t = (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0);
-                        let dx = px - (x0 + t * vx);
-                        let dy = py - (y0 + t * vy);
-                        if dx * dx + dy * dy <= half2 {
-                            hits += 1;
-                        }
-                    }
+                for &oy in &SUBPIXEL_Y {
+                    let py = f32x4::splat(y as f32 + oy);
+                    let py_y0 = py - y0_v;
+                    let t = ((px_x0 * vx_v + py_y0 * vy_v) * inv_len2).simd_clamp(zero, one);
+                    let dx = px - (x0_v + t * vx_v);
+                    let dy = py - (y0_v + t * vy_v);
+                    let mask = (dx * dx + dy * dy).simd_le(half2);
+                    hits += mask.to_bitmask().count_ones();
                 }
                 if hits > 0 {
-                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                    self.blend_pixel(x, y, color, hits as f32 * INV_SAMPLES);
                 }
             }
         }
     }
 
-    /// Fill an antialiased triangle using 4×4 supersampled edge functions.
+    /// Fill an antialiased triangle using `f32x4` SIMD 4×4 supersampled edge functions.
     pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: u32) {
-        let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| -> f32 {
-            (p.0 - a.0) * (b.1 - a.1) - (p.1 - a.1) * (b.0 - a.0)
-        };
-        let area = edge(p0, p1, p2);
-        let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+        let area = (p2.0 - p0.0) * (p1.1 - p0.1) - (p2.1 - p0.1) * (p1.0 - p0.0);
+        let sign = f32x4::splat(if area >= 0.0 { 1.0 } else { -1.0 });
+        let zero = f32x4::splat(0.0);
 
-        for y in 0..self.height {
-            for x in 0..self.width {
+        let e0_dx = f32x4::splat(p1.1 - p0.1);
+        let e0_dy = f32x4::splat(p1.0 - p0.0);
+        let e1_dx = f32x4::splat(p2.1 - p1.1);
+        let e1_dy = f32x4::splat(p2.0 - p1.0);
+        let e2_dx = f32x4::splat(p0.1 - p2.1);
+        let e2_dy = f32x4::splat(p0.0 - p2.0);
+        let p0x = f32x4::splat(p0.0);
+        let p0y = f32x4::splat(p0.1);
+        let p1x = f32x4::splat(p1.0);
+        let p1y = f32x4::splat(p1.1);
+        let p2x = f32x4::splat(p2.0);
+        let p2y = f32x4::splat(p2.1);
+
+        let min_x = p0.0.min(p1.0).min(p2.0);
+        let max_x = p0.0.max(p1.0).max(p2.0);
+        let min_y = p0.1.min(p1.1).min(p2.1);
+        let max_y = p0.1.max(p1.1).max(p2.1);
+        let (x_start, x_end) = Self::bbox_range(min_x, max_x, self.width);
+        let (y_start, y_end) = Self::bbox_range(min_y, max_y, self.height);
+
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let px = f32x4::splat(x as f32) + SUBPIXEL_OFFSETS;
                 let mut hits = 0u32;
-                for sy in 0..SS {
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                    for sx in 0..SS {
-                        let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                        let e0 = edge(p0, p1, (px, py)) * sign;
-                        let e1 = edge(p1, p2, (px, py)) * sign;
-                        let e2 = edge(p2, p0, (px, py)) * sign;
-                        if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
-                            hits += 1;
-                        }
-                    }
+                for &oy in &SUBPIXEL_Y {
+                    let py = f32x4::splat(y as f32 + oy);
+                    let e0 = ((px - p0x) * e0_dx - (py - p0y) * e0_dy) * sign;
+                    let e1 = ((px - p1x) * e1_dx - (py - p1y) * e1_dy) * sign;
+                    let e2 = ((px - p2x) * e2_dx - (py - p2y) * e2_dy) * sign;
+                    let mask = e0.simd_ge(zero) & e1.simd_ge(zero) & e2.simd_ge(zero);
+                    hits += mask.to_bitmask().count_ones();
                 }
                 if hits > 0 {
-                    self.blend_pixel(x, y, color, hits as f32 / (SS * SS) as f32);
+                    self.blend_pixel(x, y, color, hits as f32 * INV_SAMPLES);
                 }
             }
         }
@@ -267,7 +346,7 @@ impl AaCanvas {
     /// `HaikuControlLook::DrawSliderBar` & `_DrawRoundBarCorner`:
     /// 3 concentric vertical-gradient ellipses at left (`x=0..5`) and right
     /// (`x=w-6..w-1`) caps (`edge` -> `frame` -> `fill`) joined by 6 straight
-    /// horizontal rows in the middle (`x=3..w-4`).
+    /// horizontal rows in the middle (`x=3..w-4`), vectorized with `f32x4` SIMD.
     pub fn draw_slider_pill_bar(
         &mut self,
         right_rows: [u32; 6],
@@ -277,25 +356,24 @@ impl AaCanvas {
         let fill_split = left_fill.map(|(_, sx)| sx).unwrap_or(0.0);
         let left_rows = left_fill.map(|(r, _)| r).unwrap_or(right_rows);
 
-        // Helper: paint 3 concentric Haiku _DrawRoundBarCorner ellipses inside
-        // a 6x6 corner rect (clipped to left half x < cx or right half x > cx).
         let paint_cap = |canvas: &mut Self, cx: f32, is_left: bool, rows: [u32; 6]| {
-            let x_start = if is_left { 0u32 } else { (cx.floor() as u32).min(canvas.width) };
+            let x_start = if is_left {
+                0u32
+            } else {
+                (cx.floor() as u32).min(canvas.width)
+            };
             let x_end = if is_left {
                 (cx.ceil() as u32).min(canvas.width)
             } else {
                 canvas.width
             };
-            // Exact _DrawRoundBarCorner 3 concentric ellipses:
-            // Layer 0 (edge):  (cx, 3.0), rx=3.0, ry=3.0, grad rows[0] -> rows[5]
-            // Layer 1 (frame): left: (cx+0.5, 3.0) rx=2.5, ry=2.0; right: (cx-0.5, 3.0) rx=2.5, ry=2.0
-            // Layer 2 (fill):  left: (cx+1.0, 3.0) rx=2.0, ry=1.0; right: (cx-1.0, 3.0) rx=2.0, ry=1.0
             let sign = if is_left { 1.0f32 } else { -1.0f32 };
             let layers = [
                 (cx, 3.0f32, 3.0f32, 3.0f32, rows[0], rows[5]),
                 (cx + 0.5 * sign, 3.0f32, 2.5f32, 2.0f32, rows[1], rows[4]),
                 (cx + 1.0 * sign, 3.0f32, 2.0f32, 1.0f32, rows[2], rows[3]),
             ];
+            let one = f32x4::splat(1.0);
             for (lcx, lcy, rx, ry, top_c, bot_c) in layers {
                 let tr = ((top_c >> 16) & 0xff) as f32;
                 let tg = ((top_c >> 8) & 0xff) as f32;
@@ -305,27 +383,30 @@ impl AaCanvas {
                 let bb = (bot_c & 0xff) as f32;
                 let y_min = lcy - ry;
                 let y_span = (2.0 * ry).max(1e-4);
+                let lcx_v = f32x4::splat(lcx);
+                let inv_rx = f32x4::splat(1.0 / rx);
+                let inv_ry = 1.0 / ry;
                 for y in 0..canvas.height {
                     let t = (((y as f32 + 0.5) - y_min) / y_span).clamp(0.0, 1.0);
-                    let r = (tr + (br - tr) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
-                    let g = (tg + (bg - tg) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
-                    let b = (tb + (bb - tb) * t + 0.5).floor().clamp(0.0, 255.0) as u32;
+                    let r = (tr + (br - tr) * t + 0.5).clamp(0.0, 255.0) as u32;
+                    let g = (tg + (bg - tg) * t + 0.5).clamp(0.0, 255.0) as u32;
+                    let b = (tb + (bb - tb) * t + 0.5).clamp(0.0, 255.0) as u32;
                     let col = (r << 16) | (g << 8) | b;
+                    let mut ny2 = [0.0f32; 4];
+                    for (i, &oy) in SUBPIXEL_Y.iter().enumerate() {
+                        let ny = (y as f32 + oy - lcy) * inv_ry;
+                        ny2[i] = ny * ny;
+                    }
                     for x in x_start..x_end {
+                        let nx = (f32x4::splat(x as f32) + SUBPIXEL_OFFSETS - lcx_v) * inv_rx;
+                        let nx2 = nx * nx;
                         let mut hits = 0u32;
-                        for sy in 0..SS {
-                            let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                            let ny = (py - lcy) / ry;
-                            for sx in 0..SS {
-                                let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                                let nx = (px - lcx) / rx;
-                                if nx * nx + ny * ny <= 1.0 {
-                                    hits += 1;
-                                }
-                            }
+                        for &ny2_s in &ny2 {
+                            let mask = (nx2 + f32x4::splat(ny2_s)).simd_le(one);
+                            hits += mask.to_bitmask().count_ones();
                         }
                         if hits > 0 {
-                            canvas.blend_pixel(x, y, col, hits as f32 / (SS * SS) as f32);
+                            canvas.blend_pixel(x, y, col, hits as f32 * INV_SAMPLES);
                         }
                     }
                 }
@@ -349,22 +430,38 @@ impl AaCanvas {
         }
     }
 
-    /// Convert to a GPUI `RenderImage` (BGRA byte order expected by `gpui-renku`).
+    /// Convert to a GPUI `RenderImage` (BGRA byte order expected by `gpui-renku`)
+    /// using `u8x16` SIMD `simd_swizzle!` (4 pixels / 16 bytes per vector op).
     pub fn into_render_image(self) -> Arc<RenderImage> {
-        let byte_len = (self.width as usize)
-            .saturating_mul(self.height as usize)
-            .saturating_mul(4);
-        let mut bgra = Vec::with_capacity(byte_len);
-        for [r, g, b, a] in self.pixels {
-            bgra.push(b);
-            bgra.push(g);
-            bgra.push(r);
-            bgra.push(a);
-        }
+        let bgra = rgba_to_bgra_bytes(&self.pixels);
         let img = RgbaImage::from_raw(self.width, self.height, bgra)
             .expect("AaCanvas dimensions always match pixel buffer");
         Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
     }
+}
+
+/// Converts packed RGBA pixels to BGRA bytes 4 pixels (16 bytes) at a time
+/// using safe portable `u8x16` SIMD `simd_swizzle!`.
+pub fn rgba_to_bgra_bytes(pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity(pixels.len().saturating_mul(4));
+    let (chunks, rem) = pixels.as_chunks::<4>();
+    for chunk in chunks {
+        let flat = u8x16::from_array([
+            chunk[0][0], chunk[0][1], chunk[0][2], chunk[0][3],
+            chunk[1][0], chunk[1][1], chunk[1][2], chunk[1][3],
+            chunk[2][0], chunk[2][1], chunk[2][2], chunk[2][3],
+            chunk[3][0], chunk[3][1], chunk[3][2], chunk[3][3],
+        ]);
+        let swizzled = simd_swizzle!(
+            flat,
+            [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15]
+        );
+        bgra.extend_from_slice(swizzled.as_array());
+    }
+    for &[r, g, b, a] in rem {
+        bgra.extend_from_slice(&[b, g, r, a]);
+    }
+    bgra
 }
 
 /// Computes a collision-resistant 64-bit cache key for a tagged widget sprite
@@ -468,5 +565,27 @@ mod tests {
             len <= MAX_AA_CACHE_ENTRIES,
             "cache exceeded cap: {len} > {MAX_AA_CACHE_ENTRIES}"
         );
+    }
+
+    #[test]
+    fn simd_rgba_to_bgra_matches_scalar_for_aligned_and_tail_lengths() {
+        for count in [0usize, 1, 3, 4, 5, 7, 15, 16, 17, 63] {
+            let pixels: Vec<[u8; 4]> = (0..count)
+                .map(|i| {
+                    [
+                        (i * 3) as u8,
+                        (i * 5 + 1) as u8,
+                        (i * 7 + 2) as u8,
+                        (255 - i) as u8,
+                    ]
+                })
+                .collect();
+            let simd_out = rgba_to_bgra_bytes(&pixels);
+            let mut scalar_out = Vec::with_capacity(count * 4);
+            for &[r, g, b, a] in &pixels {
+                scalar_out.extend_from_slice(&[b, g, r, a]);
+            }
+            assert_eq!(simd_out, scalar_out, "mismatch for count={count}");
+        }
     }
 }

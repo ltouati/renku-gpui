@@ -9,6 +9,7 @@ use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use std::collections::HashMap;
 use std::path::Path;
+use std::simd::prelude::*;
 use std::sync::Arc;
 
 pub use renku_window::{MAX_ICON_SIZE, validated_icon_buf_len};
@@ -24,35 +25,47 @@ pub const B_DARKEN_3_TINT: f32 = 1.407;
 pub const B_DARKEN_4_TINT: f32 = 1.555;
 pub const B_DARKEN_MAX_TINT: f32 = 2.0;
 
-/// Exact Haiku `tint_color(rgb_color, float)` formula from `InterfaceDefs.cpp`:
+#[inline]
+fn rgb_to_f32x4(color: u32) -> f32x4 {
+    f32x4::from_array([
+        ((color >> 16) & 0xff) as f32,
+        ((color >> 8) & 0xff) as f32,
+        (color & 0xff) as f32,
+        0.0,
+    ])
+}
+
+#[inline]
+fn f32x4_to_rgb(v: f32x4) -> u32 {
+    let bytes: [u8; 4] = v
+        .simd_clamp(f32x4::splat(0.0), f32x4::splat(255.0))
+        .cast::<u8>()
+        .to_array();
+    ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32)
+}
+
+/// Exact Haiku `tint_color(rgb_color, float)` formula from `InterfaceDefs.cpp`,
+/// vectorized across RGB channels using `f32x4` SIMD:
 /// `LIGHTEN(x) = (uint8)(255.0f - (255.0f - x) * tint)`
 /// `DARKEN(x)  = (uint8)(x * (2.0f - tint))`
 pub fn tint_color(color: u32, tint: f32) -> u32 {
-    let tint_ch = |c: u32| -> u32 {
-        let cf = c as f32;
-        let out = if tint < 1.0 {
-            255.0 - (255.0 - cf) * tint
-        } else {
-            cf * (2.0 - tint)
-        };
-        out.clamp(0.0, 255.0) as u8 as u32
+    let c = rgb_to_f32x4(color);
+    let out = if tint < 1.0 {
+        let max_v = f32x4::splat(255.0);
+        max_v - (max_v - c) * f32x4::splat(tint)
+    } else {
+        c * f32x4::splat(2.0 - tint)
     };
-    let r = tint_ch((color >> 16) & 0xff);
-    let g = tint_ch((color >> 8) & 0xff);
-    let b = tint_ch(color & 0xff);
-    (r << 16) | (g << 8) | b
+    f32x4_to_rgb(out)
 }
 
 /// Linearly interpolate between two `0xRRGGBB` colors (`t` in `0.0..=1.0`)
-/// using Haiku `BGradientLinear` integer truncation.
+/// using Haiku `BGradientLinear` integer truncation, vectorized across RGB via `f32x4`.
 pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |shift: u32| -> u32 {
-        let ca = ((a >> shift) & 0xff) as f32;
-        let cb = ((b >> shift) & 0xff) as f32;
-        (ca + (cb - ca) * t).clamp(0.0, 255.0) as u8 as u32
-    };
-    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+    let t_v = f32x4::splat(t.clamp(0.0, 1.0));
+    let ca = rgb_to_f32x4(a);
+    let cb = rgb_to_f32x4(b);
+    f32x4_to_rgb(ca + (cb - ca) * t_v)
 }
 
 /// Sample Haiku's 4-stop `_MakeGlossyGradient(base, top, mid1, mid2, bottom)` at `t in 0.0..=1.0`.
@@ -376,5 +389,46 @@ mod tests {
             let _ = cache.get_or_load(&p, 32);
         }
         assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn simd_tint_and_lerp_are_bit_exact_with_scalar_reference() {
+        let scalar_tint = |color: u32, tint: f32| -> u32 {
+            let ch = |c: u32| -> u32 {
+                let cf = c as f32;
+                let out = if tint < 1.0 {
+                    255.0 - (255.0 - cf) * tint
+                } else {
+                    cf * (2.0 - tint)
+                };
+                out.clamp(0.0, 255.0) as u8 as u32
+            };
+            (ch((color >> 16) & 0xff) << 16) | (ch((color >> 8) & 0xff) << 8) | ch(color & 0xff)
+        };
+        let scalar_lerp = |a: u32, b: u32, t: f32| -> u32 {
+            let t = t.clamp(0.0, 1.0);
+            let mix = |shift: u32| -> u32 {
+                let ca = ((a >> shift) & 0xff) as f32;
+                let cb = ((b >> shift) & 0xff) as f32;
+                (ca + (cb - ca) * t).clamp(0.0, 255.0) as u8 as u32
+            };
+            (mix(16) << 16) | (mix(8) << 8) | mix(0)
+        };
+
+        let sample_colors = [0x000000, 0x3296ff, 0x1b528c, 0xd8d8d8, 0xe8e8e8, 0xffffff];
+        let sample_tints = [0.0, 0.15, 0.385, 0.59, 0.75, 1.0, 1.074, 1.24, 1.47, 2.0];
+        for &c in &sample_colors {
+            for &t in &sample_tints {
+                assert_eq!(tint_color(c, t), scalar_tint(c, t));
+            }
+        }
+        for &a in &sample_colors {
+            for &b in &sample_colors {
+                for step in 0..=10 {
+                    let t = step as f32 / 10.0;
+                    assert_eq!(lerp_color(a, b, t), scalar_lerp(a, b, t));
+                }
+            }
+        }
     }
 }

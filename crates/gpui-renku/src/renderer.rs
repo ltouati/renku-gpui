@@ -10,6 +10,7 @@ use crate::atlas::{ATLAS_DIM, RenkuAtlas};
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
 use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
+use std::simd::{StdFloat, prelude::*};
 
 const MAX_QUADS: usize = 2048;
 const MAX_SPRITES: usize = 4096;
@@ -621,14 +622,19 @@ pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
 
 pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSprite {
     let rgba: Rgba = sprite.color.into();
-    let snap = |v: f32| if snap_to_pixels { v.round() } else { v };
+    let raw_bounds = f32x4::from_array([
+        sp_f32(sprite.bounds.origin.x),
+        sp_f32(sprite.bounds.origin.y),
+        sp_f32(sprite.bounds.size.width),
+        sp_f32(sprite.bounds.size.height),
+    ]);
+    let bounds = if snap_to_pixels {
+        raw_bounds.round().to_array()
+    } else {
+        raw_bounds.to_array()
+    };
     GpuSprite {
-        bounds: [
-            snap(sp_f32(sprite.bounds.origin.x)),
-            snap(sp_f32(sprite.bounds.origin.y)),
-            snap(sp_f32(sprite.bounds.size.width)),
-            snap(sp_f32(sprite.bounds.size.height)),
-        ],
+        bounds,
         clip: [
             sp_f32(sprite.content_mask.bounds.origin.x),
             sp_f32(sprite.content_mask.bounds.origin.y),
@@ -646,13 +652,16 @@ pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSpri
 }
 
 pub fn poly_sprite_to_gpu(sprite: &PolychromeSprite) -> GpuSprite {
+    let bounds = f32x4::from_array([
+        sp_f32(sprite.bounds.origin.x),
+        sp_f32(sprite.bounds.origin.y),
+        sp_f32(sprite.bounds.size.width),
+        sp_f32(sprite.bounds.size.height),
+    ])
+    .round()
+    .to_array();
     GpuSprite {
-        bounds: [
-            sp_f32(sprite.bounds.origin.x).round(),
-            sp_f32(sprite.bounds.origin.y).round(),
-            sp_f32(sprite.bounds.size.width).round(),
-            sp_f32(sprite.bounds.size.height).round(),
-        ],
+        bounds,
         clip: [
             sp_f32(sprite.content_mask.bounds.origin.x),
             sp_f32(sprite.content_mask.bounds.origin.y),

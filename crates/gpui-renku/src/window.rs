@@ -18,6 +18,7 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use renku_window::{App as RenkuApp, Event as RenkuEvent, Window as NativeWindow, WindowFlags};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::simd::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -560,21 +561,7 @@ impl PlatformWindow for RenkuWindow {
                 *last_present_path = path;
             }
         } else if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
-            let row_bytes = (w as usize).saturating_mul(4);
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for y in 0..h as usize {
-                let start = y.saturating_mul(stride as usize);
-                let end = start.saturating_add(row_bytes);
-                if end > pixels.len() {
-                    break;
-                }
-                let row = &pixels[start..end];
-                for px in row.as_chunks::<4>().0 {
-                    rgb.push(px[2]); // R
-                    rgb.push(px[1]); // G
-                    rgb.push(px[0]); // B
-                }
-            }
+            let rgb = bgra_rows_to_rgb24(pixels, w, h, stride);
             let header = format!("P6\n{w} {h}\n255\n");
             let mut out = Vec::with_capacity(header.len() + rgb.len());
             out.extend_from_slice(header.as_bytes());
@@ -613,6 +600,34 @@ impl UnderlaySink for NativeSink<'_> {
     ) -> Result<(), String> {
         self.0.present_bgra(pixels, width, height, row_stride_bytes)
     }
+}
+
+/// Converts a strided BGRA8 framebuffer to tightly packed RGB24 bytes using
+/// `u8x16` SIMD `simd_swizzle!` (4 BGRA pixels -> 12 RGB bytes per vector op).
+pub fn bgra_rows_to_rgb24(pixels: &[u8], width: u32, height: u32, stride: u32) -> Vec<u8> {
+    let row_bytes = (width as usize).saturating_mul(4);
+    let mut rgb = Vec::with_capacity((width as usize).saturating_mul(height as usize).saturating_mul(3));
+    for y in 0..height as usize {
+        let start = y.saturating_mul(stride as usize);
+        let end = start.saturating_add(row_bytes);
+        if end > pixels.len() {
+            break;
+        }
+        let row = &pixels[start..end];
+        let (vec_chunks, tail) = row.as_chunks::<16>();
+        for block in vec_chunks {
+            let v = u8x16::from_array(*block);
+            let packed = simd_swizzle!(
+                v,
+                [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0, 0, 0, 0]
+            );
+            rgb.extend_from_slice(&packed.as_array()[..12]);
+        }
+        for px in tail.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+    }
+    rgb
 }
 
 /// Returns true when a Haiku key event represents Escape (`B_ESCAPE = 0x1b` or raw keycode `0x01`).
@@ -678,5 +693,32 @@ mod tests {
         assert!(is_escape_key("\x1b", 0));
         assert!(is_escape_key("", 0x01));
         assert!(!is_escape_key("a", 0x3c));
+    }
+
+    #[test]
+    fn simd_bgra_to_rgb24_matches_scalar_with_stride_padding_and_tails() {
+        for width in [1u32, 3, 4, 5, 7, 15, 16, 19] {
+            let height = 3u32;
+            let stride = ((width * 4) + 15) & !15;
+            let mut buf = vec![0xaa_u8; (stride * height) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = (y * stride + x * 4) as usize;
+                    buf[off] = (x * 7 + y) as u8;     // B
+                    buf[off + 1] = (x * 5 + 3) as u8; // G
+                    buf[off + 2] = (x * 3 + 9) as u8; // R
+                    buf[off + 3] = 255;               // A
+                }
+            }
+            let simd_out = bgra_rows_to_rgb24(&buf, width, height, stride);
+            let mut scalar_out = Vec::with_capacity((width * height * 3) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let off = (y * stride + x * 4) as usize;
+                    scalar_out.extend_from_slice(&[buf[off + 2], buf[off + 1], buf[off]]);
+                }
+            }
+            assert_eq!(simd_out, scalar_out, "mismatch for width={width}");
+        }
     }
 }

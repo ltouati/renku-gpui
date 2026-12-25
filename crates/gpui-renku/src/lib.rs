@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#![feature(portable_simd)]
+
 pub mod atlas;
 pub mod dispatcher;
 pub mod platform;

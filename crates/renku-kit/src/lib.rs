@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #![forbid(unsafe_code)]
+#![feature(portable_simd)]
 
 //! Authentic RenkuOS / Haiku Interface Kit widgets for GPUI.
 //!
