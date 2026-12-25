@@ -30,6 +30,14 @@ WIDGETS = [
     ("textcontrol_focused", 330, 345, 300, 32),
     ("textcontrol_disabled", 10, 390, 300, 32),
     ("separator_horizontal",330, 405, 220,  2),
+    ("separator_vertical",  570, 390,   2, 60),
+    ("menubar_normal",       10, 440, 300, 28),
+    ("groupframe_box",      330, 440, 220, 60),
+    ("splitter_vertical",   590, 440,   7, 60),
+    ("splitter_horizontal",  10, 485, 120,  7),
+    ("scrollview_fancy",     10, 515, 180, 60),
+    ("scrollview_focused",  210, 515, 180, 60),
+    ("slider_fill_blue",    410, 515, 300, 24),
 ]
 
 

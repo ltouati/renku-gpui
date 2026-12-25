@@ -12,7 +12,7 @@ use gpui::{
     Styled, Window, div, px, rgb,
 };
 
-/// Authentic `BSeparatorView` 2px etched hairline divider (dark top, light bottom).
+/// Authentic `BSeparatorView` 2px etched horizontal hairline divider (dark top, light bottom).
 pub fn renku_separator(theme: &HaikuTheme) -> Div {
     div()
         .w_full()
@@ -29,6 +29,112 @@ pub fn renku_separator(theme: &HaikuTheme) -> Div {
                 .w_full()
                 .h(px(1.0))
                 .bg(rgb(tint_color(theme.panel_bg, 0.55))),
+        )
+}
+
+/// Authentic `BSeparatorView` 2px etched vertical hairline divider (dark left, light right).
+pub fn renku_separator_vertical(theme: &HaikuTheme) -> Div {
+    div()
+        .h_full()
+        .flex()
+        .flex_row()
+        .child(
+            div()
+                .h_full()
+                .w(px(1.0))
+                .bg(rgb(tint_color(theme.panel_bg, 1.24))),
+        )
+        .child(
+            div()
+                .h_full()
+                .w(px(1.0))
+                .bg(rgb(tint_color(theme.panel_bg, 0.55))),
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+/// Authentic Haiku `BStringView` static text label with alignment.
+pub fn renku_string_view(
+    theme: &HaikuTheme,
+    text: impl Into<String>,
+    alignment: TextAlignment,
+) -> Div {
+    let m = theme.metrics();
+    let row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .text_size(px(m.plain_font))
+        .text_color(rgb(theme.panel_text));
+    let row = match alignment {
+        TextAlignment::Left => row.justify_start(),
+        TextAlignment::Center => row.justify_center(),
+        TextAlignment::Right => row.justify_end(),
+    };
+    row.child(text.into())
+}
+
+/// Authentic Haiku `BToolTip` popup (`B_TOOL_TIP_BACKGROUND_COLOR` = `#ffffcc`
+/// with 1px dark border and `B_TOOL_TIP_TEXT_COLOR`).
+pub fn renku_tooltip(theme: &HaikuTheme, text: impl Into<String>) -> Div {
+    let m = theme.metrics();
+    div()
+        .px(px(6.0))
+        .py(px(3.0))
+        .bg(rgb(0xffffcc))
+        .border_1()
+        .border_color(rgb(0x404040))
+        .text_size(px(m.sub_font))
+        .text_color(rgb(0x000000))
+        .child(text.into())
+}
+
+/// Authentic Haiku `BBox` (`B_FANCY_BORDER`) matching `HaikuControlLook::DrawGroupFrame`
+/// (3 nested 1px etched frames: `1.03/0.80` -> `1.30` -> `0.80/1.03`).
+pub fn renku_group_frame<C: IntoElement>(theme: &HaikuTheme, content: C) -> Div {
+    let frame_col = tint_color(theme.panel_bg, 1.30);
+    let bevel_light = tint_color(theme.panel_bg, 0.80);
+    let bevel_shadow = tint_color(theme.panel_bg, 1.03);
+    div()
+        .size_full()
+        .bg(rgb(theme.panel_bg))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(bevel_shadow))
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(bevel_light))
+                .child(
+                    div()
+                        .size_full()
+                        .border_1()
+                        .border_color(rgb(frame_col))
+                        .child(
+                            div()
+                                .size_full()
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(bevel_light))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .border_b_1()
+                                        .border_r_1()
+                                        .border_color(rgb(bevel_shadow))
+                                        .child(content),
+                                ),
+                        ),
+                ),
         )
 }
 
@@ -397,6 +503,13 @@ where
     row
 }
 
+/// Authentic Haiku `BSlider` thumb style (`B_BLOCK_THUMB` vs `B_TRIANGLE_THUMB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderThumbStyle {
+    Block,
+    Triangle,
+}
+
 /// Authentic Haiku `BSlider` horizontal bar (enabled).
 pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
     renku_slider_with_state(theme, fraction, width_px, ControlState::NORMAL)
@@ -408,6 +521,19 @@ pub fn renku_slider_with_state(
     fraction: f32,
     width_px: f32,
     state: ControlState,
+) -> Div {
+    renku_slider_full(theme, fraction, width_px, state, SliderThumbStyle::Block, None)
+}
+
+/// Authentic Haiku `BSlider` with full `BSlider` options: `ControlState`,
+/// `SliderThumbStyle` (`Block` or `Triangle`), and optional `UseFillColor`.
+pub fn renku_slider_full(
+    theme: &HaikuTheme,
+    fraction: f32,
+    width_px: f32,
+    state: ControlState,
+    thumb_style: SliderThumbStyle,
+    fill_color: Option<u32>,
 ) -> Div {
     let frac = fraction.clamp(0.0, 1.0);
     let thumb_w = 17.0;
@@ -437,12 +563,13 @@ pub fn renku_slider_with_state(
             theme.panel_bg,
         ]
     };
-    let bar_groove = div()
+    let mut bar_groove = div()
         .absolute()
         .top(px(4.0))
         .left(px(0.0))
         .w(px(width_px))
         .h(px(6.0))
+        .relative()
         .flex()
         .flex_col()
         .children(
@@ -450,68 +577,118 @@ pub fn renku_slider_with_state(
                 .into_iter()
                 .map(|c| div().w_full().h(px(1.0)).bg(rgb(c))),
         );
-
-    let thumb_grad = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .children((0..8).map(move |row| {
-            let t = row as f32 / 7.0;
+    if let Some(fc) = fill_color {
+        let fc_top = if state.enabled {
+            tint_color(fc, 0.72)
+        } else {
+            lerp_color(fc, theme.panel_bg, 0.55)
+        };
+        let fc_bot = if state.enabled {
+            fc
+        } else {
+            lerp_color(fc, theme.panel_bg, 0.45)
+        };
+        bar_groove = bar_groove.child(
             div()
-                .w_full()
-                .flex_1()
-                .bg(rgb(lerp_color(thumb_top, thumb_bot, t)))
-        }));
+                .absolute()
+                .top(px(2.0))
+                .left(px(1.0))
+                .w(px((thumb_x + thumb_w * 0.5).clamp(0.0, width_px - 2.0)))
+                .h(px(2.0))
+                .flex()
+                .flex_col()
+                .child(div().w_full().h(px(1.0)).bg(rgb(fc_top)))
+                .child(div().w_full().h(px(1.0)).bg(rgb(fc_bot))),
+        );
+    }
 
-    let shadow_col = if state.enabled { 0xa5a5a5 } else { theme.panel_bg };
-    let thumb = div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(thumb_x))
-        .w(px(thumb_w))
-        .h(px(thumb_h))
-        .pb(px(1.0))
-        .pr(px(1.0))
-        .bg(rgb(shadow_col))
-        .child(
+    let thumb = match thumb_style {
+        SliderThumbStyle::Block => {
+            let thumb_grad = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .children((0..8).map(move |row| {
+                    let t = row as f32 / 7.0;
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .bg(rgb(lerp_color(thumb_top, thumb_bot, t)))
+                }));
+
+            let shadow_col = if state.enabled { 0xa5a5a5 } else { theme.panel_bg };
             div()
-                .size_full()
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(thumb_tl))
+                .absolute()
+                .top(px(0.0))
+                .left(px(thumb_x))
+                .w(px(thumb_w))
+                .h(px(thumb_h))
+                .pb(px(1.0))
+                .pr(px(1.0))
+                .bg(rgb(shadow_col))
                 .child(
                     div()
                         .size_full()
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(rgb(thumb_br))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(thumb_tl))
                         .child(
                             div()
                                 .size_full()
-                                .relative()
-                                .overflow_hidden()
                                 .border_b_1()
                                 .border_r_1()
-                                .border_color(rgb(thumb_sh))
-                                .child(thumb_grad)
+                                .border_color(rgb(thumb_br))
                                 .child(
                                     div()
                                         .size_full()
                                         .relative()
-                                        .border_t_1()
-                                        .border_l_1()
-                                        .border_color(rgb(thumb_hi))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
-                                        .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                                        .overflow_hidden()
+                                        .border_b_1()
+                                        .border_r_1()
+                                        .border_color(rgb(thumb_sh))
+                                        .child(thumb_grad)
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .relative()
+                                                .border_t_1()
+                                                .border_l_1()
+                                                .border_color(rgb(thumb_hi))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_dark)))
+                                                .child(div().w(px(1.0)).h(px(6.0)).bg(rgb(ridge_light))),
+                                        ),
                                 ),
                         ),
-                ),
-        );
+                )
+        }
+        SliderThumbStyle::Triangle => {
+            // Geometric upward-pointing HaikuControlLook::DrawSliderTriangle thumb
+            div()
+                .absolute()
+                .top(px(8.0))
+                .left(px(thumb_x + 2.0))
+                .w(px(13.0))
+                .h(px(8.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .children([1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0].into_iter().enumerate().map(
+                    move |(row, w)| {
+                        let c = if row == 0 || row == 6 {
+                            thumb_tl
+                        } else {
+                            lerp_color(thumb_top, thumb_bot, row as f32 / 6.0)
+                        };
+                        div().w(px(w)).h(px(1.0)).bg(rgb(c))
+                    },
+                ))
+        }
+    };
 
     let hash_row = div()
         .absolute()

@@ -12,10 +12,12 @@ use gpui::{
 };
 use gpui_renku::RenkuPlatform;
 use renku_kit::{
-    ButtonStyle, ControlState, HaikuTheme, MenuFieldState, MenuItem, StatusBarState,
-    TextInputState, renku_button_with_state, renku_checkbox_with_state,
-    renku_menu_field_with_state, renku_radio_button_with_state, renku_separator,
-    renku_slider_with_state, renku_status_bar, renku_tab, renku_text_control_with_state,
+    B_STATUS_BAR_COLOR, BorderStyle, ButtonStyle, ControlState, HaikuTheme, MenuBarState,
+    MenuFieldState, MenuItem, Orientation, SliderThumbStyle, StatusBarState, TextInputState,
+    renku_button_with_state, renku_checkbox_with_state, renku_group_frame, renku_menu_bar,
+    renku_menu_field_with_state, renku_radio_button_with_state, renku_scroll_view, renku_separator,
+    renku_separator_vertical, renku_slider_full, renku_slider_with_state, renku_splitter,
+    renku_status_bar, renku_tab, renku_text_control_with_state,
 };
 
 struct WidgetSheetView {
@@ -52,12 +54,13 @@ impl Render for WidgetSheetView {
         sb100.set_value(100.0);
 
         let mf = MenuFieldState::new(vec![MenuItem::action("")]);
+        let mb = MenuBarState::new(vec![]);
         let input = TextInputState::new("");
 
-        // 720x520 fixed headless sheet matching compare_widgets.py
+        // 720x620 fixed headless sheet matching compare_widgets.py
         div()
             .w(px(720.0))
-            .h(px(520.0))
+            .h(px(620.0))
             .relative()
             .bg(rgb(t.panel_bg))
             // Row 1 (y=10): BButton states
@@ -296,6 +299,78 @@ impl Render for WidgetSheetView {
                 ),
             ))
             .child(slot(330.0, 405.0, 220.0, 2.0, renku_separator(&t)))
+            .child(slot(570.0, 390.0, 2.0, 60.0, renku_separator_vertical(&t)))
+            // Row 8 (y=440..580): BMenuBar, BBox (DrawGroupFrame), BSplitView, BScrollView, BSlider fill
+            .child(slot(
+                10.0,
+                440.0,
+                300.0,
+                28.0,
+                renku_menu_bar(&t, &mb, |_, _, _, _| {}, |_, _, _, _, _| {}),
+            ))
+            .child(slot(
+                330.0,
+                440.0,
+                220.0,
+                60.0,
+                renku_group_frame(&t, div()),
+            ))
+            .child(slot(
+                590.0,
+                440.0,
+                7.0,
+                60.0,
+                renku_splitter(&t, Orientation::Horizontal, 60.0, 7.0, false),
+            ))
+            .child(slot(
+                10.0,
+                485.0,
+                120.0,
+                7.0,
+                renku_splitter(&t, Orientation::Vertical, 120.0, 7.0, false),
+            ))
+            .child(slot(
+                10.0,
+                515.0,
+                180.0,
+                60.0,
+                renku_scroll_view(
+                    &t,
+                    BorderStyle::Fancy,
+                    ControlState::NORMAL,
+                    None,
+                    None,
+                    div().size_full().bg(rgb(t.doc_bg)),
+                ),
+            ))
+            .child(slot(
+                210.0,
+                515.0,
+                180.0,
+                60.0,
+                renku_scroll_view(
+                    &t,
+                    BorderStyle::Fancy,
+                    ControlState::FOCUSED,
+                    None,
+                    None,
+                    div().size_full().bg(rgb(t.doc_bg)),
+                ),
+            ))
+            .child(slot(
+                410.0,
+                515.0,
+                300.0,
+                24.0,
+                renku_slider_full(
+                    &t,
+                    0.65,
+                    300.0,
+                    ControlState::NORMAL,
+                    SliderThumbStyle::Block,
+                    Some(B_STATUS_BAR_COLOR),
+                ),
+            ))
     }
 }
 
@@ -306,7 +381,7 @@ fn main() {
     let platform = RenkuPlatform::new_headless(2);
     let app = Application::with_platform(platform);
     app.run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(720.0), px(520.0)), cx);
+        let bounds = Bounds::centered(None, size(px(720.0), px(620.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

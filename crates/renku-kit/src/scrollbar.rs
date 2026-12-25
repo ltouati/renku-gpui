@@ -15,7 +15,7 @@ use gpui::{
     rgb,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScrollBarState {
     pub offset: usize,
     pub total_items: usize,
@@ -27,6 +27,12 @@ pub struct ScrollBarState {
 impl ScrollBarState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_bounds(total_items: usize, visible_items: usize) -> Self {
+        let mut s = Self::default();
+        s.update_bounds(total_items, visible_items);
+        s
     }
 
     pub fn update_bounds(&mut self, total_items: usize, visible_items: usize) {
@@ -224,6 +230,115 @@ where
         bar = bar.child(make_arrow(ArrowDirection::Up, -1, on_step.clone()));
     }
     bar.child(make_arrow(ArrowDirection::Down, 1, on_step))
+}
+
+/// Render an authentic Haiku horizontal `BScrollBar` matching `HaikuControlLook`.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_horizontal_scrollbar<FStep, FPage, FThumb>(
+    theme: &HaikuTheme,
+    state: &ScrollBarState,
+    total_width: f32,
+    on_step: FStep,
+    on_page: FPage,
+    on_thumb_down: FThumb,
+) -> Div
+where
+    FStep: Fn(isize, &mut Window, &mut gpui::App) + Clone + 'static,
+    FPage: Fn(isize, &mut Window, &mut gpui::App) + Clone + 'static,
+    FThumb: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let m = theme.metrics();
+    let breadth = m.scrollbar_breadth;
+    let arrow_count = if theme.double_arrows { 4.0 } else { 2.0 };
+    let track_w = (total_width - arrow_count * breadth).max(m.min_knob_size);
+    let (thumb_left, thumb_w, _travel) =
+        state.thumb_geometry(track_w, theme.proportional_scrollbar, m.min_knob_size);
+
+    let track_bg = tint_color(theme.panel_bg, 1.12);
+    let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
+    let thumb_bg = tint_color(theme.scrollbar_thumb, 0.55);
+    let thumb_hi = tint_color(thumb_bg, B_LIGHTEN_2_TINT);
+    let arrow_bg = tint_color(theme.control_bg, 0.90);
+    let arrow_fg = theme.control_text;
+    let page = state.visible_items.max(1) as isize;
+
+    let make_arrow = |dir: ArrowDirection, delta: isize, cb: FStep| {
+        div()
+            .w(px(breadth))
+            .h_full()
+            .bg(rgb(arrow_bg))
+            .border_r_1()
+            .border_color(rgb(border_col))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                cb(delta, win, cx);
+            })
+            .child(renku_arrow(dir, arrow_fg))
+    };
+
+    let page_lt = on_page.clone();
+    let page_rt = on_page;
+
+    let mut bar = div()
+        .w_full()
+        .h(px(breadth))
+        .bg(rgb(track_bg))
+        .border_t_1()
+        .border_color(rgb(border_col))
+        .flex()
+        .flex_row()
+        .child(make_arrow(ArrowDirection::Left, -1, on_step.clone()));
+
+    if theme.double_arrows {
+        bar = bar.child(make_arrow(ArrowDirection::Right, 1, on_step.clone()));
+    }
+
+    bar = bar.child(
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .w(px(thumb_left))
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                        page_lt(-page, win, cx);
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(thumb_w))
+                    .h_full()
+                    .bg(rgb(thumb_bg))
+                    .border_1()
+                    .border_color(rgb(border_col))
+                    .on_mouse_down(MouseButton::Left, on_thumb_down)
+                    .child(
+                        div()
+                            .size_full()
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(rgb(thumb_hi)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                        page_rt(page, win, cx);
+                    }),
+            ),
+    );
+
+    if theme.double_arrows {
+        bar = bar.child(make_arrow(ArrowDirection::Left, -1, on_step.clone()));
+    }
+    bar.child(make_arrow(ArrowDirection::Right, 1, on_step))
 }
 
 #[cfg(test)]

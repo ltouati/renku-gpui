@@ -231,6 +231,64 @@ main(int argc, char** argv)
 		v->SetHighColor(tint_color(panelBg, 0.55));
 		v->StrokeLine(BPoint(b.left, 1), BPoint(b.right, 1));
 	});
+	RenderWidget(outDir, "separator_vertical", 2, 60, [&](BView* v, BRect b) {
+		v->SetHighColor(tint_color(panelBg, 1.24));
+		v->StrokeLine(BPoint(0, b.top), BPoint(0, b.bottom));
+		v->SetHighColor(tint_color(panelBg, 0.55));
+		v->StrokeLine(BPoint(1, b.top), BPoint(1, b.bottom));
+	});
+
+	// ---- BMenuBar ----
+	RenderWidget(outDir, "menubar_normal", 300, 28, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawMenuBarBackground(v, r, b, panelBg, 0,
+			BControlLook::B_TOP_BORDER | BControlLook::B_BOTTOM_BORDER);
+	});
+
+	// ---- BBox (DrawGroupFrame) ----
+	RenderWidget(outDir, "groupframe_box", 220, 60, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawGroupFrame(v, r, b, panelBg);
+	});
+
+	// ---- BSplitView (DrawSplitter) ----
+	RenderWidget(outDir, "splitter_vertical", 7, 60, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawSplitter(v, r, b, panelBg, B_HORIZONTAL, 0, 0);
+	});
+	RenderWidget(outDir, "splitter_horizontal", 120, 7, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawSplitter(v, r, b, panelBg, B_VERTICAL, 0, 0);
+	});
+
+	// ---- BScrollView (DrawScrollViewFrame) ----
+	RenderWidget(outDir, "scrollview_fancy", 180, 60, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawScrollViewFrame(v, r, b, BRect(), BRect(),
+			panelBg, B_FANCY_BORDER, 0);
+		v->SetHighColor(docBg);
+		v->FillRect(r);
+	});
+	RenderWidget(outDir, "scrollview_focused", 180, 60, [&](BView* v, BRect b) {
+		BRect r(b);
+		be_control_look->DrawScrollViewFrame(v, r, b, BRect(), BRect(),
+			panelBg, B_FANCY_BORDER, BControlLook::B_FOCUSED);
+		v->SetHighColor(docBg);
+		v->FillRect(r);
+	});
+
+	// ---- BSlider with fill color ----
+	RenderWidget(outDir, "slider_fill_blue", 300, 24, [&](BView* v, BRect b) {
+		BRect barRect(0, 4, 299, 9);
+		int32 thumbX = (int32)floorf((300 - 17) * 0.65f);
+		be_control_look->DrawSliderBar(v, barRect, b, panelBg, barCol, panelBg,
+			0.65f, 0, B_HORIZONTAL);
+		BRect thumbRect(thumbX, 0, thumbX + 16, 13);
+		be_control_look->DrawSliderThumb(v, thumbRect, b, ctrlBg, 0, B_HORIZONTAL);
+		BRect hashRect(5, 18, 294, 21);
+		be_control_look->DrawSliderHashMarks(v, hashRect, b, panelBg, 11,
+			B_HASH_MARKS_BOTTOM, 0, B_HORIZONTAL);
+	});
 
 	return 0;
 }

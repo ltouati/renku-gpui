@@ -1,0 +1,207 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Authentic Haiku `BSplitView` and `HaikuControlLook::DrawSplitter`
+//! (horizontal or vertical split pane with the classic 3px knurled dot handle).
+
+use crate::theme::{HaikuTheme, tint_color};
+use gpui::{Div, IntoElement, ParentElement, Styled, div, px, rgb};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitViewState {
+    pub orientation: Orientation,
+    /// Fraction of primary pane (`0.05..=0.95`).
+    pub ratio: f32,
+    pub splitter_size: f32,
+    pub pressed: bool,
+}
+
+impl SplitViewState {
+    pub fn new(orientation: Orientation, ratio: f32) -> Self {
+        Self {
+            orientation,
+            ratio: ratio.clamp(0.05, 0.95),
+            splitter_size: 7.0,
+            pressed: false,
+        }
+    }
+
+    pub fn set_ratio(&mut self, ratio: f32) {
+        self.ratio = ratio.clamp(0.05, 0.95);
+    }
+
+    pub fn adjust(&mut self, delta: f32) {
+        self.set_ratio(self.ratio + delta);
+    }
+}
+
+/// Renders an authentic Haiku splitter handle matching `HaikuControlLook::DrawSplitter`:
+/// `panel_bg` background (`B_DARKEN_1_TINT` when pressed), raised 1px bevel, and
+/// centered repeating 3px dot-grip pattern (`shadow` / `light`).
+pub fn renku_splitter(
+    theme: &HaikuTheme,
+    orientation: Orientation,
+    length_px: f32,
+    thickness_px: f32,
+    pressed: bool,
+) -> Div {
+    let bg = if pressed {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let light = tint_color(bg, 0.60);
+    let shadow = tint_color(bg, 1.21);
+    let dot_count = ((length_px - 4.0).max(0.0) / 3.0).floor() as usize;
+
+    match orientation {
+        // Horizontal SplitView splits left|right -> vertical splitter bar
+        Orientation::Horizontal => {
+            let dots = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .children((0..dot_count).map(move |_| {
+                    div()
+                        .w(px(2.0))
+                        .h(px(3.0))
+                        .flex()
+                        .flex_col()
+                        .child(div().w(px(2.0)).h(px(1.0)).bg(rgb(bg)))
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(1.0))
+                                .flex()
+                                .flex_row()
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(shadow)))
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(bg))),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(px(1.0))
+                                .flex()
+                                .flex_row()
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(bg)))
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(light))),
+                        )
+                }));
+            div()
+                .w(px(thickness_px))
+                .h(px(length_px))
+                .flex_shrink_0()
+                .bg(rgb(bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(dots)
+        }
+        // Vertical SplitView splits top/bottom -> horizontal splitter bar
+        Orientation::Vertical => {
+            let dots = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .children((0..dot_count).map(move |_| {
+                    div()
+                        .w(px(3.0))
+                        .h(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .child(div().w(px(1.0)).h(px(2.0)).bg(rgb(bg)))
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(shadow)))
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(bg))),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.0))
+                                .h(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(bg)))
+                                .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(light))),
+                        )
+                }));
+            div()
+                .w(px(length_px))
+                .h(px(thickness_px))
+                .flex_shrink_0()
+                .bg(rgb(bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(dots)
+        }
+    }
+}
+
+/// Renders a two-pane `BSplitView` with an authentic Haiku splitter handle.
+pub fn renku_split_view<A: IntoElement, B: IntoElement>(
+    theme: &HaikuTheme,
+    state: &SplitViewState,
+    total_px: f32,
+    cross_px: f32,
+    first: A,
+    second: B,
+) -> Div {
+    let usable = (total_px - state.splitter_size).max(0.0);
+    let first_px = (usable * state.ratio).round();
+    let splitter = renku_splitter(
+        theme,
+        state.orientation,
+        cross_px,
+        state.splitter_size,
+        state.pressed,
+    );
+
+    match state.orientation {
+        Orientation::Horizontal => div()
+            .w(px(total_px))
+            .h(px(cross_px))
+            .flex()
+            .flex_row()
+            .child(div().w(px(first_px)).h_full().overflow_hidden().child(first))
+            .child(splitter)
+            .child(div().flex_1().h_full().overflow_hidden().child(second)),
+        Orientation::Vertical => div()
+            .w(px(cross_px))
+            .h(px(total_px))
+            .flex()
+            .flex_col()
+            .child(div().w_full().h(px(first_px)).overflow_hidden().child(first))
+            .child(splitter)
+            .child(div().w_full().flex_1().overflow_hidden().child(second)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_view_clamps_ratio_within_safe_bounds() {
+        let mut s = SplitViewState::new(Orientation::Horizontal, 0.4);
+        assert!((s.ratio - 0.4).abs() < 1e-5);
+
+        s.adjust(10.0);
+        assert!((s.ratio - 0.95).abs() < 1e-5);
+
+        s.adjust(-10.0);
+        assert!((s.ratio - 0.05).abs() < 1e-5);
+    }
+}

@@ -1,0 +1,139 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Authentic Haiku `BChannelSlider` (multi-channel audio/mixer slider with
+//! recessed vertical or horizontal channel grooves and beveled thumbs).
+
+use crate::split_view::Orientation;
+use crate::theme::{ControlState, HaikuTheme, tint_color};
+use gpui::{Div, ParentElement, Styled, div, px, rgb};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelSliderState {
+    pub channels: Vec<f32>,
+    pub orientation: Orientation,
+}
+
+impl ChannelSliderState {
+    pub fn new(channels: Vec<f32>, orientation: Orientation) -> Self {
+        Self {
+            channels: channels.into_iter().map(|v| v.clamp(0.0, 1.0)).collect(),
+            orientation,
+        }
+    }
+
+    pub fn set_channel(&mut self, idx: usize, value: f32) {
+        if let Some(slot) = self.channels.get_mut(idx) {
+            *slot = value.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Renders an authentic Haiku `BChannelSlider` (multi-channel recessed grooves
+/// with blue fill bar and classic beveled thumbs).
+pub fn renku_channel_slider(
+    theme: &HaikuTheme,
+    state: &ChannelSliderState,
+    length_px: f32,
+    ctrl_state: ControlState,
+) -> Div {
+    let groove_border = if ctrl_state.enabled { 0x6e6e6e } else { 0xa4a4a4 };
+    let groove_bg = if ctrl_state.enabled { 0xb6b6b6 } else { 0xd0d0d0 };
+    let fill_col = if ctrl_state.enabled {
+        theme.control_highlight
+    } else {
+        tint_color(theme.panel_bg, 1.15)
+    };
+    let thumb_border = if ctrl_state.enabled { 0x585858 } else { 0xa4a4a4 };
+    let thumb_bg = theme.control_bg;
+
+    match state.orientation {
+        Orientation::Vertical => {
+            let mut row = div().flex().flex_row().items_center().gap(px(8.0));
+            for &val in &state.channels {
+                let fill_h = ((length_px - 10.0) * val).round().max(0.0);
+                let thumb_y = (length_px - 10.0 - fill_h).max(0.0);
+                row = row.child(
+                    div()
+                        .w(px(16.0))
+                        .h(px(length_px))
+                        .relative()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h_full()
+                                .bg(rgb(groove_bg))
+                                .border_1()
+                                .border_color(rgb(groove_border))
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .child(div().w_full().h(px(fill_h)).bg(rgb(fill_col))),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_y))
+                                .left(px(0.0))
+                                .w(px(16.0))
+                                .h(px(10.0))
+                                .bg(rgb(thumb_bg))
+                                .border_1()
+                                .border_color(rgb(thumb_border)),
+                        ),
+                );
+            }
+            row
+        }
+        Orientation::Horizontal => {
+            let mut col = div().flex().flex_col().gap(px(6.0));
+            for &val in &state.channels {
+                let fill_w = ((length_px - 10.0) * val).round().max(0.0);
+                col = col.child(
+                    div()
+                        .w(px(length_px))
+                        .h(px(16.0))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .bg(rgb(groove_bg))
+                                .border_1()
+                                .border_color(rgb(groove_border))
+                                .child(div().w(px(fill_w)).h_full().bg(rgb(fill_col))),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(fill_w))
+                                .top(px(0.0))
+                                .w(px(10.0))
+                                .h(px(16.0))
+                                .bg(rgb(thumb_bg))
+                                .border_1()
+                                .border_color(rgb(thumb_border)),
+                        ),
+                );
+            }
+            col
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_slider_clamps_channel_values() {
+        let mut cs = ChannelSliderState::new(vec![0.5, 1.5, -0.2], Orientation::Vertical);
+        assert_eq!(cs.channels, vec![0.5, 1.0, 0.0]);
+        cs.set_channel(0, 0.75);
+        assert!((cs.channels[0] - 0.75).abs() < 1e-5);
+    }
+}

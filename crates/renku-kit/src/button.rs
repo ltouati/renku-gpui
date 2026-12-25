@@ -5,12 +5,13 @@
 //! and `_DrawButtonBackground` across normal, default, pressed, focused, and
 //! disabled states.
 
+use crate::controls::{ArrowDirection, renku_arrow};
 use crate::theme::{
     B_DARKEN_1_TINT, ControlState, HaikuTheme, glossy_gradient_color, tint_color,
 };
 use gpui::{
-    Div, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled,
-    Window, div, px, rgb,
+    Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Styled, Window, div, px, rgb,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,4 +237,131 @@ where
                     .child(inner_btn),
             )
     }
+}
+
+/// Authentic Haiku `BPictureButton` (`B_ONE_STATE_BUTTON` / `B_TWO_STATE_BUTTON`)
+/// hosting arbitrary custom icon/picture content inside a standard Haiku button frame.
+pub fn renku_picture_button<C, F>(
+    theme: &HaikuTheme,
+    width_px: f32,
+    height_px: f32,
+    state: ControlState,
+    content: C,
+    on_click: F,
+) -> Div
+where
+    C: IntoElement,
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let base = theme.control_bg;
+    let recess_tl = if state.enabled {
+        tint_color(theme.panel_bg, 1.074)
+    } else {
+        theme.panel_bg
+    };
+    let recess_br = if state.enabled {
+        tint_color(theme.panel_bg, 0.62)
+    } else {
+        theme.panel_bg
+    };
+    let (frame_tl, frame_br) = if !state.enabled {
+        (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
+    } else if state.pressed {
+        (tint_color(theme.panel_bg, 1.47), tint_color(theme.panel_bg, 1.33))
+    } else {
+        (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
+    };
+    let fill = if state.pressed {
+        0xc0c0c0
+    } else {
+        glossy_gradient_color(base, 0.63, 0.76, 0.94, 1.01, 0.4)
+    };
+    let mut inner = div()
+        .size_full()
+        .bg(rgb(fill))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(frame_tl))
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(frame_br))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(content),
+        );
+    if state.enabled {
+        inner = inner.on_mouse_down(MouseButton::Left, on_click);
+    }
+    div()
+        .w(px(width_px))
+        .h(px(height_px))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(recess_tl))
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(recess_br))
+                .child(inner),
+        )
+}
+
+/// Authentic Haiku split button with popup arrow matching
+/// `HaikuControlLook::DrawButtonWithPopUpBackground`.
+pub fn renku_button_with_popup<FMain, FPop>(
+    theme: &HaikuTheme,
+    label: impl Into<String>,
+    state: ControlState,
+    on_click: FMain,
+    on_popup: FPop,
+) -> Div
+where
+    FMain: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    FPop: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let m = theme.metrics();
+    let h = m.button_height;
+    let arrow_col = if state.enabled { 0x4d4d4d } else { 0x909090 };
+    let divider = if state.enabled { 0xc6c6c6 } else { 0xcfcfcf };
+
+    let mut pop = div()
+        .w(px(20.0))
+        .h_full()
+        .border_l_1()
+        .border_color(rgb(divider))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(renku_arrow(ArrowDirection::Down, arrow_col));
+    if state.enabled {
+        pop = pop.on_mouse_down(MouseButton::Left, on_popup);
+    }
+
+    div()
+        .h(px(h))
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(renku_button_with_state(
+            theme,
+            label,
+            ButtonStyle::Standard,
+            state,
+            on_click,
+        ))
+        .child(
+            div()
+                .h(px(h))
+                .ml(px(-2.0))
+                .bg(rgb(theme.control_bg))
+                .border_1()
+                .border_color(rgb(if state.enabled { 0x909090 } else { 0xb7b7b7 }))
+                .child(pop),
+        )
 }
