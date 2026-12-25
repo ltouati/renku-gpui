@@ -8,10 +8,21 @@ use crate::split_view::Orientation;
 use crate::theme::{ControlState, HaikuTheme, tint_color};
 use gpui::{Div, ParentElement, Styled, div, px, rgb};
 
+/// Base multi-channel control contract mirroring Haiku's `BChannelControl` (`ChannelControl.h`).
+pub trait ChannelControl {
+    fn count_channels(&self) -> usize;
+    fn channel_value(&self, channel: usize) -> Option<f32>;
+    fn set_channel_value(&mut self, channel: usize, value: f32);
+    fn limits(&self) -> (f32, f32);
+    fn set_limits(&mut self, min: f32, max: f32);
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelSliderState {
     pub channels: Vec<f32>,
     pub orientation: Orientation,
+    pub min_limit: f32,
+    pub max_limit: f32,
 }
 
 impl ChannelSliderState {
@@ -19,12 +30,41 @@ impl ChannelSliderState {
         Self {
             channels: channels.into_iter().map(|v| v.clamp(0.0, 1.0)).collect(),
             orientation,
+            min_limit: 0.0,
+            max_limit: 1.0,
         }
     }
 
     pub fn set_channel(&mut self, idx: usize, value: f32) {
-        if let Some(slot) = self.channels.get_mut(idx) {
-            *slot = value.clamp(0.0, 1.0);
+        self.set_channel_value(idx, value);
+    }
+}
+
+impl ChannelControl for ChannelSliderState {
+    fn count_channels(&self) -> usize {
+        self.channels.len()
+    }
+
+    fn channel_value(&self, channel: usize) -> Option<f32> {
+        self.channels.get(channel).copied()
+    }
+
+    fn set_channel_value(&mut self, channel: usize, value: f32) {
+        if let Some(slot) = self.channels.get_mut(channel) {
+            *slot = value.clamp(self.min_limit, self.max_limit);
+        }
+    }
+
+    fn limits(&self) -> (f32, f32) {
+        (self.min_limit, self.max_limit)
+    }
+
+    fn set_limits(&mut self, min: f32, max: f32) {
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        self.min_limit = lo;
+        self.max_limit = hi;
+        for ch in &mut self.channels {
+            *ch = ch.clamp(lo, hi);
         }
     }
 }

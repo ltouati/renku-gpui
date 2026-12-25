@@ -5,6 +5,7 @@
 //! paired with stacked beveled Up/Down stepper arrow buttons).
 
 use crate::controls::{ArrowDirection, renku_arrow};
+use crate::frame::{FrameColors, bevel_frame, recessed_outer_frame};
 use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -73,22 +74,12 @@ where
 {
     let m = theme.metrics();
     let h = (m.plain_font + 14.0).ceil();
-    let recess_tl = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 0.62)
-    } else {
-        theme.panel_bg
-    };
-    let (inner_tl, inner_br) = if !ctrl_state.enabled {
-        (0xb7b7b7, 0xb7b7b7)
+    let inner_colors = if !ctrl_state.enabled {
+        FrameColors::uniform(0xb7b7b7)
     } else if ctrl_state.focused {
-        (theme.navigation_base, theme.navigation_base)
+        FrameColors::uniform(theme.navigation_base)
     } else {
-        (0x818181, 0x858585)
+        FrameColors::new(0x818181, 0x858585)
     };
     let bg_col = if ctrl_state.enabled {
         theme.doc_bg
@@ -152,31 +143,11 @@ where
     div()
         .w(px(width_px))
         .h(px(h))
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(recess_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(recess_br))
-                .child(
-                    div()
-                        .size_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(inner_tl))
-                        .child(
-                            div()
-                                .size_full()
-                                .border_b_1()
-                                .border_r_1()
-                                .border_color(rgb(inner_br))
-                                .child(inner),
-                        ),
-                ),
-        )
+        .child(recessed_outer_frame(
+            theme,
+            ctrl_state.enabled,
+            bevel_frame(inner_colors, inner),
+        ))
 }
 
 #[cfg(test)]

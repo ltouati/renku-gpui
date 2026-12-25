@@ -5,6 +5,7 @@
 //! with `B_NO_BORDER`, `B_PLAIN_BORDER`, and `B_FANCY_BORDER`, optional
 //! horizontal/vertical `BScrollBar`s, and the bottom-right scroll corner.
 
+use crate::frame::recessed_outer_frame;
 use crate::scrollbar::{ScrollBarState, renku_horizontal_scrollbar, renku_vertical_scrollbar};
 use crate::theme::{B_DARKEN_2_TINT, ControlState, HaikuTheme, tint_color};
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px, rgb};
@@ -31,16 +32,6 @@ pub fn renku_scroll_view<C: IntoElement>(
 ) -> Div {
     let m = theme.metrics();
     let breadth = m.scrollbar_breadth;
-    let recess_tl = if state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.62)
-    } else {
-        theme.panel_bg
-    };
     let frame_col = if state.focused && state.enabled {
         theme.navigation_base
     } else {
@@ -109,19 +100,7 @@ pub fn renku_scroll_view<C: IntoElement>(
                 .border_1()
                 .border_color(rgb(frame_col))
                 .child(body);
-            div()
-                .size_full()
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(recess_tl))
-                .child(
-                    div()
-                        .size_full()
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(rgb(recess_br))
-                        .child(framed),
-                )
+            recessed_outer_frame(theme, state.enabled, framed)
         }
     }
 }

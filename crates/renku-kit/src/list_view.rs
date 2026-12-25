@@ -12,6 +12,49 @@ use gpui::{
     rgb,
 };
 
+/// SOLID base item contract mirroring Haiku's `BListItem` (`ListItem.h`).
+pub trait ListItem {
+    fn text(&self) -> &str;
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    fn outline_level(&self) -> u32 {
+        0
+    }
+}
+
+/// Standard text list item mirroring Haiku's `BStringItem` (`StringItem.h`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringItem {
+    pub text: String,
+    pub enabled: bool,
+    pub outline_level: u32,
+}
+
+impl StringItem {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            enabled: true,
+            outline_level: 0,
+        }
+    }
+}
+
+impl ListItem for StringItem {
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn outline_level(&self) -> u32 {
+        self.outline_level
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListSelectionMode {
     Single,

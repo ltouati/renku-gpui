@@ -8,16 +8,22 @@
 //! `BSeparatorView` using exact `InterfaceDefs.h` tint math and live
 //! system `ui_color` / `be_plain_font` / `scroll_bar_info` queries.
 
+pub mod about_window;
 pub mod alert;
 pub mod button;
 pub mod card_view;
 pub mod channel_slider;
 pub mod color_control;
 pub mod column_list;
+pub mod control;
 pub mod controls;
+pub mod dragger;
+pub mod frame;
+pub mod layout;
 pub mod list_view;
 pub mod menu;
 pub mod menu_bar;
+pub mod option_popup;
 pub mod outline_list;
 pub mod scroll_view;
 pub mod scrollbar;
@@ -29,26 +35,37 @@ pub mod text_control;
 pub mod text_view;
 pub mod theme;
 
+pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
 pub use button::{
     ButtonStyle, renku_button, renku_button_with_popup, renku_button_with_state,
     renku_picture_button,
 };
 pub use card_view::{CardViewState, renku_card_view};
-pub use channel_slider::{ChannelSliderState, renku_channel_slider};
+pub use channel_slider::{ChannelControl, ChannelSliderState, renku_channel_slider};
 pub use color_control::{ColorControlState, renku_color_control};
 pub use column_list::{ColumnListState, ColumnSpec, SortOrder, renku_column_list_view};
+pub use control::{
+    B_CONTROL_OFF, B_CONTROL_ON, B_CONTROL_PARTIALLY_ON, CheckBoxState, Control,
+};
 pub use controls::{
     ArrowDirection, SliderThumbStyle, TextAlignment, renku_arrow, renku_badge, renku_box,
     renku_checkbox, renku_checkbox_with_state, renku_group_frame, renku_keycap, renku_labeled_box,
     renku_radio_button, renku_radio_button_with_state, renku_separator, renku_separator_vertical,
     renku_slider, renku_slider_full, renku_slider_with_state, renku_string_view, renku_tooltip,
 };
-pub use list_view::{ListSelectionMode, ListViewState, renku_list_view};
+pub use dragger::renku_dragger;
+pub use frame::{FrameColors, bevel_frame, recessed_outer_frame};
+pub use layout::{
+    Alignment, HAlignment, VAlignment, renku_grid_view, renku_group_view, renku_space_glue,
+    renku_space_strut,
+};
+pub use list_view::{ListItem, ListSelectionMode, ListViewState, StringItem, renku_list_view};
 pub use menu::{
     MenuFieldState, MenuItem, renku_menu_field, renku_menu_field_with_state, renku_popup_menu,
 };
 pub use menu_bar::{MenuBarState, TopMenu, renku_menu_bar};
+pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
 pub use outline_list::{OutlineListState, OutlineNode, renku_outline_list};
 pub use scroll_view::{BorderStyle, renku_scroll_view};
 pub use scrollbar::{ScrollBarState, renku_horizontal_scrollbar, renku_vertical_scrollbar};
