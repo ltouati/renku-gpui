@@ -60,8 +60,8 @@ where
 {
     let m = theme.metrics();
     let frame_border = tint_color(theme.panel_bg, 1.30);
-    let active_top = tint_color(theme.panel_bg, 0.75);
-    let active_bot = theme.panel_bg;
+    let active_top = tint_color(theme.panel_bg, 0.77);
+    let active_bot = tint_color(theme.panel_bg, 1.03);
     let active_bevel = tint_color(theme.panel_bg, 0.60);
     let inactive_top = tint_color(theme.panel_bg, 1.12);
     let inactive_bot = tint_color(theme.panel_bg, 1.08);

@@ -444,11 +444,12 @@ impl GalleryApp {
             .child(
                 div()
                     .w_full()
+                    .h(px(if no_text { 154.0 } else { 160.0 }))
                     .flex()
                     .flex_row()
                     .gap(px(m.window_spacing))
                     .child(
-                        div().flex_1().child(renku_labeled_box(
+                        div().flex_1().h_full().child(renku_labeled_box(
                             &t,
                             if no_text { None } else { Some("BCheckBox") },
                             div()
@@ -460,7 +461,7 @@ impl GalleryApp {
                         )),
                     )
                     .child(
-                        div().flex_1().child(renku_labeled_box(
+                        div().flex_1().h_full().child(renku_labeled_box(
                             &t,
                             if no_text { None } else { Some("BRadioButton") },
                             div()
@@ -477,6 +478,7 @@ impl GalleryApp {
             .child(
                 div()
                     .w_full()
+                    .mt(px(if no_text { -8.0 } else { -2.0 }))
                     .flex()
                     .flex_row()
                     .items_center()

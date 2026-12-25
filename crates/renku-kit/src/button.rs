@@ -5,7 +5,8 @@
 //! and `_DrawButtonBackground`.
 
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, lerp_color, tint_color,
+    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, glossy_gradient_color,
+    tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled,
@@ -64,29 +65,25 @@ where
     let outer_border = tint_color(base, B_DARKEN_3_TINT);
     let bevel_top = tint_color(base, B_LIGHTEN_MAX_TINT);
     let bevel_bottom = tint_color(base, B_DARKEN_1_TINT);
-    let surface_top = if style == ButtonStyle::Primary {
-        tint_color(base, 0.85)
+    let (t0, t1, t2, t3) = if style == ButtonStyle::Primary {
+        (0.82, 0.94, 1.00, 1.06)
     } else {
-        tint_color(base, 0.78)
+        (0.63, 0.76, 0.94, 1.01)
     };
-    let surface_bottom = if style == ButtonStyle::Primary {
-        tint_color(base, 1.05)
-    } else {
-        tint_color(base, 1.02)
-    };
+    let surface_bottom = tint_color(base, t3);
 
-    let grad_bands = 8usize;
+    let grad_bands = 12usize;
     let smooth_grad = div()
         .absolute()
         .inset_0()
         .flex()
         .flex_col()
-        .children((0..grad_bands).map(|row| {
+        .children((0..grad_bands).map(move |row| {
             let t = row as f32 / ((grad_bands - 1) as f32);
             div()
                 .w_full()
                 .flex_1()
-                .bg(rgb(lerp_color(surface_top, surface_bottom, t)))
+                .bg(rgb(glossy_gradient_color(base, t0, t1, t2, t3, t)))
         }));
 
     let min_w = match style {
