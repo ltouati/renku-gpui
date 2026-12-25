@@ -164,7 +164,11 @@ where
             };
             let indent_px = (node.level as f32) * 18.0 + 8.0;
             let latch = if has_kids {
-                if node.expanded { "v" } else { ">" }
+                if node.expanded {
+                    "\u{25BE}"
+                } else {
+                    "\u{25B8}"
+                }
             } else {
                 ""
             };

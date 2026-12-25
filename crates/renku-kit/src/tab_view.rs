@@ -1,8 +1,9 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Authentic Haiku `BTabView` (top tabs + bordered container) matching
-//! `HaikuControlLook::DrawActiveTab` and `DrawInactiveTab`.
+//! Authentic Haiku `BTabView` (full-width recessed tab frame + flush inactive tabs
+//! + seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
+//! `DrawActiveTab`, and `DrawInactiveTab`.
 
 use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
@@ -50,28 +51,41 @@ impl TabViewState {
     }
 }
 
-/// Renders the Haiku `BTabView` top tab strip matching `HaikuControlLook::DrawActiveTab`
-/// (4px taller, light bevel, seamless bottom edge) and `DrawInactiveTab` (4px recessed, darker).
+/// Renders the Haiku `BTabView` top tab strip matching `HaikuControlLook::DrawTabFrame`
+/// (full-width recessed bar behind all tabs), `DrawActiveTab` (4px taller, seamless
+/// merge into `panel_bg`), and `DrawInactiveTab` (flush with 1px divider).
 pub fn renku_tab_bar<F>(theme: &HaikuTheme, state: &TabViewState, on_select: F) -> Div
 where
     F: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let m = theme.metrics();
     let frame_border = tint_color(theme.panel_bg, 1.30);
-    let active_bg = tint_color(theme.panel_bg, 0.88);
+    let active_bg = theme.panel_bg;
     let active_bevel = tint_color(theme.panel_bg, 0.60);
-    let inactive_bg = tint_color(theme.panel_bg, 1.10);
-    let inactive_bevel = tint_color(theme.panel_bg, 1.17);
+    let inactive_bg = tint_color(theme.panel_bg, 1.09);
+    let inactive_bevel = tint_color(theme.panel_bg, 1.16);
     let tab_h = (m.plain_font + 14.0).ceil();
+    let inactive_h = (tab_h - 4.0).max(20.0);
 
+    // Full-width recessed bar behind all tabs (DrawTabFrame)
     let mut bar = div()
         .w_full()
         .h(px(tab_h))
+        .relative()
         .flex()
         .flex_row()
         .items_end()
-        .gap(px(2.0))
-        .px(px(6.0));
+        // Left 10px recessed frame spacer
+        .child(
+            div()
+                .w(px(10.0))
+                .h(px(inactive_h))
+                .bg(rgb(inactive_bg))
+                .border_t_1()
+                .border_l_1()
+                .border_b_1()
+                .border_color(rgb(frame_border)),
+        );
 
     for (idx, label) in state.tabs.iter().enumerate() {
         let active = idx == state.selected;
@@ -85,8 +99,8 @@ where
                 .border_l_1()
                 .border_r_1()
                 .border_color(rgb(frame_border))
-                .rounded_tl(px(4.0))
-                .rounded_tr(px(4.0))
+                .rounded_tl(px(3.0))
+                .rounded_tr(px(3.0))
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cb(idx, ev, window, cx);
                 })
@@ -96,7 +110,7 @@ where
                         .border_t_1()
                         .border_l_1()
                         .border_color(rgb(active_bevel))
-                        .pb(px(4.0))
+                        .pb(px(3.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -106,13 +120,13 @@ where
                 )
         } else {
             div()
-                .h(px((tab_h - 4.0).max(20.0)))
+                .h(px(inactive_h))
                 .px(px(m.button_pad_x))
                 .bg(rgb(inactive_bg))
-                .border_1()
+                .border_t_1()
+                .border_r_1()
+                .border_b_1()
                 .border_color(rgb(frame_border))
-                .rounded_tl(px(4.0))
-                .rounded_tr(px(4.0))
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cb(idx, ev, window, cx);
                 })
@@ -121,22 +135,32 @@ where
                         .size_full()
                         .border_t_1()
                         .border_color(rgb(inactive_bevel))
-                        .pb(px(4.0))
+                        .pb(px(3.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(m.plain_font))
-                        .text_color(rgb(tint_color(theme.panel_text, 0.78)))
+                        .text_color(rgb(theme.panel_text))
                         .child(label.clone()),
                 )
         };
         bar = bar.child(tab);
     }
 
-    bar
+    // Trailing full-width recessed bar completing DrawTabFrame
+    bar.child(
+        div()
+            .flex_1()
+            .h(px(inactive_h))
+            .bg(rgb(inactive_bg))
+            .border_t_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(rgb(frame_border)),
+    )
 }
 
-/// Complete `BTabView`: top tab strip + bordered content container.
+/// Complete `BTabView`: full-width tab strip + seamlessly joined bordered content container.
 pub fn renku_tab_view<F, C>(
     theme: &HaikuTheme,
     state: &TabViewState,
@@ -162,13 +186,13 @@ where
                 .w_full()
                 .flex_1()
                 .bg(rgb(theme.panel_bg))
-                .border_1()
+                .border_l_1()
+                .border_r_1()
+                .border_b_1()
                 .border_color(rgb(frame_border))
-                .rounded(px(2.0))
                 .child(
                     div()
                         .size_full()
-                        .border_t_1()
                         .border_l_1()
                         .border_color(rgb(inner_hi))
                         .p(px(m.window_spacing))

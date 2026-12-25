@@ -4,17 +4,20 @@
 //! Authentic `BButton` widget mirroring `HaikuControlLook::_DrawButtonFrame`
 //! and `_DrawButtonBackground`.
 
-use crate::theme::{B_DARKEN_3_TINT, HaikuTheme, tint_color};
+use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
 use gpui::{
-    Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
-    rgb,
+    Div, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled,
+    Window, div, px, rgb,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonStyle {
     /// Standard beveled Haiku button (`B_CONTROL_BACKGROUND_COLOR`).
     Standard,
-    /// Primary / default action button (`B_CONTROL_HIGHLIGHT_COLOR` with outer default border).
+    /// Native Haiku `MakeDefault(true)` button: standard beveled button wrapped
+    /// in the classic 3px dark-gray default-button frame.
+    Default,
+    /// Explicit accent / primary button (`B_CONTROL_HIGHLIGHT_COLOR`).
     Primary,
     /// Compact secondary button (e.g. inline Clear / Remove).
     Compact,
@@ -40,7 +43,7 @@ where
             m.button_pad_x,
             m.plain_font,
         ),
-        ButtonStyle::Standard => (
+        ButtonStyle::Standard | ButtonStyle::Default => (
             theme.control_bg,
             theme.control_text,
             m.button_height,
@@ -56,21 +59,19 @@ where
         ),
     };
 
-    // Exact HaikuControlLook::_DrawButtonFrame & _DrawButtonBackground tints:
-    // outer border = tint(base, B_DARKEN_3_TINT), top bevel = tint(base, 0.5),
-    // bottom/right bevel = tint(base, 1.08), surface = tint(base, 0.96)
     let outer_border = tint_color(base, B_DARKEN_3_TINT);
-    let bevel_top = tint_color(base, 0.5);
-    let bevel_bottom = tint_color(base, 1.08);
+    let bevel_top = tint_color(base, B_LIGHTEN_MAX_TINT);
+    let bevel_bottom = tint_color(base, B_DARKEN_1_TINT);
     let surface = if style == ButtonStyle::Primary {
         base
     } else {
-        tint_color(base, 0.96)
+        tint_color(base, 0.94)
     };
 
-    div()
+    let core = div()
         .h(px(h))
-        .rounded(px(3.0))
+        .min_w(px(72.0))
+        .rounded(px(2.0))
         .bg(rgb(surface))
         .border_1()
         .border_color(rgb(outer_border))
@@ -78,20 +79,38 @@ where
         .child(
             div()
                 .size_full()
-                .px(px(pad_x))
-                .pb(px(4.0))
-                .rounded(px(2.0))
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(bevel_top))
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(bevel_bottom))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(fs))
-                .text_color(rgb(fg))
-                .child(label.into()),
-        )
+                .child(
+                    div()
+                        .size_full()
+                        .px(px(pad_x))
+                        .pb(px(3.0))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(bevel_top))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(fs))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(fg))
+                        .child(label.into()),
+                ),
+        );
+
+    if style == ButtonStyle::Default {
+        let default_ring = tint_color(theme.panel_bg, 1.32);
+        let default_inner = tint_color(theme.panel_bg, 1.16);
+        div()
+            .p(px(2.0))
+            .rounded(px(3.0))
+            .bg(rgb(default_inner))
+            .border_1()
+            .border_color(rgb(default_ring))
+            .child(core)
+    } else {
+        core
+    }
 }

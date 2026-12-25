@@ -22,8 +22,8 @@ pub mod theme;
 pub use alert::{AlertState, AlertType, renku_alert_modal};
 pub use button::{ButtonStyle, renku_button};
 pub use controls::{
-    renku_badge, renku_box, renku_checkbox, renku_keycap, renku_radio_button, renku_separator,
-    renku_slider,
+    renku_badge, renku_box, renku_checkbox, renku_keycap, renku_labeled_box, renku_radio_button,
+    renku_separator, renku_slider,
 };
 pub use menu::{MenuFieldState, MenuItem, renku_menu_field, renku_popup_menu};
 pub use outline_list::{OutlineListState, OutlineNode, renku_outline_list};

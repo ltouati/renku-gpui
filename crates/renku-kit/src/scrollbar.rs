@@ -8,7 +8,7 @@
 //! - Interactive thumb drag (`begin_drag` / `drag_to` / `end_drag`)
 //! - Clickable track page-up/page-down & arrow buttons
 
-use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, HaikuTheme, tint_color};
+use crate::theme::{B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
@@ -137,11 +137,11 @@ where
     let (thumb_top, thumb_h, _travel) =
         state.thumb_geometry(track_h, theme.proportional_scrollbar, m.min_knob_size);
 
-    let track_bg = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
+    let track_bg = tint_color(theme.panel_bg, 1.12);
     let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
-    let thumb_bg = theme.scrollbar_thumb;
+    let thumb_bg = tint_color(theme.scrollbar_thumb, 0.55);
     let thumb_hi = tint_color(thumb_bg, B_LIGHTEN_2_TINT);
-    let arrow_bg = theme.control_bg;
+    let arrow_bg = tint_color(theme.control_bg, 0.90);
     let arrow_fg = theme.control_text;
     let page = state.visible_items.max(1) as isize;
 
@@ -175,10 +175,10 @@ where
         .border_color(rgb(border_col))
         .flex()
         .flex_col()
-        .child(make_arrow("^", -1, on_step.clone()));
+        .child(make_arrow("\u{25B4}", -1, on_step.clone()));
 
     if theme.double_arrows {
-        bar = bar.child(make_arrow("v", 1, on_step.clone()));
+        bar = bar.child(make_arrow("\u{25BE}", 1, on_step.clone()));
     }
 
     bar = bar.child(
@@ -209,14 +209,7 @@ where
                             .size_full()
                             .border_t_1()
                             .border_l_1()
-                            .border_color(rgb(thumb_hi))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(2.0))
-                            .child(div().w(px(6.0)).h(px(1.0)).bg(rgb(border_col)))
-                            .child(div().w(px(6.0)).h(px(1.0)).bg(rgb(border_col))),
+                            .border_color(rgb(thumb_hi)),
                     ),
             )
             .child(
@@ -230,9 +223,9 @@ where
     );
 
     if theme.double_arrows {
-        bar = bar.child(make_arrow("^", -1, on_step.clone()));
+        bar = bar.child(make_arrow("\u{25B4}", -1, on_step.clone()));
     }
-    bar.child(make_arrow("v", 1, on_step))
+    bar.child(make_arrow("\u{25BE}", 1, on_step))
 }
 
 #[cfg(test)]

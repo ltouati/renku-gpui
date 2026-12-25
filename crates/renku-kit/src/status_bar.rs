@@ -68,9 +68,11 @@ pub fn renku_status_bar(
     let bar_h = (m.plain_font + 4.0).clamp(14.0, 22.0);
 
     let outer_border = tint_color(theme.panel_bg, 1.30);
-    let unfilled_bg = tint_color(theme.panel_bg, 0.25);
-    let filled_border = tint_color(fill_col, 1.25);
-    let filled_hi = tint_color(fill_col, 0.55);
+    let unfilled_bg = 0xfafafa;
+    let filled_border = tint_color(fill_col, 1.30);
+    let filled_hi = tint_color(fill_col, 0.62);
+    let filled_lo = tint_color(fill_col, 1.06);
+    let half_h = (bar_h * 0.48).round();
 
     let mut container = div().w(px(width_px)).flex().flex_col().gap(px(4.0));
 
@@ -92,8 +94,8 @@ pub fn renku_status_bar(
                 .child(
                     div()
                         .pb(px(2.0))
-                        .text_size(px(m.sub_font))
-                        .text_color(rgb(tint_color(theme.panel_text, 0.65)))
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(theme.panel_text))
                         .child(state.trailing_label.clone()),
                 ),
         );
@@ -105,7 +107,7 @@ pub fn renku_status_bar(
         .bg(rgb(unfilled_bg))
         .border_1()
         .border_color(rgb(outer_border))
-        .rounded(px(2.0))
+        .rounded(px(1.0))
         .overflow_hidden()
         .flex()
         .flex_row();
@@ -115,15 +117,12 @@ pub fn renku_status_bar(
             div()
                 .w(px(filled_w))
                 .h_full()
-                .bg(rgb(fill_col))
+                .bg(rgb(filled_lo))
                 .border_r_1()
                 .border_color(rgb(filled_border))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(2.0))
-                        .bg(rgb(filled_hi)),
-                ),
+                .flex()
+                .flex_col()
+                .child(div().w_full().h(px(half_h)).bg(rgb(filled_hi))),
         );
     }
 

@@ -140,18 +140,18 @@ where
                         .whitespace_nowrap()
                         .child(state.selected_label().to_string()),
                 )
-                .child(div().w(px(1.0)).h(px(field_h - 8.0)).bg(rgb(inner_sh)))
+                .child(div().w(px(1.0)).h_full().bg(rgb(inner_sh)))
                 .child(
                     div()
-                        .w(px(22.0))
+                        .w(px(18.0))
                         .h_full()
                         .pb(px(2.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(m.sub_font))
+                        .text_size(px(m.sub_font - 1.0))
                         .text_color(rgb(arrow_col))
-                        .child("v"),
+                        .child("\u{25BE}"),
                 ),
         );
 

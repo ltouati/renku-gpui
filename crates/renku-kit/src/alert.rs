@@ -6,7 +6,7 @@
 
 use crate::button::{ButtonStyle, renku_button};
 use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color};
-use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, px, rgb, rgba};
+use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, px, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertType {
@@ -97,7 +97,7 @@ where
 
     for (idx, label) in state.buttons.iter().enumerate() {
         let style = if idx == state.default_button {
-            ButtonStyle::Primary
+            ButtonStyle::Default
         } else {
             ButtonStyle::Standard
         };
@@ -107,17 +107,16 @@ where
         }));
     }
 
-    let mut stripe = div()
-        .w(px(40.0))
+    let stripe = div()
+        .w(px(36.0))
         .bg(rgb(stripe_bg))
         .pt(px(14.0))
         .flex()
         .flex_col()
-        .items_center();
-
-    if state.alert_type != AlertType::Empty {
-        stripe = stripe.child(
+        .items_end()
+        .child(if state.alert_type != AlertType::Empty {
             div()
+                .mr(px(-14.0))
                 .w(px(28.0))
                 .h(px(28.0))
                 .rounded(px(14.0))
@@ -130,57 +129,72 @@ where
                 .justify_center()
                 .text_size(px(m.plain_font))
                 .text_color(rgb(badge_fg))
-                .child(badge_glyph),
+                .child(badge_glyph)
+        } else {
+            div()
+        });
+
+    let dialog_w = (m.plain_font * 31.0).max(480.0);
+    let mut right_col = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .pl(px(24.0))
+        .pr(px(m.window_spacing))
+        .py(px(m.window_spacing))
+        .flex()
+        .flex_col()
+        .gap(px(m.label_spacing));
+
+    if !state.title.is_empty() {
+        right_col = right_col.child(
+            div()
+                .w_full()
+                .text_size(px(m.plain_font))
+                .text_color(rgb(theme.panel_text))
+                .child(state.title.clone()),
         );
     }
-
-    let dialog_w = (m.plain_font * 32.0).max(480.0);
-    let dialog = div()
-        .w(px(dialog_w))
-        .bg(rgb(theme.panel_bg))
-        .border_1()
-        .border_color(rgb(border))
-        .rounded(px(3.0))
-        .overflow_hidden()
+    right_col = right_col
         .child(
             div()
                 .w_full()
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(inner_hi))
-                .flex()
-                .flex_row()
-                .child(stripe)
+                .text_size(px(m.plain_font))
+                .text_color(rgb(theme.panel_text))
+                .child(state.message.clone()),
+        )
+        .child(btn_row);
+
+    // Classic Haiku double-beveled modal window frame (outer dark -> 3px light bevel -> inner border)
+    let dialog = div()
+        .w(px(dialog_w))
+        .bg(rgb(tint_color(theme.panel_bg, 0.72)))
+        .p(px(3.0))
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(2.0))
+        .child(
+            div()
+                .w_full()
+                .bg(rgb(theme.panel_bg))
+                .border_1()
+                .border_color(rgb(tint_color(theme.panel_bg, 1.25)))
+                .overflow_hidden()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .p(px(m.window_spacing))
+                        .w_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(inner_hi))
                         .flex()
-                        .flex_col()
-                        .gap(px(m.label_spacing))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(m.plain_font + 2.0))
-                                .text_color(rgb(theme.panel_text))
-                                .child(state.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(m.plain_font))
-                                .text_color(rgb(tint_color(theme.panel_text, 0.78)))
-                                .child(state.message.clone()),
-                        )
-                        .child(btn_row),
+                        .flex_row()
+                        .child(stripe)
+                        .child(right_col),
                 ),
         );
 
     div()
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000055))
         .flex()
         .items_center()
         .justify_center()

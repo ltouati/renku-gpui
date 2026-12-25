@@ -13,12 +13,11 @@ use gpui::{
 };
 use gpui_renku::RenkuPlatform;
 use renku_kit::{
-    AlertState, AlertType, B_DARKEN_1_TINT, B_DARKEN_2_TINT, ButtonStyle, HaikuTheme,
-    MenuFieldState, MenuItem, OutlineListState, OutlineNode, ScrollBarState, StatusBarState,
-    TabViewState, TextInputState, renku_alert_modal, renku_badge, renku_box, renku_button,
-    renku_checkbox, renku_keycap, renku_menu_field, renku_outline_list, renku_radio_button,
-    renku_separator, renku_slider, renku_status_bar, renku_tab_view, renku_text_control,
-    renku_vertical_scrollbar, tint_color,
+    AlertState, AlertType, B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, MenuFieldState, MenuItem,
+    OutlineListState, OutlineNode, ScrollBarState, StatusBarState, TabViewState, TextInputState,
+    renku_alert_modal, renku_box, renku_button, renku_checkbox, renku_labeled_box,
+    renku_menu_field, renku_outline_list, renku_radio_button, renku_separator, renku_slider,
+    renku_status_bar, renku_tab_view, renku_text_control, renku_vertical_scrollbar, tint_color,
 };
 
 struct GalleryApp {
@@ -88,7 +87,7 @@ impl GalleryApp {
 
         let mut alert = AlertState::new(
             AlertType::Warning,
-            "Restart app_server?",
+            "",
             "Applying a new ControlLook theme requires restarting active desktop views.",
             vec!["Cancel".into(), "Apply Later".into(), "Restart".into()],
         );
@@ -252,7 +251,7 @@ impl GalleryApp {
         let clear_btn = renku_button(
             &t,
             "Clear",
-            ButtonStyle::Compact,
+            ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.input.clear();
                 cx.notify();
@@ -262,7 +261,7 @@ impl GalleryApp {
         let primary_btn = renku_button(
             &t,
             format!("Primary ({})", self.button_clicks),
-            ButtonStyle::Primary,
+            ButtonStyle::Default,
             cx.listener(|this, _, _, cx| {
                 this.button_clicks += 1;
                 cx.notify();
@@ -280,7 +279,7 @@ impl GalleryApp {
         let compact_btn = renku_button(
             &t,
             "Compact",
-            ButtonStyle::Compact,
+            ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.button_clicks = 0;
                 cx.notify();
@@ -356,7 +355,7 @@ impl GalleryApp {
         let bar_dec = renku_button(
             &t,
             "-15%",
-            ButtonStyle::Compact,
+            ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.status_bar.update(-15.0);
                 this.status_bar.trailing_label = format!("{}%", this.status_bar.value.round() as i32);
@@ -366,13 +365,15 @@ impl GalleryApp {
         let bar_inc = renku_button(
             &t,
             "+15%",
-            ButtonStyle::Compact,
+            ButtonStyle::Standard,
             cx.listener(|this, _, _, cx| {
                 this.status_bar.update(15.0);
                 this.status_bar.trailing_label = format!("{}%", this.status_bar.value.round() as i32);
                 cx.notify();
             }),
         );
+
+        let _ = (sub_fg, slider_dec, slider_inc);
 
         div()
             .w_full()
@@ -397,9 +398,7 @@ impl GalleryApp {
                     .gap(px(m.label_spacing))
                     .child(primary_btn)
                     .child(std_btn)
-                    .child(compact_btn)
-                    .child(renku_badge(&t, "Interface Kit"))
-                    .child(renku_keycap(&t, "Alt+Space")),
+                    .child(compact_btn),
             )
             .child(renku_separator(&t))
             .child(
@@ -407,55 +406,50 @@ impl GalleryApp {
                     .w_full()
                     .flex()
                     .flex_row()
-                    .gap(px(m.window_spacing * 1.5))
+                    .gap(px(m.window_spacing))
                     .child(
-                        renku_box(&t)
-                            .p(px(m.item_spacing))
-                            .flex()
-                            .flex_col()
-                            .gap(px(m.label_spacing))
-                            .child(
-                                div()
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(sub_fg))
-                                    .child("BCheckBox"),
-                            )
-                            .child(cb1)
-                            .child(cb2),
+                        div().flex_1().child(renku_labeled_box(
+                            &t,
+                            Some("BCheckBox"),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(m.label_spacing))
+                                .child(cb1)
+                                .child(cb2),
+                        )),
                     )
                     .child(
-                        renku_box(&t)
-                            .p(px(m.item_spacing))
-                            .flex()
-                            .flex_col()
-                            .gap(px(m.label_spacing))
-                            .child(
-                                div()
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(sub_fg))
-                                    .child("BRadioButton"),
-                            )
-                            .child(r0)
-                            .child(r1)
-                            .child(r2),
+                        div().flex_1().child(renku_labeled_box(
+                            &t,
+                            Some("BRadioButton"),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(m.label_spacing))
+                                .child(r0)
+                                .child(r1)
+                                .child(r2),
+                        )),
                     ),
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(m.label_spacing))
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .pb(px(2.0))
                             .text_size(px(m.plain_font))
                             .text_color(rgb(t.panel_text))
-                            .child(format!("BSlider: {}%", (self.slider_val * 100.0).round() as i32)),
+                            .child(format!(
+                                "BSlider: {}%",
+                                (self.slider_val * 100.0).round() as i32
+                            )),
                     )
-                    .child(slider_dec)
-                    .child(renku_slider(&t, self.slider_val, 240.0))
-                    .child(slider_inc),
+                    .child(renku_slider(&t, self.slider_val, 820.0)),
             )
             .child(
                 div()
@@ -464,7 +458,7 @@ impl GalleryApp {
                     .flex_row()
                     .items_end()
                     .gap(px(m.label_spacing))
-                    .child(renku_status_bar(&t, &self.status_bar, 480.0, None))
+                    .child(renku_status_bar(&t, &self.status_bar, 620.0, None))
                     .child(bar_dec)
                     .child(bar_inc),
             )
@@ -542,8 +536,6 @@ impl GalleryApp {
                             .h(px(row_h))
                             .px(px(10.0))
                             .bg(rgb(bg))
-                            .border_b_1()
-                            .border_color(rgb(tint_color(t.list_bg, B_DARKEN_1_TINT)))
                             .flex()
                             .items_center()
                             .on_mouse_down(
@@ -654,7 +646,7 @@ impl GalleryApp {
                 &t,
                 label,
                 if kind == AlertType::Warning {
-                    ButtonStyle::Primary
+                    ButtonStyle::Default
                 } else {
                     ButtonStyle::Standard
                 },

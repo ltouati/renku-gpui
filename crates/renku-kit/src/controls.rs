@@ -8,19 +8,31 @@ use crate::theme::{
     B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, tint_color,
 };
 use gpui::{
-    Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
-    rgb,
+    Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Styled, Window, div, px, rgb,
 };
 
-/// Authentic `BSeparatorView` hairline divider.
+/// Authentic `BSeparatorView` 2px etched hairline divider (dark top, light bottom).
 pub fn renku_separator(theme: &HaikuTheme) -> Div {
     div()
         .w_full()
-        .h(px(1.0))
-        .bg(rgb(tint_color(theme.panel_bg, B_DARKEN_1_TINT)))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .bg(rgb(tint_color(theme.panel_bg, 1.24))),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .bg(rgb(tint_color(theme.panel_bg, 0.55))),
+        )
 }
 
-/// Authentic `BBox` inset surface card.
+/// Authentic `BBox` inset surface card (for preview panels / content boxes).
 pub fn renku_box(theme: &HaikuTheme) -> Div {
     div()
         .w_full()
@@ -28,6 +40,66 @@ pub fn renku_box(theme: &HaikuTheme) -> Div {
         .border_1()
         .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_2_TINT)))
         .rounded(px(2.0))
+}
+
+/// Authentic Haiku `BBox` with `SetLabel(...)`: `panel_bg` interior, etched
+/// groove border, and bold label breaking the top border line.
+pub fn renku_labeled_box<C: IntoElement>(
+    theme: &HaikuTheme,
+    label: Option<&str>,
+    content: C,
+) -> Div {
+    let m = theme.metrics();
+    let border_col = tint_color(theme.panel_bg, 1.26);
+    let inner_hi = tint_color(theme.panel_bg, 0.65);
+    let label_offset = (m.plain_font * 0.55).round();
+
+    let mut wrapper = div()
+        .w_full()
+        .relative()
+        .pt(px(label_offset))
+        .flex()
+        .flex_col();
+
+    let frame = div()
+        .w_full()
+        .flex_1()
+        .bg(rgb(theme.panel_bg))
+        .border_1()
+        .border_color(rgb(border_col))
+        .rounded(px(2.0))
+        .child(
+            div()
+                .size_full()
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(inner_hi))
+                .pt(px(m.item_spacing + 4.0))
+                .pb(px(m.item_spacing))
+                .px(px(m.item_spacing))
+                .flex()
+                .flex_col()
+                .child(content),
+        );
+
+    wrapper = wrapper.child(frame);
+
+    if let Some(lbl) = label {
+        wrapper = wrapper.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(10.0))
+                .px(px(5.0))
+                .bg(rgb(theme.panel_bg))
+                .text_size(px(m.plain_font))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme.panel_text))
+                .child(lbl.to_string()),
+        );
+    }
+
+    wrapper
 }
 
 /// Compact beveled metadata badge (e.g. `Application`, `Settings`, `PDF`).
@@ -70,7 +142,7 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
         .child(label.into())
 }
 
-/// Authentic `BCheckBox` with `B_CONTROL_MARK_COLOR` check state.
+/// Authentic `BCheckBox` with centered bold `B_CONTROL_MARK_COLOR` cross.
 pub fn renku_checkbox<F>(
     theme: &HaikuTheme,
     label: impl Into<String>,
@@ -81,7 +153,7 @@ where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let m = theme.metrics();
-    let box_sz = (m.plain_font + 2.0).clamp(14.0, 20.0);
+    let box_sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
     div()
         .flex()
         .flex_row()
@@ -92,17 +164,18 @@ where
             div()
                 .w(px(box_sz))
                 .h(px(box_sz))
-                .pb(px(2.0))
                 .bg(rgb(theme.doc_bg))
                 .border_1()
                 .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_3_TINT)))
-                .rounded(px(2.0))
+                .rounded(px(1.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(m.sub_font))
+                .pb(px(2.0))
+                .text_size(px(m.plain_font - 1.0))
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.control_mark))
-                .child(if checked { "x" } else { "" }),
+                .child(if checked { "X" } else { "" }),
         )
         .child(
             div()
@@ -124,8 +197,8 @@ where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let m = theme.metrics();
-    let sz = (m.plain_font + 2.0).clamp(14.0, 20.0);
-    let dot_sz = (sz * 0.45).round().max(6.0);
+    let sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
+    let dot_sz = (sz * 0.45).round().max(7.0);
     let mut ring = div()
         .w(px(sz))
         .h(px(sz))
@@ -161,52 +234,76 @@ where
         )
 }
 
-/// Authentic `BSlider` horizontal bar with filled `B_CONTROL_HIGHLIGHT_COLOR` track
-/// and tactile beveled Haiku thumb.
+/// Authentic Haiku `BSlider` horizontal bar: thin 5px groove track, compact
+/// rectangular beveled thumb with center notch, and optional bottom hash marks.
 pub fn renku_slider(theme: &HaikuTheme, fraction: f32, width_px: f32) -> Div {
     let frac = fraction.clamp(0.0, 1.0);
-    let fill_w = (width_px * frac).round();
-    let thumb_w = 10.0;
+    let thumb_w = 12.0;
+    let fill_w = ((width_px - thumb_w) * frac).round().max(0.0);
     let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
     let track_bg = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
     let thumb_hi = tint_color(theme.control_bg, B_LIGHTEN_MAX_TINT);
+    let tick_col = tint_color(theme.panel_bg, 1.28);
 
-    div()
+    let bar = div()
         .w(px(width_px))
-        .h(px(20.0))
+        .h(px(18.0))
         .flex()
         .flex_row()
         .items_center()
         .child(
             div()
                 .w(px(fill_w))
-                .h(px(6.0))
-                .bg(rgb(theme.control_highlight))
+                .h(px(5.0))
+                .rounded_l(px(2.0))
+                .bg(rgb(0x282828))
                 .border_1()
-                .border_color(rgb(border_col)),
+                .border_color(rgb(0x181818)),
         )
         .child(
             div()
                 .w(px(thumb_w))
-                .h(px(18.0))
+                .h(px(15.0))
                 .bg(rgb(theme.control_bg))
                 .border_1()
                 .border_color(rgb(border_col))
-                .rounded(px(2.0))
+                .rounded(px(1.0))
                 .child(
                     div()
                         .size_full()
                         .border_t_1()
                         .border_l_1()
-                        .border_color(rgb(thumb_hi)),
+                        .border_color(rgb(thumb_hi))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(1.0)).h(px(7.0)).bg(rgb(tick_col))),
                 ),
         )
         .child(
             div()
                 .flex_1()
-                .h(px(6.0))
+                .h(px(5.0))
+                .rounded_r(px(2.0))
                 .bg(rgb(track_bg))
                 .border_1()
                 .border_color(rgb(border_col)),
-        )
+        );
+
+    let hash_row = div()
+        .w(px(width_px))
+        .h(px(5.0))
+        .px(px(5.0))
+        .flex()
+        .flex_row()
+        .justify_between()
+        .children((0..11).map(|_| div().w(px(1.0)).h(px(4.0)).bg(rgb(tick_col))));
+
+    div()
+        .w(px(width_px))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(bar)
+        .child(hash_row)
 }
