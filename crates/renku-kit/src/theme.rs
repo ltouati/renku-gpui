@@ -185,7 +185,7 @@ impl HaikuTheme {
         let fs = self.plain_font_size;
         let scale = (fs / 12.0).max(1.0);
         let label_spacing = (fs / 2.0).ceil();
-        let item_spacing = (fs * 0.85).ceil();
+        let item_spacing = (fs * 0.92).round().max(11.0);
         ControlLookMetrics {
             plain_font: fs,
             sub_font: (fs - 2.0).max(10.0),
@@ -193,8 +193,8 @@ impl HaikuTheme {
             label_spacing,
             item_spacing,
             window_spacing: item_spacing,
-            button_height: (fs + 16.0).ceil(),
-            button_pad_x: (item_spacing * 1.15).ceil().max(14.0),
+            button_height: (fs + 26.0).ceil(),
+            button_pad_x: (fs * 1.15).ceil().max(14.0),
             scrollbar_breadth: (14.0 * scale).ceil().clamp(14.0, 20.0),
             min_knob_size: ((self.min_knob_size as f32) * scale).ceil().max(15.0),
             list_row_height: (fs * 3.8).ceil().max(52.0),
@@ -373,7 +373,8 @@ mod tests {
         t.plain_font_size = 18.0;
         let m18 = t.metrics();
         assert_eq!(m18.label_spacing, 9.0);
-        assert_eq!(m18.item_spacing, 16.0);
+        assert_eq!(m18.item_spacing, 17.0);
+        assert_eq!(m18.button_height, 44.0);
         assert_eq!(m18.list_row_height, 69.0);
     }
 }

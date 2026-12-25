@@ -19,6 +19,7 @@
 #include <OutlineListView.h>
 #include <PopUpMenu.h>
 #include <RadioButton.h>
+#include <Screen.h>
 #include <ScrollView.h>
 #include <SeparatorView.h>
 #include <Slider.h>
@@ -29,6 +30,7 @@
 #include <TextControl.h>
 #include <Window.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,11 +44,27 @@ enum {
 	MSG_BTN_STOP = 'stop',
 };
 
+static BRect
+ComputeGalleryFrame(bool borderless)
+{
+	const float w = 900.0f;
+	const float h = 580.0f;
+	if (!borderless)
+		return BRect(100, 60, 100 + w - 1, 60 + h - 1);
+	BScreen screen(B_MAIN_SCREEN_ID);
+	BRect sf = screen.Frame();
+	float left = floorf((sf.Width() - w) * 0.5f);
+	float top = floorf((sf.Height() - h) * 0.21f);
+	return BRect(left, top, left + w - 1, top + h - 1);
+}
+
 class NativeGalleryWindow : public BWindow {
 public:
-	NativeGalleryWindow(int initialTab, bool showAlert)
-		: BWindow(BRect(100, 60, 1000, 640), "RenkuOS Interface Kit Gallery (Native C++)",
-			B_TITLED_WINDOW, B_QUIT_ON_WINDOW_CLOSE),
+	NativeGalleryWindow(int initialTab, bool showAlert, bool borderless)
+		: BWindow(ComputeGalleryFrame(borderless),
+			"RenkuOS Interface Kit Gallery (Native C++)",
+			borderless ? B_NO_BORDER_WINDOW_LOOK : B_TITLED_WINDOW_LOOK,
+			B_NORMAL_WINDOW_FEEL, B_QUIT_ON_WINDOW_CLOSE),
 		  fTabView(NULL),
 		  fShowAlert(showAlert)
 	{
@@ -226,8 +244,10 @@ public:
 			.SetInsets(B_USE_WINDOW_SPACING)
 			.Add(fTabView);
 
-		if (initialTab == 0)
+		if (initialTab == 0) {
 			textCtrl->MakeFocus(true);
+			textCtrl->TextView()->Select(19, 19);
+		}
 	}
 
 	void Show() override
@@ -285,16 +305,19 @@ main(int argc, char** argv)
 {
 	int initialTab = 0;
 	bool showAlert = false;
+	bool borderless = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--tab") == 0 && i + 1 < argc) {
 			initialTab = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--show-alert") == 0) {
 			showAlert = true;
+		} else if (strcmp(argv[i], "--borderless") == 0) {
+			borderless = true;
 		}
 	}
 
 	BApplication app("application/x-vnd.RenkuOS-KitNativeGallery");
-	NativeGalleryWindow* win = new NativeGalleryWindow(initialTab, showAlert);
+	NativeGalleryWindow* win = new NativeGalleryWindow(initialTab, showAlert, borderless);
 	win->Show();
 	app.Run();
 	return 0;

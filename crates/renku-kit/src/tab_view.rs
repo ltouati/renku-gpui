@@ -64,8 +64,9 @@ where
     let active_bevel = tint_color(theme.panel_bg, 0.60);
     let inactive_bg = tint_color(theme.panel_bg, 1.09);
     let inactive_bevel = tint_color(theme.panel_bg, 1.16);
-    let tab_h = (m.plain_font + 14.0).ceil();
+    let tab_h = (m.plain_font + 18.0).ceil();
     let inactive_h = (tab_h - 4.0).max(20.0);
+    let tab_pad_x = (m.plain_font * 0.88).round().max(12.0);
 
     // Full-width recessed bar behind all tabs (DrawTabFrame)
     let mut bar = div()
@@ -75,10 +76,10 @@ where
         .flex()
         .flex_row()
         .items_end()
-        // Left 10px recessed frame spacer
+        // Left recessed frame spacer matching BTabView
         .child(
             div()
-                .w(px(10.0))
+                .w(px(m.window_spacing))
                 .h(px(inactive_h))
                 .bg(rgb(inactive_bg))
                 .border_t_1()
@@ -93,7 +94,7 @@ where
         let tab = if active {
             div()
                 .h(px(tab_h))
-                .px(px(m.button_pad_x))
+                .px(px(tab_pad_x))
                 .bg(rgb(active_bg))
                 .border_t_1()
                 .border_l_1()
@@ -120,7 +121,7 @@ where
         } else {
             div()
                 .h(px(inactive_h))
-                .px(px(m.button_pad_x))
+                .px(px(tab_pad_x))
                 .bg(rgb(inactive_bg))
                 .border_t_1()
                 .border_r_1()

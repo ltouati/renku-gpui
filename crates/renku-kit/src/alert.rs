@@ -93,7 +93,7 @@ where
 
     let mut btn_row = div()
         .w_full()
-        .pt(px(m.item_spacing))
+        .pt(px(10.0))
         .flex()
         .flex_row()
         .items_center()
@@ -130,16 +130,16 @@ where
             div()
         });
 
-    let dialog_w = (m.plain_font * 31.0).max(480.0);
+    let dialog_w = (m.plain_font * 28.8).round().max(440.0);
     let mut right_col = div()
         .flex_1()
         .min_w(px(0.0))
         .pl(px((icon_f * 0.65).round().max(24.0)))
-        .pr(px(m.window_spacing))
-        .py(px(m.window_spacing))
+        .pr(px(14.0))
+        .py(px(11.0))
         .flex()
         .flex_col()
-        .gap(px(m.label_spacing));
+        .gap(px(6.0));
 
     if !state.title.is_empty() {
         right_col = right_col.child(
@@ -198,8 +198,9 @@ where
     div()
         .absolute()
         .inset_0()
+        .pt(px(80.0))
         .flex()
-        .items_center()
+        .items_start()
         .justify_center()
         .child(dialog)
 }

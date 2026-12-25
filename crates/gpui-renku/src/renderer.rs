@@ -513,6 +513,60 @@ pub struct RenkuBladeRenderer {
     text_config: TextRenderConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawBatch {
+    Quads { start: u32, count: u32 },
+    Poly { start: u32, count: u32 },
+    Sprites { start: u32, count: u32 },
+}
+
+/// 3-way merge of sorted primitive orders into contiguous z-ordered draw batches
+/// so modals (`BAlert`) and popups (`BPopUpMenu`) properly occlude underlying text.
+fn build_draw_batches(quad_orders: &[u32], poly_orders: &[u32], sprite_orders: &[u32]) -> Vec<DrawBatch> {
+    let mut batches: Vec<DrawBatch> = Vec::new();
+    let (mut qi, mut pi, mut si) = (0usize, 0usize, 0usize);
+    while qi < quad_orders.len() || pi < poly_orders.len() || si < sprite_orders.len() {
+        let qo = quad_orders.get(qi).copied().unwrap_or(u32::MAX);
+        let po = poly_orders.get(pi).copied().unwrap_or(u32::MAX);
+        let so = sprite_orders.get(si).copied().unwrap_or(u32::MAX);
+        if qo <= po && qo <= so {
+            let start = qi as u32;
+            let limit = po.min(so);
+            while qi < quad_orders.len() && quad_orders[qi] <= limit {
+                qi += 1;
+            }
+            batches.push(DrawBatch::Quads {
+                start,
+                count: qi as u32 - start,
+            });
+        } else if po <= so {
+            let start = pi as u32;
+            let limit = qo.min(so);
+            while pi < poly_orders.len() && poly_orders[pi] <= limit {
+                pi += 1;
+            }
+            batches.push(DrawBatch::Poly {
+                start,
+                count: pi as u32 - start,
+            });
+        } else {
+            let start = si as u32;
+            let limit = qo.min(po);
+            while si < sprite_orders.len() && sprite_orders[si] < limit {
+                si += 1;
+            }
+            if si == start as usize {
+                si += 1;
+            }
+            batches.push(DrawBatch::Sprites {
+                start,
+                count: si as u32 - start,
+            });
+        }
+    }
+    batches
+}
+
 impl RenkuBladeRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let context = unsafe {
@@ -815,6 +869,7 @@ impl RenkuBladeRenderer {
             .map(|q| (q.order, quad_to_gpu(q)))
             .collect();
         order_and_quad.sort_by_key(|(order, _)| *order);
+        let quad_orders: Vec<u32> = order_and_quad.iter().map(|(o, _)| *o).collect();
         let quads: Vec<GpuQuad> = order_and_quad.into_iter().map(|(_, q)| q).collect();
 
         if !quads.is_empty() {
@@ -833,6 +888,7 @@ impl RenkuBladeRenderer {
             .map(|s| (s.order, sprite_to_gpu(s, snap)))
             .collect();
         order_and_sprite.sort_by_key(|(order, _)| *order);
+        let sprite_orders: Vec<u32> = order_and_sprite.iter().map(|(o, _)| *o).collect();
         let sprites: Vec<GpuSprite> = order_and_sprite.into_iter().map(|(_, s)| s).collect();
 
         if !sprites.is_empty() {
@@ -854,7 +910,9 @@ impl RenkuBladeRenderer {
             .map(|s| (s.order, poly_sprite_to_gpu(s)))
             .collect();
         order_and_poly.sort_by_key(|(order, _)| *order);
+        let poly_orders: Vec<u32> = order_and_poly.iter().map(|(o, _)| *o).collect();
         let poly_sprites: Vec<GpuSprite> = order_and_poly.into_iter().map(|(_, s)| s).collect();
+        let draw_batches = build_draw_batches(&quad_orders, &poly_orders, &sprite_orders);
 
         if !poly_sprites.is_empty() {
             let bytes = bytemuck::cast_slice(&poly_sprites);
@@ -958,42 +1016,46 @@ impl RenkuBladeRenderer {
                     depth_stencil: None,
                 },
             );
-            if !quads.is_empty() {
-                let mut rc = pass.with(&self.quad_pipeline);
-                rc.bind(
-                    0,
-                    &QuadShaderData {
-                        viewport: vp,
-                        quads: self.quad_buffer.at(0),
-                    },
-                );
-                rc.draw(0, 6, 0, quads.len() as u32);
-            }
-            if !poly_sprites.is_empty() {
-                let mut rc = pass.with(&self.poly_pipeline);
-                rc.bind(
-                    0,
-                    &SpriteShaderData {
-                        viewport: vp,
-                        sprites: self.poly_buffer.at(0),
-                        atlas_tex: self.poly_view,
-                        atlas_samp: self.poly_sampler,
-                    },
-                );
-                rc.draw(0, 6, 0, poly_sprites.len() as u32);
-            }
-            if !sprites.is_empty() {
-                let mut rc = pass.with(&self.sprite_pipeline);
-                rc.bind(
-                    0,
-                    &SpriteShaderData {
-                        viewport: vp,
-                        sprites: self.sprite_buffer.at(0),
-                        atlas_tex: self.atlas_view,
-                        atlas_samp: self.atlas_sampler,
-                    },
-                );
-                rc.draw(0, 6, 0, sprites.len() as u32);
+            for batch in draw_batches {
+                match batch {
+                    DrawBatch::Quads { start, count } => {
+                        let mut rc = pass.with(&self.quad_pipeline);
+                        rc.bind(
+                            0,
+                            &QuadShaderData {
+                                viewport: vp,
+                                quads: self.quad_buffer.at(0),
+                            },
+                        );
+                        rc.draw(0, 6, start, count);
+                    }
+                    DrawBatch::Poly { start, count } => {
+                        let mut rc = pass.with(&self.poly_pipeline);
+                        rc.bind(
+                            0,
+                            &SpriteShaderData {
+                                viewport: vp,
+                                sprites: self.poly_buffer.at(0),
+                                atlas_tex: self.poly_view,
+                                atlas_samp: self.poly_sampler,
+                            },
+                        );
+                        rc.draw(0, 6, start, count);
+                    }
+                    DrawBatch::Sprites { start, count } => {
+                        let mut rc = pass.with(&self.sprite_pipeline);
+                        rc.bind(
+                            0,
+                            &SpriteShaderData {
+                                viewport: vp,
+                                sprites: self.sprite_buffer.at(0),
+                                atlas_tex: self.atlas_view,
+                                atlas_samp: self.atlas_sampler,
+                            },
+                        );
+                        rc.draw(0, 6, start, count);
+                    }
+                }
             }
         }
         {
@@ -1052,6 +1114,22 @@ impl Drop for RenkuBladeRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_batches_preserve_z_order_across_quads_and_sprites() {
+        // Underlying button quad (10), button text (20), modal quad (100), modal icon (105), modal text (110)
+        let batches = build_draw_batches(&[10, 100], &[105], &[20, 110]);
+        assert_eq!(
+            batches,
+            vec![
+                DrawBatch::Quads { start: 0, count: 1 },
+                DrawBatch::Sprites { start: 0, count: 1 },
+                DrawBatch::Quads { start: 1, count: 1 },
+                DrawBatch::Poly { start: 0, count: 1 },
+                DrawBatch::Sprites { start: 1, count: 1 },
+            ]
+        );
+    }
     use gpui::{
         AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels, Point,
         ScaledPixels, Size, TileId, TransformationMatrix,

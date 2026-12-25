@@ -96,7 +96,7 @@ where
     let inner_hi = tint_color(theme.control_bg, B_LIGHTEN_MAX_TINT);
     let inner_sh = tint_color(theme.control_bg, B_DARKEN_1_TINT);
     let arrow_col = tint_color(theme.control_text, 0.72);
-    let field_h = m.button_height;
+    let field_h = (m.plain_font + 16.0).ceil();
 
     let mut row = div().flex().flex_row().items_start().gap(px(m.label_spacing));
 

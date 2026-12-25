@@ -89,9 +89,13 @@ where
                 .bg(rgb(lerp_color(surface_top, surface_bottom, t)))
         }));
 
+    let min_w = match style {
+        ButtonStyle::Compact => 64.0,
+        _ => (74.0 * (m.plain_font / 12.0).max(1.0)).round(),
+    };
     let core = div()
         .h(px(h))
-        .min_w(px(72.0))
+        .min_w(px(min_w))
         .rounded(px(2.0))
         .bg(rgb(surface_bottom))
         .border_1()

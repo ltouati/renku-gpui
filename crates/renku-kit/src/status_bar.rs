@@ -8,8 +8,8 @@
 use crate::theme::{HaikuTheme, glossy_gradient_color, lerp_color, tint_color};
 use gpui::{Div, ParentElement, Styled, div, px, rgb};
 
-/// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(80, 150, 255)`).
-pub const B_STATUS_BAR_COLOR: u32 = 0x5096ff;
+/// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(50, 150, 255)`).
+pub const B_STATUS_BAR_COLOR: u32 = 0x3296ff;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusBarState {
@@ -68,7 +68,7 @@ pub fn renku_status_bar(
     let frac = state.fraction();
     let inner_w = (width_px - 2.0).max(0.0);
     let filled_w = (inner_w * frac).round();
-    let bar_h = (m.plain_font + 8.0).clamp(16.0, 26.0);
+    let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
 
     // Exact HaikuControlLook::DrawStatusBar border colors:
     let outer_recess = tint_color(theme.panel_bg, 1.15);

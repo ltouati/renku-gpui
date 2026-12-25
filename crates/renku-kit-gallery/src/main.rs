@@ -15,7 +15,7 @@ use gpui_renku::RenkuPlatform;
 use renku_kit::{
     AlertState, AlertType, B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, MenuFieldState, MenuItem,
     OutlineListState, OutlineNode, ScrollBarState, StatusBarState, TabViewState, TextInputState,
-    renku_alert_modal, renku_box, renku_button, renku_checkbox, renku_labeled_box,
+    renku_alert_modal, renku_button, renku_checkbox, renku_labeled_box,
     renku_menu_field, renku_outline_list, renku_radio_button, renku_separator, renku_slider,
     renku_status_bar, renku_tab_view, renku_text_control, renku_vertical_scrollbar, tint_color,
 };
@@ -68,15 +68,15 @@ impl GalleryApp {
         menu_field.open = open_menu;
 
         let outline = OutlineListState::new(vec![
-            OutlineNode::new("RenkuOS", 0, true).with_subtitle("Volume"),
-            OutlineNode::new("system", 1, true).with_subtitle("Read-only"),
-            OutlineNode::new("apps", 2, true).with_subtitle("42 items"),
-            OutlineNode::new("preferences", 2, true).with_subtitle("28 items"),
-            OutlineNode::new("home", 1, true).with_subtitle("User"),
+            OutlineNode::new("RenkuOS", 0, true),
+            OutlineNode::new("system", 1, true),
+            OutlineNode::new("apps", 2, true),
+            OutlineNode::new("preferences", 2, true),
+            OutlineNode::new("home", 1, true),
             OutlineNode::new("Desktop", 2, true),
             OutlineNode::new("Documents", 2, false),
             OutlineNode::new("Notes.txt", 3, true),
-            OutlineNode::new("Trash", 0, true).with_subtitle("Empty"),
+            OutlineNode::new("Trash", 0, true),
         ]);
 
         let scroll_items: Vec<String> = (1..=18)
@@ -458,7 +458,7 @@ impl GalleryApp {
                     .flex_row()
                     .items_end()
                     .gap(px(m.label_spacing))
-                    .child(renku_status_bar(&t, &self.status_bar, 650.0, None))
+                    .child(renku_status_bar(&t, &self.status_bar, 588.0, None))
                     .child(bar_dec)
                     .child(bar_inc),
             )
@@ -474,7 +474,7 @@ impl GalleryApp {
             &t,
             Some("Display scale:"),
             &self.menu_field,
-            240.0,
+            292.0,
             cx.listener(|this, _, _, cx| {
                 this.menu_field.toggle();
                 cx.notify();
@@ -507,7 +507,7 @@ impl GalleryApp {
         );
 
         let border = tint_color(t.panel_bg, B_DARKEN_2_TINT);
-        let row_h = (m.plain_font + 10.0).ceil();
+        let row_h = (m.plain_font + 11.0).ceil();
         let visible_rows = self.scrollbar.visible_items;
         let offset = self.scrollbar.offset;
 
@@ -684,6 +684,7 @@ impl GalleryApp {
             )
         };
 
+        let _ = &self.last_alert_summary;
         div()
             .w_full()
             .flex()
@@ -724,16 +725,6 @@ impl GalleryApp {
                         "Permission Denied",
                         "Cannot write to read-only /boot/system/apps volume.",
                     )),
-            )
-            .child(
-                renku_box(&t)
-                    .p(px(m.item_spacing))
-                    .child(
-                        div()
-                            .text_size(px(m.plain_font))
-                            .text_color(rgb(t.panel_text))
-                            .child(format!("Last result: {}", self.last_alert_summary)),
-                    ),
             )
     }
 }
@@ -810,6 +801,7 @@ fn main() {
     let mut initial_tab = 0usize;
     let mut show_alert = false;
     let mut open_menu = false;
+    let mut borderless = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -825,6 +817,10 @@ fn main() {
                 open_menu = true;
                 i += 1;
             }
+            "--borderless" => {
+                borderless = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -834,13 +830,18 @@ fn main() {
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.0), px(580.0)), cx);
+        let titlebar = if borderless {
+            None
+        } else {
+            Some(TitlebarOptions {
+                title: Some("RenkuOS Interface Kit Gallery".into()),
+                ..Default::default()
+            })
+        };
         let task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("RenkuOS Interface Kit Gallery".into()),
-                    ..Default::default()
-                }),
+                titlebar,
                 ..Default::default()
             },
             move |window, cx| {
