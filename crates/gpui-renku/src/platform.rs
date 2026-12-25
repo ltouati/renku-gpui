@@ -121,10 +121,15 @@ impl Platform for RenkuPlatform {
             }
 
             let mut any_alive = false;
+            let force_headless = self.headless_frames.is_some();
             for w in &windows {
                 if w.poll_and_dispatch_events() {
                     any_alive = true;
-                    w.request_frame();
+                    if force_headless {
+                        w.request_frame_forced();
+                    } else {
+                        w.request_frame();
+                    }
                 }
             }
             if !any_alive {

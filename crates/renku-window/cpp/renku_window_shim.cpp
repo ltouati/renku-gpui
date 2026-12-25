@@ -45,7 +45,8 @@ struct RenkuEventQueue {
 		if (lock.Lock()) {
 			if (!events.empty()
 				&& (ev.kind == RENKU_EVENT_RESIZED
-					|| ev.kind == RENKU_EVENT_MOUSE_MOVED)
+					|| ev.kind == RENKU_EVENT_MOUSE_MOVED
+					|| ev.kind == RENKU_EVENT_DISPLAY_BOUNDARY)
 				&& events.back().kind == ev.kind) {
 				events.back() = ev;
 			} else if (events.size() < kMaxEventQueueSize) {
@@ -356,8 +357,15 @@ public:
 		window_feel feel, std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BWindow(frame, title, look, feel, B_ASYNCHRONOUS_CONTROLS),
-		fQueue(std::move(queue))
+		fQueue(std::move(queue)),
+		fScreenFrame(0, 0, -1, -1),
+		fWasFullyOnScreen(true)
 	{
+		BScreen screen(this);
+		if (screen.IsValid()) {
+			fScreenFrame = screen.Frame();
+			fWasFullyOnScreen = fScreenFrame.Contains(frame);
+		}
 		bool borderless = (look == B_NO_BORDER_WINDOW_LOOK);
 		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless, fQueue);
 		if (fView != nullptr) {
@@ -367,6 +375,26 @@ public:
 	}
 
 	RenkuSurfaceView* SurfaceView() const { return fView; }
+
+	void ScreenChanged(BRect screenSize, color_space depth) override
+	{
+		BWindow::ScreenChanged(screenSize, depth);
+		fScreenFrame = screenSize;
+		_CheckScreenBoundary();
+	}
+
+	void FrameMoved(BPoint newPosition) override
+	{
+		BWindow::FrameMoved(newPosition);
+		_CheckScreenBoundary();
+	}
+
+	void FrameResized(float newWidth, float newHeight) override
+	{
+		BWindow::FrameResized(newWidth, newHeight);
+		if (fScreenFrame.IsValid())
+			fWasFullyOnScreen = fScreenFrame.Contains(Frame());
+	}
 
 	void WindowActivated(bool active) override
 	{
@@ -405,8 +433,24 @@ public:
 	}
 
 private:
+	void _CheckScreenBoundary()
+	{
+		if (!fScreenFrame.IsValid())
+			return;
+		bool nowOnScreen = fScreenFrame.Contains(Frame());
+		if (nowOnScreen != fWasFullyOnScreen) {
+			fWasFullyOnScreen = nowOnScreen;
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_DISPLAY_BOUNDARY;
+			if (fQueue != nullptr)
+				fQueue->Push(ev);
+		}
+	}
+
 	RenkuSurfaceView* fView;
 	std::shared_ptr<RenkuEventQueue> fQueue;
+	BRect fScreenFrame;
+	bool fWasFullyOnScreen;
 };
 
 } // namespace

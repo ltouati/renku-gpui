@@ -74,6 +74,7 @@ pub enum Event {
     MouseWheel { delta_x: f32, delta_y: f32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
     AppearanceChanged,
+    DisplayBoundaryChanged,
 }
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
@@ -121,6 +122,7 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
             })
         }
         9 => Some(Event::AppearanceChanged),
+        10 => Some(Event::DisplayBoundaryChanged),
         _ => None,
     }
 }
@@ -620,6 +622,10 @@ mod tests {
         assert_eq!(
             decode_raw_event(&RawEvent { kind: 9, ..Default::default() }),
             Some(Event::AppearanceChanged)
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent { kind: 10, ..Default::default() }),
+            Some(Event::DisplayBoundaryChanged)
         );
         assert_eq!(decode_raw_event(&RawEvent { kind: 99, ..Default::default() }), None);
     }

@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const ATLAS_DIM: u32 = 2048;
+/// Maximum lazily-allocated `2048×2048` polychrome atlas pages (64 MiB hard cap).
+pub const MAX_POLY_PAGES: usize = 4;
 const TILE_PAD: u32 = 1;
 
 /// Axis-aligned dirty pixel sub-rectangle inside a `2048×2048` atlas texture.
@@ -237,7 +239,7 @@ impl AtlasStorage {
 
 pub struct RenkuAtlas {
     mono: Mutex<AtlasStorage>,
-    poly: Mutex<AtlasStorage>,
+    poly: Mutex<Vec<AtlasStorage>>,
     next_id: AtomicU32,
     glyphs_invalidated: AtomicBool,
 }
@@ -252,10 +254,15 @@ impl RenkuAtlas {
     pub fn new() -> Self {
         Self {
             mono: Mutex::new(AtlasStorage::new(1)),
-            poly: Mutex::new(AtlasStorage::new(4)),
+            poly: Mutex::new(vec![AtlasStorage::new(4)]),
             next_id: AtomicU32::new(1),
             glyphs_invalidated: AtomicBool::new(false),
         }
+    }
+
+    /// Number of currently allocated polychrome atlas pages (`1..=MAX_POLY_PAGES`).
+    pub fn poly_page_count(&self) -> usize {
+        self.poly.lock().len()
     }
 
     /// If the monochrome glyph atlas was modified, invokes `upload` with the
@@ -267,11 +274,27 @@ impl RenkuAtlas {
         }
     }
 
-    /// If the polychrome icon/image atlas was modified, invokes `upload` with the
+    /// Invokes `upload(page_idx, dirty_rect, pixels)` for each polychrome atlas
+    /// page that has pending pixel updates.
+    pub fn upload_polychrome_dirty_regions<F: FnMut(usize, DirtyRect, &[u8])>(
+        &self,
+        mut upload: F,
+    ) {
+        let mut pages = self.poly.lock();
+        for (idx, st) in pages.iter_mut().enumerate() {
+            if let Some(rect) = st.dirty_rect.take() {
+                upload(idx, rect, &st.pixels);
+            }
+        }
+    }
+
+    /// If polychrome atlas page 0 was modified, invokes `upload` with the
     /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM × 4` BGRA buffer.
     pub fn upload_polychrome_dirty_region<F: FnOnce(DirtyRect, &[u8])>(&self, upload: F) {
-        let mut st = self.poly.lock();
-        if let Some(rect) = st.dirty_rect.take() {
+        let mut pages = self.poly.lock();
+        if let Some(st) = pages.first_mut()
+            && let Some(rect) = st.dirty_rect.take()
+        {
             upload(rect, &st.pixels);
         }
     }
@@ -281,7 +304,7 @@ impl RenkuAtlas {
         self.upload_dirty_region(|_, pixels| upload(pixels));
     }
 
-    /// If the polychrome icon/image atlas was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM × 4` BGRA bytes.
+    /// If polychrome atlas page 0 was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM × 4` BGRA bytes.
     pub fn upload_polychrome_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
         self.upload_polychrome_dirty_region(|_, pixels| upload(pixels));
     }
@@ -294,27 +317,79 @@ impl PlatformAtlas for RenkuAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         let kind = key.texture_kind();
-        let storage_lock = match kind {
-            AtlasTextureKind::Monochrome => &self.mono,
-            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => &self.poly,
-        };
-        let mut st = storage_lock.lock();
-        if let Some(tile) = st.tiles.get(&key) {
-            return Ok(Some(*tile));
+        if kind == AtlasTextureKind::Monochrome {
+            let mut st = self.mono.lock();
+            if let Some(tile) = st.tiles.get(&key) {
+                return Ok(Some(*tile));
+            }
+            let Some((size, bytes)) = build()? else {
+                return Ok(None);
+            };
+            let w = size.width.0.max(0) as u32;
+            let h = size.height.0.max(0) as u32;
+            let (x, y) = st.allocate(w, h)?;
+            if w > 0 && h > 0 {
+                st.blit(x, y, w, h, bytes.as_ref());
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let tile = AtlasTile {
+                texture_id: AtlasTextureId { index: 0, kind },
+                tile_id: TileId(id),
+                padding: 0,
+                bounds: Bounds {
+                    origin: Point {
+                        x: DevicePixels(x as i32),
+                        y: DevicePixels(y as i32),
+                    },
+                    size,
+                },
+            };
+            st.tiles.insert(key, tile);
+            return Ok(Some(tile));
+        }
+
+        let mut pages = self.poly.lock();
+        for st in pages.iter() {
+            if let Some(tile) = st.tiles.get(&key) {
+                return Ok(Some(*tile));
+            }
         }
         let Some((size, bytes)) = build()? else {
             return Ok(None);
         };
         let w = size.width.0.max(0) as u32;
         let h = size.height.0.max(0) as u32;
-        let (x, y) = st.allocate(w, h)?;
+        if w > ATLAS_DIM.saturating_sub(2 * TILE_PAD)
+            || h > ATLAS_DIM.saturating_sub(2 * TILE_PAD)
+        {
+            return Err(anyhow!("RenkuAtlas polychrome tile exceeds ATLAS_DIM"));
+        }
+
+        let mut placement: Option<(usize, u32, u32)> = None;
+        for (idx, st) in pages.iter_mut().enumerate() {
+            if let Ok((x, y)) = st.allocate(w, h) {
+                placement = Some((idx, x, y));
+                break;
+            }
+        }
+        if placement.is_none() && pages.len() < MAX_POLY_PAGES {
+            let new_idx = pages.len();
+            let mut new_page = AtlasStorage::new(4);
+            let (x, y) = new_page.allocate(w, h)?;
+            pages.push(new_page);
+            placement = Some((new_idx, x, y));
+        }
+        let Some((page_idx, x, y)) = placement else {
+            return Err(anyhow!("RenkuAtlas texture full"));
+        };
+        let st = &mut pages[page_idx];
         if w > 0 && h > 0 {
             st.blit(x, y, w, h, bytes.as_ref());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let tile = AtlasTile {
             texture_id: AtlasTextureId {
-                index: if kind == AtlasTextureKind::Monochrome { 0 } else { 1 },
+                index: page_idx as u32,
                 kind,
             },
             tile_id: TileId(id),
@@ -343,14 +418,17 @@ impl PlatformAtlas for RenkuAtlas {
             }
         };
         let removed_poly = {
-            let mut st = self.poly.lock();
-            if let Some(tile) = st.tiles.remove(key) {
-                st.record_freed(tile);
-                st.reclaim_tail();
-                true
-            } else {
-                false
+            let mut pages = self.poly.lock();
+            let mut removed = false;
+            for st in pages.iter_mut() {
+                if let Some(tile) = st.tiles.remove(key) {
+                    st.record_freed(tile);
+                    st.reclaim_tail();
+                    removed = true;
+                    break;
+                }
             }
+            removed
         };
         if removed_mono || removed_poly {
             self.glyphs_invalidated.store(true, Ordering::Release);
@@ -359,8 +437,8 @@ impl PlatformAtlas for RenkuAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         let mut changed = false;
-        for lock in [&self.mono, &self.poly] {
-            let mut st = lock.lock();
+        {
+            let mut st = self.mono.lock();
             let mut freed = Vec::new();
             st.tiles.retain(|k, tile| {
                 if predicate(k) {
@@ -376,6 +454,27 @@ impl PlatformAtlas for RenkuAtlas {
                     st.record_freed(tile);
                 }
                 st.reclaim_tail();
+            }
+        }
+        {
+            let mut pages = self.poly.lock();
+            for st in pages.iter_mut() {
+                let mut freed = Vec::new();
+                st.tiles.retain(|k, tile| {
+                    if predicate(k) {
+                        freed.push(*tile);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !freed.is_empty() {
+                    changed = true;
+                    for tile in freed {
+                        st.record_freed(tile);
+                    }
+                    st.reclaim_tail();
+                }
             }
         }
         if changed {
@@ -847,5 +946,65 @@ mod tests {
         assert_eq!(u.y, 20);
         assert_eq!(u.x + u.width, ATLAS_DIM);
         assert_eq!(u.y + u.height, ATLAS_DIM);
+    }
+
+    #[test]
+    fn polychrome_atlas_spills_large_pdf_pages_across_multiple_pages_without_failing() {
+        let atlas = RenkuAtlas::new();
+        // Clear initial full dirty flag on page 0
+        atlas.upload_polychrome_dirty_regions(|_, _, _| {});
+
+        let pdf_key = |id: usize| {
+            AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let page_bytes = vec![0xdd; 1081 * 1400 * 4];
+        let page_size = Size {
+            width: DevicePixels(1081),
+            height: DevicePixels(1400),
+        };
+
+        let t1 = atlas
+            .get_or_insert_with(pdf_key(1), &mut || {
+                Ok(Some((page_size, Cow::Borrowed(&page_bytes))))
+            })
+            .expect("page 1 must fit in polychrome atlas page 0")
+            .unwrap();
+        let t2 = atlas
+            .get_or_insert_with(pdf_key(2), &mut || {
+                Ok(Some((page_size, Cow::Borrowed(&page_bytes))))
+            })
+            .expect("page 2 must spill cleanly onto polychrome atlas page 1 during transition")
+            .unwrap();
+
+        assert_ne!(t1.texture_id.index, t2.texture_id.index);
+        assert_eq!(atlas.poly_page_count(), 2);
+
+        let mut dirty_pages = Vec::new();
+        atlas.upload_polychrome_dirty_regions(|page_idx, rect, _| {
+            dirty_pages.push((page_idx, rect));
+        });
+        assert_eq!(dirty_pages.len(), 2);
+
+        // Lookup hits cache on page 1 without allocating page 2
+        let t2_cached = atlas
+            .get_or_insert_with(pdf_key(2), &mut || Ok(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2_cached.texture_id, t2.texture_id);
+        assert_eq!(atlas.poly_page_count(), 2);
+
+        // Removing page 1 frees page 0 so page 3 reuses page 0 without growing beyond 2 pages
+        atlas.remove(&pdf_key(1));
+        let t3 = atlas
+            .get_or_insert_with(pdf_key(3), &mut || {
+                Ok(Some((page_size, Cow::Borrowed(&page_bytes))))
+            })
+            .expect("page 3 must reuse freed page 0")
+            .unwrap();
+        assert_eq!(t3.texture_id.index, t1.texture_id.index);
+        assert_eq!(atlas.poly_page_count(), 2);
     }
 }

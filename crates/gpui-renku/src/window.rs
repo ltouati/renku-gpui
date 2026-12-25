@@ -366,18 +366,66 @@ impl RenkuWindow {
                         cb();
                     }
                 }
+                RenkuEvent::DisplayBoundaryChanged => {
+                    self.state.lock().present.arm_promotion_probe();
+                    self.reconcile_underlay();
+                }
             }
+        }
+        if self.needs_promotion_probe() {
+            self.reconcile_underlay();
         }
         true
     }
 
+    pub fn needs_promotion_probe(&self) -> bool {
+        let st = self.state.lock();
+        st.native.is_some() && st.present.needs_promotion_probe()
+    }
+
+    /// Re-checks `app_server` 3D underlay promotion for the already-rendered
+    /// scanout token without running GPUI layout or GPU shaders.
+    pub fn reconcile_underlay(&self) {
+        let mut st = self.state.lock();
+        let w = st.renderer.width();
+        let h = st.renderer.height();
+        let stride = st.renderer.bytes_per_row();
+        let RenkuWindowState {
+            renderer,
+            native,
+            present,
+            last_present_path,
+            ..
+        } = &mut *st;
+        let Some(native_win) = native.as_mut() else {
+            return;
+        };
+        let was_zero_copy = matches!(*last_present_path, PresentPath::ZeroCopyUnderlay { .. });
+        let mut sink = NativeSink(native_win);
+        if let Ok(Some(path)) =
+            present.reconcile_underlay_lazy(&mut sink, w, h, stride, || renderer.readback_target())
+        {
+            if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path {
+                if !was_zero_copy {
+                    println!(
+                        "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
+                    );
+                }
+                renderer.mark_scanout_presented();
+            }
+            *last_present_path = path;
+        }
+    }
+
     pub fn request_frame(&self) {
         if let Some(cb) = self.callbacks.borrow_mut().request_frame.as_mut() {
-            cb(RequestFrameOptions {
-                require_presentation: true,
-                force_render: true,
-                ..Default::default()
-            });
+            cb(interactive_request_frame_options());
+        }
+    }
+
+    pub fn request_frame_forced(&self) {
+        if let Some(cb) = self.callbacks.borrow_mut().request_frame.as_mut() {
+            cb(forced_request_frame_options());
         }
     }
 }
@@ -682,16 +730,40 @@ fn appearance_from_dark_flag(is_dark: bool) -> WindowAppearance {
     }
 }
 
+/// Demand-driven frame request options for interactive windows: GPUI only
+/// re-runs `render()` and submits GPU work when invalidated, resized, or
+/// animating (`request_animation_frame`), avoiding idle/move 60 Hz redraws.
+fn interactive_request_frame_options() -> RequestFrameOptions {
+    RequestFrameOptions::default()
+}
+
+/// Forced frame request options used strictly by deterministic headless frame
+/// benchmarks and visual-diff test runners.
+fn forced_request_frame_options() -> RequestFrameOptions {
+    RequestFrameOptions {
+        require_presentation: true,
+        force_render: true,
+        ..Default::default()
+    }
+}
+
 /// Collapses stale intermediate `Resized` events (keeping only the latest
-/// dimension in the batch) and merges consecutive `MouseMoved` events while
-/// preserving exact relative ordering of clicks, keys, scrolls, and quit.
+/// dimension in the batch), collapses duplicate `DisplayBoundaryChanged`
+/// transitions, and merges consecutive `MouseMoved` events while preserving
+/// exact relative ordering of clicks, keys, scrolls, and quit.
 fn coalesce_window_events(events: Vec<RenkuEvent>) -> Vec<RenkuEvent> {
     let last_resize_idx = events
         .iter()
         .rposition(|ev| matches!(ev, RenkuEvent::Resized { .. }));
+    let last_boundary_idx = events
+        .iter()
+        .rposition(|ev| matches!(ev, RenkuEvent::DisplayBoundaryChanged));
     let mut out = Vec::with_capacity(events.len());
     for (idx, ev) in events.into_iter().enumerate() {
         if matches!(ev, RenkuEvent::Resized { .. }) && Some(idx) != last_resize_idx {
+            continue;
+        }
+        if matches!(ev, RenkuEvent::DisplayBoundaryChanged) && Some(idx) != last_boundary_idx {
             continue;
         }
         if matches!(ev, RenkuEvent::MouseMoved { .. })
@@ -929,5 +1001,16 @@ mod tests {
             out[3],
             RenkuEvent::MouseMoved { x, y } if x == 35.0 && y == 45.0
         ));
+    }
+
+    #[test]
+    fn interactive_frame_options_are_demand_driven_while_headless_forces_render() {
+        let interactive = interactive_request_frame_options();
+        assert!(!interactive.force_render);
+        assert!(!interactive.require_presentation);
+
+        let forced = forced_request_frame_options();
+        assert!(forced.force_render);
+        assert!(forced.require_presentation);
     }
 }

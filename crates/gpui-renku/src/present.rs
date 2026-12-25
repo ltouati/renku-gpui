@@ -36,9 +36,14 @@ pub trait UnderlaySink {
     ) -> Result<(), String>;
 }
 
+/// Number of idle ticks after an unpromoted frame during which we probe
+/// `app_server` for asynchronous 3D underlay promotion without re-rendering.
+const ASYNC_PROMOTION_PROBES: u8 = 4;
+
 pub struct PresentController {
     active_token: Option<u32>,
     underlay_promoted: bool,
+    promotion_probes_remaining: u8,
 }
 
 impl Default for PresentController {
@@ -52,6 +57,23 @@ impl PresentController {
         Self {
             active_token: None,
             underlay_promoted: false,
+            promotion_probes_remaining: 0,
+        }
+    }
+
+    /// Returns `true` when an active scanout token is awaiting async promotion
+    /// by `app_server` (e.g. immediately after Frame 1 on a static window).
+    pub fn needs_promotion_probe(&self) -> bool {
+        !self.underlay_promoted
+            && self.active_token.is_some()
+            && self.promotion_probes_remaining > 0
+    }
+
+    /// Re-arms the short async promotion probe budget (used when a window
+    /// crosses back onto the screen after an off-screen demotion).
+    pub fn arm_promotion_probe(&mut self) {
+        if self.active_token.is_some() {
+            self.promotion_probes_remaining = ASYNC_PROMOTION_PROBES;
         }
     }
 
@@ -123,10 +145,12 @@ impl PresentController {
             self.active_token = Some(token);
             self.underlay_promoted = promoted;
             if promoted {
+                self.promotion_probes_remaining = 0;
                 return Ok(PresentPath::ZeroCopyUnderlay {
                     scanout_token: token,
                 });
             }
+            self.promotion_probes_remaining = ASYNC_PROMOTION_PROBES;
             let pixels = fallback_pixels();
             sink.present_bgra(pixels, width, height, row_stride_bytes)?;
             return Ok(PresentPath::DirectBitmapFallback);
@@ -136,6 +160,7 @@ impl PresentController {
             let _ = sink.set_underlay(0, 0, 0);
             self.active_token = None;
             self.underlay_promoted = false;
+            self.promotion_probes_remaining = 0;
         }
 
         let pixels = fallback_pixels();
@@ -143,8 +168,50 @@ impl PresentController {
         Ok(PresentPath::DirectBitmapFallback)
     }
 
+    /// Re-queries `app_server` underlay promotion for the already-rendered
+    /// `active_token` without running GPUI layout or GPU shaders.
+    ///
+    /// - If `app_server` promotes the existing scanout token, transitions
+    ///   silently to `ZeroCopyUnderlay` with zero CPU pixel copies.
+    /// - If `app_server` just demoted a previously promoted underlay (e.g. the
+    ///   user dragged an idle window partially off-screen), invokes
+    ///   `fallback_pixels` ONCE to populate the 2D `WindowBuffer` cleanly.
+    pub fn reconcile_underlay_lazy<'a, S, F>(
+        &mut self,
+        sink: &mut S,
+        width: u32,
+        height: u32,
+        row_stride_bytes: u32,
+        fallback_pixels: F,
+    ) -> Result<Option<PresentPath>, String>
+    where
+        S: UnderlaySink,
+        F: FnOnce() -> &'a [u8],
+    {
+        let Some(token) = self.active_token.filter(|&t| t != 0) else {
+            self.promotion_probes_remaining = 0;
+            return Ok(None);
+        };
+        self.promotion_probes_remaining = self.promotion_probes_remaining.saturating_sub(1);
+        let was_promoted = self.underlay_promoted;
+        let promoted = sink.set_underlay(token, width, height)?;
+        self.underlay_promoted = promoted;
+        if promoted {
+            self.promotion_probes_remaining = 0;
+            return Ok(Some(PresentPath::ZeroCopyUnderlay {
+                scanout_token: token,
+            }));
+        }
+        if was_promoted {
+            let pixels = fallback_pixels();
+            sink.present_bgra(pixels, width, height, row_stride_bytes)?;
+        }
+        Ok(Some(PresentPath::DirectBitmapFallback))
+    }
+
     pub fn clear_underlay<S: UnderlaySink>(&mut self, sink: &mut S) {
         self.underlay_promoted = false;
+        self.promotion_probes_remaining = 0;
         if self.active_token.take().is_some() {
             let _ = sink.set_underlay(0, 0, 0);
         }
@@ -426,5 +493,96 @@ mod tests {
         assert!(ctrl.should_skip_readback(Some(201), 8, 8));
         assert!(!ctrl.should_skip_readback(Some(0), 8, 8));
         assert!(!ctrl.should_skip_readback(None, 8, 8));
+    }
+
+    #[test]
+    fn reconcile_underlay_promotes_without_redraw_and_reads_back_once_on_demotion() {
+        struct BoundarySink {
+            promote_after: usize,
+            underlay_calls: Vec<(u32, u32, u32)>,
+            bitmap_calls: usize,
+            force_decline: bool,
+        }
+        impl UnderlaySink for BoundarySink {
+            fn set_underlay(
+                &mut self,
+                scanout_token: u32,
+                width: u32,
+                height: u32,
+            ) -> Result<bool, String> {
+                self.underlay_calls.push((scanout_token, width, height));
+                if scanout_token == 0 || self.force_decline {
+                    return Ok(false);
+                }
+                Ok(self.underlay_calls.len() >= self.promote_after)
+            }
+            fn present_bgra(
+                &mut self,
+                _pixels: &[u8],
+                _width: u32,
+                _height: u32,
+                _row_stride_bytes: u32,
+            ) -> Result<(), String> {
+                self.bitmap_calls += 1;
+                Ok(())
+            }
+        }
+
+        let mut ctrl = PresentController::new();
+        let mut sink = BoundarySink {
+            promote_after: 2,
+            underlay_calls: Vec::new(),
+            bitmap_calls: 0,
+            force_decline: false,
+        };
+        let dummy = [0u8; 64];
+        let mut readback_calls = 0usize;
+
+        // Frame 1: async promotion pending -> fallback bitmap presented, probe armed
+        let p1 = ctrl
+            .present_frame_lazy(&mut sink, Some(77), 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p1, PresentPath::DirectBitmapFallback);
+        assert!(ctrl.needs_promotion_probe());
+        assert_eq!(readback_calls, 1);
+
+        // Idle probe (zero GPU redraw): app_server promotes token 77 -> zero-copy active!
+        let p2 = ctrl
+            .reconcile_underlay_lazy(&mut sink, 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p2, Some(PresentPath::ZeroCopyUnderlay { scanout_token: 77 }));
+        assert!(!ctrl.needs_promotion_probe());
+        assert_eq!(readback_calls, 1);
+        assert_eq!(sink.bitmap_calls, 1);
+
+        // Window dragged partially off-screen while idle -> single on-demand readback populates fallback
+        sink.force_decline = true;
+        let p3 = ctrl
+            .reconcile_underlay_lazy(&mut sink, 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p3, Some(PresentPath::DirectBitmapFallback));
+        assert_eq!(readback_calls, 2);
+        assert_eq!(sink.bitmap_calls, 2);
+
+        // Window dragged back fully on-screen -> re-promotes token 77 with zero readbacks
+        sink.force_decline = false;
+        let p4 = ctrl
+            .reconcile_underlay_lazy(&mut sink, 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p4, Some(PresentPath::ZeroCopyUnderlay { scanout_token: 77 }));
+        assert_eq!(readback_calls, 2);
+        assert_eq!(sink.bitmap_calls, 2);
     }
 }

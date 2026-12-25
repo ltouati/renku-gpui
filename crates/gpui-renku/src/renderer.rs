@@ -6,7 +6,7 @@
 //! and `MonochromeSprite`s (antialiased text glyphs from `RenkuAtlas`)
 //! directly on the GPU via Reverse Venus or Lavapipe.
 
-use crate::atlas::{ATLAS_DIM, DirtyRect, RenkuAtlas};
+use crate::atlas::{ATLAS_DIM, DirtyRect, MAX_POLY_PAGES, RenkuAtlas};
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
 use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
@@ -808,6 +808,13 @@ impl<T> ScanoutRetirementQueue<T> {
     }
 }
 
+struct PolyAtlasGpuPage {
+    staging: gpu::Buffer,
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    initialized: bool,
+}
+
 pub struct RenkuBladeRenderer {
     context: gpu::Context,
     quad_pipeline: gpu::RenderPipeline,
@@ -821,9 +828,7 @@ pub struct RenkuBladeRenderer {
     atlas_texture: gpu::Texture,
     atlas_view: gpu::TextureView,
     atlas_sampler: gpu::Sampler,
-    poly_staging: gpu::Buffer,
-    poly_texture: gpu::Texture,
-    poly_view: gpu::TextureView,
+    poly_pages: Vec<PolyAtlasGpuPage>,
     poly_sampler: gpu::Sampler,
     atlas_initialized: bool,
     target: gpu::Texture,
@@ -844,18 +849,23 @@ pub struct RenkuBladeRenderer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrawBatch {
     Quads { start: u32, count: u32 },
-    Poly { start: u32, count: u32 },
+    Poly { page: usize, start: u32, count: u32 },
     Sprites { start: u32, count: u32 },
 }
 
 /// 3-way merge of sorted primitive orders into contiguous z-ordered draw batches
-/// so modals (`BAlert`) and popups (`BPopUpMenu`) properly occlude underlying text.
-fn build_draw_batches(quad_orders: &[u32], poly_orders: &[u32], sprite_orders: &[u32]) -> Vec<DrawBatch> {
+/// so modals (`BAlert`) and popups (`BPopUpMenu`) properly occlude underlying text,
+/// splitting polychrome batches cleanly whenever the atlas texture page changes.
+fn build_draw_batches(
+    quad_orders: &[u32],
+    poly_orders: &[(u32, usize)],
+    sprite_orders: &[u32],
+) -> Vec<DrawBatch> {
     let mut batches: Vec<DrawBatch> = Vec::new();
     let (mut qi, mut pi, mut si) = (0usize, 0usize, 0usize);
     while qi < quad_orders.len() || pi < poly_orders.len() || si < sprite_orders.len() {
         let qo = quad_orders.get(qi).copied().unwrap_or(u32::MAX);
-        let po = poly_orders.get(pi).copied().unwrap_or(u32::MAX);
+        let po = poly_orders.get(pi).map(|(o, _)| *o).unwrap_or(u32::MAX);
         let so = sprite_orders.get(si).copied().unwrap_or(u32::MAX);
         if qo <= po && qo <= so {
             let start = qi as u32;
@@ -869,11 +879,16 @@ fn build_draw_batches(quad_orders: &[u32], poly_orders: &[u32], sprite_orders: &
             });
         } else if po <= so {
             let start = pi as u32;
+            let page = poly_orders[pi].1;
             let limit = qo.min(so);
-            while pi < poly_orders.len() && poly_orders[pi] <= limit {
+            while pi < poly_orders.len()
+                && poly_orders[pi].0 <= limit
+                && poly_orders[pi].1 == page
+            {
                 pi += 1;
             }
             batches.push(DrawBatch::Poly {
+                page,
                 start,
                 count: pi as u32 - start,
             });
@@ -1004,12 +1019,6 @@ impl RenkuBladeRenderer {
             memory: gpu::Memory::Shared,
         });
 
-        let poly_staging = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-poly-staging",
-            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64) * 4,
-            memory: gpu::Memory::Shared,
-        });
-
         let atlas_texture = context.create_texture(gpu::TextureDesc {
             name: "gpui-renku-atlas-tex",
             format: gpu::TextureFormat::R8Unorm,
@@ -1043,31 +1052,7 @@ impl RenkuBladeRenderer {
             ..Default::default()
         });
 
-        let poly_texture = context.create_texture(gpu::TextureDesc {
-            name: "gpui-renku-poly-tex",
-            format: gpu::TextureFormat::Bgra8Unorm,
-            size: gpu::Extent {
-                width: ATLAS_DIM,
-                height: ATLAS_DIM,
-                depth: 1,
-            },
-            array_layer_count: 1,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: gpu::TextureDimension::D2,
-            usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::COPY,
-            external: None,
-        });
-
-        let poly_view = context.create_texture_view(
-            poly_texture,
-            gpu::TextureViewDesc {
-                name: "gpui-renku-poly-view",
-                format: gpu::TextureFormat::Bgra8Unorm,
-                dimension: gpu::ViewDimension::D2,
-                subresources: &gpu::TextureSubresources::default(),
-            },
-        );
+        let poly_pages = vec![Self::create_poly_page(&context)];
 
         let poly_sampler = context.create_sampler(gpu::SamplerDesc {
             name: "gpui-renku-poly-samp",
@@ -1096,9 +1081,7 @@ impl RenkuBladeRenderer {
             atlas_texture,
             atlas_view,
             atlas_sampler,
-            poly_staging,
-            poly_texture,
-            poly_view,
+            poly_pages,
             poly_sampler,
             atlas_initialized: false,
             target,
@@ -1115,6 +1098,44 @@ impl RenkuBladeRenderer {
             bytes_per_row,
             text_config: TextRenderConfig::default(),
         })
+    }
+
+    fn create_poly_page(context: &gpu::Context) -> PolyAtlasGpuPage {
+        let staging = context.create_buffer(gpu::BufferDesc {
+            name: "gpui-renku-poly-staging",
+            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64) * 4,
+            memory: gpu::Memory::Shared,
+        });
+        let texture = context.create_texture(gpu::TextureDesc {
+            name: "gpui-renku-poly-tex",
+            format: gpu::TextureFormat::Bgra8Unorm,
+            size: gpu::Extent {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth: 1,
+            },
+            array_layer_count: 1,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            usage: gpu::TextureUsage::RESOURCE | gpu::TextureUsage::COPY,
+            external: None,
+        });
+        let view = context.create_texture_view(
+            texture,
+            gpu::TextureViewDesc {
+                name: "gpui-renku-poly-view",
+                format: gpu::TextureFormat::Bgra8Unorm,
+                dimension: gpu::ViewDimension::D2,
+                subresources: &gpu::TextureSubresources::default(),
+            },
+        );
+        PolyAtlasGpuPage {
+            staging,
+            texture,
+            view,
+            initialized: false,
+        }
     }
 
     pub fn set_text_config(&mut self, config: TextRenderConfig) {
@@ -1415,15 +1436,28 @@ impl RenkuBladeRenderer {
             );
         }
 
-        let mut order_and_poly: Vec<(u32, GpuSprite)> = scene
+        let needed_poly_pages = atlas.poly_page_count().clamp(1, MAX_POLY_PAGES);
+        while self.poly_pages.len() < needed_poly_pages {
+            self.poly_pages.push(Self::create_poly_page(&self.context));
+        }
+
+        let max_page_idx = self.poly_pages.len().saturating_sub(1);
+        let mut order_and_poly: Vec<(u32, usize, GpuSprite)> = scene
             .polychrome_sprites
             .iter()
             .take(MAX_POLY_SPRITES)
-            .map(|s| (s.order, poly_sprite_to_gpu(s)))
+            .map(|s| {
+                let page = (s.tile.texture_id.index as usize).min(max_page_idx);
+                (s.order, page, poly_sprite_to_gpu(s))
+            })
             .collect();
-        order_and_poly.sort_by_key(|(order, _)| *order);
-        let poly_orders: Vec<u32> = order_and_poly.iter().map(|(o, _)| *o).collect();
-        let poly_sprites: Vec<GpuSprite> = order_and_poly.into_iter().map(|(_, s)| s).collect();
+        order_and_poly.sort_by_key(|(order, _, _)| *order);
+        let poly_orders: Vec<(u32, usize)> = order_and_poly
+            .iter()
+            .map(|(o, page, _)| (*o, *page))
+            .collect();
+        let poly_sprites: Vec<GpuSprite> =
+            order_and_poly.into_iter().map(|(_, _, s)| s).collect();
         let draw_batches = build_draw_batches(&quad_orders, &poly_orders, &sprite_orders);
 
         if !poly_sprites.is_empty() {
@@ -1443,19 +1477,34 @@ impl RenkuBladeRenderer {
                 stage_atlas_subrect(&self.context, self.atlas_staging, mono_cap, pixels, 1, rect);
         });
 
-        let mut upload_poly: Option<AtlasSubrectUpload> = None;
+        let mut poly_uploads: Vec<(usize, AtlasSubrectUpload)> = Vec::new();
         let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
-        atlas.upload_polychrome_dirty_region(|rect, pixels| {
-            upload_poly =
-                stage_atlas_subrect(&self.context, self.poly_staging, poly_cap, pixels, 4, rect);
+        atlas.upload_polychrome_dirty_regions(|page_idx, rect, pixels| {
+            if let Some(gpu_page) = self.poly_pages.get(page_idx)
+                && let Some(up) = stage_atlas_subrect(
+                    &self.context,
+                    gpu_page.staging,
+                    poly_cap,
+                    pixels,
+                    4,
+                    rect,
+                )
+            {
+                poly_uploads.push((page_idx, up));
+            }
         });
 
         self.encoder.start();
         self.encoder.init_texture(self.target);
         if !self.atlas_initialized {
             self.encoder.init_texture(self.atlas_texture);
-            self.encoder.init_texture(self.poly_texture);
             self.atlas_initialized = true;
+        }
+        for gpu_page in &mut self.poly_pages {
+            if !gpu_page.initialized {
+                self.encoder.init_texture(gpu_page.texture);
+                gpu_page.initialized = true;
+            }
         }
         if let Some(up) = upload_atlas {
             let mut transfer = self.encoder.transfer("gpui-atlas-upload");
@@ -1475,13 +1524,14 @@ impl RenkuBladeRenderer {
                 },
             );
         }
-        if let Some(up) = upload_poly {
+        for (page_idx, up) in poly_uploads {
+            let gpu_page = &self.poly_pages[page_idx];
             let mut transfer = self.encoder.transfer("gpui-poly-upload");
             transfer.copy_buffer_to_texture(
-                self.poly_staging.at(0),
+                gpu_page.staging.at(0),
                 up.bytes_per_row,
                 gpu::TexturePiece {
-                    texture: self.poly_texture,
+                    texture: gpu_page.texture,
                     mip_level: 0,
                     array_layer: 0,
                     origin: [up.rect.x, up.rect.y, 0],
@@ -1527,14 +1577,15 @@ impl RenkuBladeRenderer {
                         );
                         rc.draw(0, 6, start, count);
                     }
-                    DrawBatch::Poly { start, count } => {
+                    DrawBatch::Poly { page, start, count } => {
+                        let poly_view = self.poly_pages[page].view;
                         let mut rc = pass.with(&self.poly_pipeline);
                         rc.bind(
                             0,
                             &SpriteShaderData {
                                 viewport: vp,
                                 sprites: self.poly_buffer.at(0),
-                                atlas_tex: self.poly_view,
+                                atlas_tex: poly_view,
                                 atlas_samp: self.poly_sampler,
                             },
                         );
@@ -1622,9 +1673,11 @@ impl Drop for RenkuBladeRenderer {
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
         self.context.destroy_sampler(self.poly_sampler);
-        self.context.destroy_texture_view(self.poly_view);
-        self.context.destroy_texture(self.poly_texture);
-        self.context.destroy_buffer(self.poly_staging);
+        for page in self.poly_pages.drain(..) {
+            self.context.destroy_texture_view(page.view);
+            self.context.destroy_texture(page.texture);
+            self.context.destroy_buffer(page.staging);
+        }
         self.context.destroy_buffer(self.poly_buffer);
         self.context.destroy_sampler(self.atlas_sampler);
         self.context.destroy_texture_view(self.atlas_view);
@@ -1646,14 +1699,18 @@ mod tests {
     #[test]
     fn draw_batches_preserve_z_order_across_quads_and_sprites() {
         // Underlying button quad (10), button text (20), modal quad (100), modal icon (105), modal text (110)
-        let batches = build_draw_batches(&[10, 100], &[105], &[20, 110]);
+        let batches = build_draw_batches(&[10, 100], &[(105, 0)], &[20, 110]);
         assert_eq!(
             batches,
             vec![
                 DrawBatch::Quads { start: 0, count: 1 },
                 DrawBatch::Sprites { start: 0, count: 1 },
                 DrawBatch::Quads { start: 1, count: 1 },
-                DrawBatch::Poly { start: 0, count: 1 },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 0,
+                    count: 1,
+                },
                 DrawBatch::Sprites { start: 1, count: 1 },
             ]
         );
@@ -1745,8 +1802,12 @@ mod tests {
             vec![DrawBatch::Quads { start: 0, count: 3 }]
         );
         assert_eq!(
-            build_draw_batches(&[], &[4, 5], &[]),
-            vec![DrawBatch::Poly { start: 0, count: 2 }]
+            build_draw_batches(&[], &[(4, 0), (5, 0)], &[]),
+            vec![DrawBatch::Poly {
+                page: 0,
+                start: 0,
+                count: 2,
+            }]
         );
         assert_eq!(
             build_draw_batches(&[], &[], &[7, 8, 9]),
@@ -1754,10 +1815,14 @@ mod tests {
         );
         // Tie orders: quads <= poly <= sprites deterministic merge
         assert_eq!(
-            build_draw_batches(&[5, 5], &[5], &[5]),
+            build_draw_batches(&[5, 5], &[(5, 0)], &[5]),
             vec![
                 DrawBatch::Quads { start: 0, count: 2 },
-                DrawBatch::Poly { start: 0, count: 1 },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 0,
+                    count: 1,
+                },
                 DrawBatch::Sprites { start: 0, count: 1 },
             ]
         );
@@ -1923,5 +1988,32 @@ mod tests {
         assert_eq!(q.pending_len(), 1);
         assert_eq!(q.drain_all(), vec![40]);
         assert_eq!(q.pending_len(), 0);
+    }
+
+    #[test]
+    fn draw_batches_split_polychrome_sprites_by_atlas_page_in_z_order() {
+        let batches = build_draw_batches(&[10], &[(20, 0), (25, 0), (30, 1), (35, 0)], &[40]);
+        assert_eq!(
+            batches,
+            vec![
+                DrawBatch::Quads { start: 0, count: 1 },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 0,
+                    count: 2,
+                },
+                DrawBatch::Poly {
+                    page: 1,
+                    start: 2,
+                    count: 1,
+                },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 3,
+                    count: 1,
+                },
+                DrawBatch::Sprites { start: 0, count: 1 },
+            ]
+        );
     }
 }
