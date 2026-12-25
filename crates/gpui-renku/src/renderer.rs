@@ -6,7 +6,7 @@
 //! and `MonochromeSprite`s (antialiased text glyphs from `RenkuAtlas`)
 //! directly on the GPU via Reverse Venus or Lavapipe.
 
-use crate::atlas::{ATLAS_DIM, RenkuAtlas};
+use crate::atlas::{ATLAS_DIM, DirtyRect, RenkuAtlas};
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
 use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
@@ -563,6 +563,78 @@ fn sp_f32(v: gpui::ScaledPixels) -> f32 {
 
 fn clamp_render_dim(dim: u32) -> u32 {
     dim.clamp(1, MAX_RENDER_DIM)
+}
+
+struct AtlasSubrectUpload {
+    rect: DirtyRect,
+    bytes_per_row: u32,
+}
+
+/// Packs only the `rect` pixel sub-rectangle from a full `ATLAS_DIM × ATLAS_DIM`
+/// CPU atlas into `dst` with 16-byte-aligned row pitch, returning the packed
+/// `bytes_per_row` for `vkCmdCopyBufferToImage`. Zero heap allocations.
+fn pack_atlas_subrect_into(
+    src_atlas: &[u8],
+    bpp: u32,
+    rect: DirtyRect,
+    dst: &mut [u8],
+) -> Option<u32> {
+    if bpp == 0
+        || rect.width == 0
+        || rect.height == 0
+        || rect.x.checked_add(rect.width)? > ATLAS_DIM
+        || rect.y.checked_add(rect.height)? > ATLAS_DIM
+    {
+        return None;
+    }
+    let atlas_stride = (ATLAS_DIM as usize).checked_mul(bpp as usize)?;
+    let full_bytes = atlas_stride.checked_mul(ATLAS_DIM as usize)?;
+    if src_atlas.len() < full_bytes {
+        return None;
+    }
+    let row_bytes_u32 = rect.width.checked_mul(bpp)?;
+    let dst_pitch_u32 = align_up(row_bytes_u32, 16);
+    let dst_pitch = dst_pitch_u32 as usize;
+    let total_dst = dst_pitch.checked_mul(rect.height as usize)?;
+    if dst.len() < total_dst {
+        return None;
+    }
+
+    if rect.x == 0 && rect.width == ATLAS_DIM && dst_pitch == atlas_stride {
+        let start = (rect.y as usize) * atlas_stride;
+        dst[..total_dst].copy_from_slice(&src_atlas[start..start + total_dst]);
+    } else {
+        let row_bytes = row_bytes_u32 as usize;
+        let x_off = (rect.x as usize) * (bpp as usize);
+        for row in 0..rect.height as usize {
+            let src_start = ((rect.y as usize) + row) * atlas_stride + x_off;
+            let dst_start = row * dst_pitch;
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src_atlas[src_start..src_start + row_bytes]);
+        }
+    }
+    Some(dst_pitch_u32)
+}
+
+fn stage_atlas_subrect(
+    context: &gpu::Context,
+    buf: gpu::Buffer,
+    capacity_bytes: usize,
+    src_atlas: &[u8],
+    bpp: u32,
+    rect: DirtyRect,
+) -> Option<AtlasSubrectUpload> {
+    let dst_ptr = buf.data();
+    assert!(!dst_ptr.is_null(), "Blade shared GPU buffer pointer is null");
+    // SAFETY: `buf` is a live `Memory::Shared` staging buffer of `capacity_bytes`
+    // bytes exclusively owned by `RenkuBladeRenderer` while no transfer is in flight.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, capacity_bytes) };
+    let bytes_per_row = pack_atlas_subrect_into(src_atlas, bpp, rect, dst)?;
+    context.sync_buffer(buf);
+    Some(AtlasSubrectUpload {
+        rect,
+        bytes_per_row,
+    })
 }
 
 /// Bounds-checked write into a Blade `Memory::Shared` GPU buffer.
@@ -1282,18 +1354,18 @@ impl RenkuBladeRenderer {
             );
         }
 
-        let mut upload_atlas = false;
+        let mut upload_atlas: Option<AtlasSubrectUpload> = None;
         let mono_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize);
-        atlas.upload_if_dirty(|pixels| {
-            write_shared_buffer(&self.context, self.atlas_staging, mono_cap, pixels);
-            upload_atlas = true;
+        atlas.upload_dirty_region(|rect, pixels| {
+            upload_atlas =
+                stage_atlas_subrect(&self.context, self.atlas_staging, mono_cap, pixels, 1, rect);
         });
 
-        let mut upload_poly = false;
+        let mut upload_poly: Option<AtlasSubrectUpload> = None;
         let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
-        atlas.upload_polychrome_if_dirty(|pixels| {
-            write_shared_buffer(&self.context, self.poly_staging, poly_cap, pixels);
-            upload_poly = true;
+        atlas.upload_polychrome_dirty_region(|rect, pixels| {
+            upload_poly =
+                stage_atlas_subrect(&self.context, self.poly_staging, poly_cap, pixels, 4, rect);
         });
 
         self.encoder.start();
@@ -1303,38 +1375,38 @@ impl RenkuBladeRenderer {
             self.encoder.init_texture(self.poly_texture);
             self.atlas_initialized = true;
         }
-        if upload_atlas {
+        if let Some(up) = upload_atlas {
             let mut transfer = self.encoder.transfer("gpui-atlas-upload");
             transfer.copy_buffer_to_texture(
                 self.atlas_staging.at(0),
-                ATLAS_DIM,
+                up.bytes_per_row,
                 gpu::TexturePiece {
                     texture: self.atlas_texture,
                     mip_level: 0,
                     array_layer: 0,
-                    origin: [0, 0, 0],
+                    origin: [up.rect.x, up.rect.y, 0],
                 },
                 gpu::Extent {
-                    width: ATLAS_DIM,
-                    height: ATLAS_DIM,
+                    width: up.rect.width,
+                    height: up.rect.height,
                     depth: 1,
                 },
             );
         }
-        if upload_poly {
+        if let Some(up) = upload_poly {
             let mut transfer = self.encoder.transfer("gpui-poly-upload");
             transfer.copy_buffer_to_texture(
                 self.poly_staging.at(0),
-                ATLAS_DIM * 4,
+                up.bytes_per_row,
                 gpu::TexturePiece {
                     texture: self.poly_texture,
                     mip_level: 0,
                     array_layer: 0,
-                    origin: [0, 0, 0],
+                    origin: [up.rect.x, up.rect.y, 0],
                 },
                 gpu::Extent {
-                    width: ATLAS_DIM,
-                    height: ATLAS_DIM,
+                    width: up.rect.width,
+                    height: up.rect.height,
                     depth: 1,
                 },
             );
@@ -1661,5 +1733,86 @@ mod tests {
         assert_eq!(gpu.bounds, [5.0, 9.0, 16.0, 16.0]);
         assert_eq!(gpu.uv_bounds, [10.0, 20.0, 16.0, 16.0]);
         assert_eq!(gpu.color_rgba, [1.0, 1.0, 1.0, 0.75]);
+    }
+
+    #[test]
+    fn pack_atlas_subrect_packs_only_dirty_rows_with_aligned_pitch() {
+        let bpp = 4u32;
+        let mut full = vec![0u8; (ATLAS_DIM * ATLAS_DIM * bpp) as usize];
+        // Write a 3x2 distinctive sub-rect at (5, 7)
+        let rect = crate::atlas::DirtyRect {
+            x: 5,
+            y: 7,
+            width: 3,
+            height: 2,
+        };
+        for row in 0..rect.height {
+            for col in 0..rect.width {
+                let off = (((rect.y + row) * ATLAS_DIM + (rect.x + col)) * bpp) as usize;
+                full[off] = (row as u8) * 10 + (col as u8) + 1;
+                full[off + 1] = 0xAA;
+                full[off + 2] = 0xBB;
+                full[off + 3] = 0xFF;
+            }
+        }
+        let mut dst = vec![0u8; 256];
+        let pitch = pack_atlas_subrect_into(&full, bpp, rect, &mut dst)
+            .expect("sub-rect packing must succeed");
+        // 3 * 4 = 12 bytes -> 16-byte aligned pitch
+        assert_eq!(pitch, 16);
+        assert_eq!(&dst[0..4], &[1, 0xAA, 0xBB, 0xFF]);
+        assert_eq!(&dst[4..8], &[2, 0xAA, 0xBB, 0xFF]);
+        assert_eq!(&dst[8..12], &[3, 0xAA, 0xBB, 0xFF]);
+        assert_eq!(&dst[16..20], &[11, 0xAA, 0xBB, 0xFF]);
+        assert_eq!(&dst[24..28], &[13, 0xAA, 0xBB, 0xFF]);
+
+        // Monochrome R8 (bpp = 1) full-width band fast path + edge-case rejections
+        let mut mono = vec![0u8; (ATLAS_DIM * ATLAS_DIM) as usize];
+        let band = crate::atlas::DirtyRect {
+            x: 0,
+            y: 10,
+            width: ATLAS_DIM,
+            height: 2,
+        };
+        mono[(10 * ATLAS_DIM + 42) as usize] = 0x77;
+        mono[(11 * ATLAS_DIM + 2047) as usize] = 0x99;
+        let mut mono_dst = vec![0u8; (ATLAS_DIM * 2) as usize];
+        let mono_pitch =
+            pack_atlas_subrect_into(&mono, 1, band, &mut mono_dst).expect("band pack succeeds");
+        assert_eq!(mono_pitch, ATLAS_DIM);
+        assert_eq!(mono_dst[42], 0x77);
+        assert_eq!(mono_dst[(ATLAS_DIM + 2047) as usize], 0x99);
+
+        // Reject out-of-bounds, zero-width, and undersized destination cleanly
+        assert_eq!(
+            pack_atlas_subrect_into(
+                &mono,
+                1,
+                crate::atlas::DirtyRect {
+                    x: ATLAS_DIM - 4,
+                    y: 0,
+                    width: 8,
+                    height: 1,
+                },
+                &mut mono_dst,
+            ),
+            None
+        );
+        assert_eq!(
+            pack_atlas_subrect_into(
+                &mono,
+                1,
+                crate::atlas::DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 4,
+                },
+                &mut mono_dst,
+            ),
+            None
+        );
+        let mut tiny_dst = vec![0u8; 8];
+        assert_eq!(pack_atlas_subrect_into(&full, 4, rect, &mut tiny_dst), None);
     }
 }

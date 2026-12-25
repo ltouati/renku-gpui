@@ -14,6 +14,61 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub const ATLAS_DIM: u32 = 2048;
 const TILE_PAD: u32 = 1;
 
+/// Axis-aligned dirty pixel sub-rectangle inside a `2048×2048` atlas texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    pub const fn full() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: ATLAS_DIM,
+            height: ATLAS_DIM,
+        }
+    }
+
+    pub fn clamped(x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        if x >= ATLAS_DIM || y >= ATLAS_DIM || width == 0 || height == 0 {
+            return None;
+        }
+        let w = width.min(ATLAS_DIM - x);
+        let h = height.min(ATLAS_DIM - y);
+        Some(Self {
+            x,
+            y,
+            width: w,
+            height: h,
+        })
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width))
+            .min(ATLAS_DIM);
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height))
+            .min(ATLAS_DIM);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+}
+
 struct AtlasStorage {
     tiles: HashMap<AtlasKey, AtlasTile>,
     free_rects: Vec<(u32, u32, u32, u32)>,
@@ -22,7 +77,7 @@ struct AtlasStorage {
     cursor_x: u32,
     cursor_y: u32,
     shelf_h: u32,
-    dirty: bool,
+    dirty_rect: Option<DirtyRect>,
 }
 
 impl AtlasStorage {
@@ -35,8 +90,15 @@ impl AtlasStorage {
             cursor_x: TILE_PAD,
             cursor_y: TILE_PAD,
             shelf_h: 0,
-            dirty: true,
+            dirty_rect: Some(DirtyRect::full()),
         }
+    }
+
+    fn mark_dirty(&mut self, rect: DirtyRect) {
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some(existing) => existing.union(rect),
+            None => rect,
+        });
     }
 
     fn reclaim_tail(&mut self) {
@@ -114,17 +176,62 @@ impl AtlasStorage {
     }
 
     fn blit(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
-        let row_bytes = (w * self.bpp) as usize;
-        let atlas_stride = (ATLAS_DIM * self.bpp) as usize;
+        if w == 0 || h == 0 || x >= ATLAS_DIM || y >= ATLAS_DIM {
+            return;
+        }
+        let bpp = self.bpp as usize;
+        let row_bytes = (w as usize) * bpp;
+        let atlas_stride = (ATLAS_DIM as usize) * bpp;
+        let gx0 = x.saturating_sub(TILE_PAD);
+        let gy0 = y.saturating_sub(TILE_PAD);
+        let gx1 = x.saturating_add(w).saturating_add(TILE_PAD).min(ATLAS_DIM);
+        let gy1 = y.saturating_add(h).saturating_add(TILE_PAD).min(ATLAS_DIM);
+        let gutter_row_len = ((gx1 - gx0) as usize) * bpp;
+
+        // Clear 1px top padding gutter so reused reclaimed shelves never bleed under Linear filtering.
+        if y > gy0 {
+            let top_off = (gy0 as usize) * atlas_stride + (gx0 as usize) * bpp;
+            if top_off + gutter_row_len <= self.pixels.len() {
+                self.pixels[top_off..top_off + gutter_row_len].fill(0);
+            }
+        }
+
+        let pad_left = x > gx0;
+        let pad_right = x + w < ATLAS_DIM;
         for row in 0..h {
-            let dst_off = ((y + row) as usize) * atlas_stride + (x * self.bpp) as usize;
+            let row_y = y + row;
+            if row_y >= ATLAS_DIM {
+                break;
+            }
+            let dst_off = (row_y as usize) * atlas_stride + (x as usize) * bpp;
+            if pad_left {
+                let left_off = dst_off - bpp;
+                self.pixels[left_off..left_off + bpp].fill(0);
+            }
             let src_off = (row as usize) * row_bytes;
             let len = row_bytes.min(src.len().saturating_sub(src_off));
             if len > 0 && dst_off + len <= self.pixels.len() {
                 self.pixels[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
             }
+            if pad_right {
+                let pad_off = dst_off + row_bytes;
+                if pad_off + bpp <= self.pixels.len() {
+                    self.pixels[pad_off..pad_off + bpp].fill(0);
+                }
+            }
         }
-        self.dirty = true;
+
+        // Clear 1px bottom padding gutter (including corners).
+        if y + h < ATLAS_DIM {
+            let bot_off = ((y + h) as usize) * atlas_stride + (gx0 as usize) * bpp;
+            if gutter_row_len > 0 && bot_off + gutter_row_len <= self.pixels.len() {
+                self.pixels[bot_off..bot_off + gutter_row_len].fill(0);
+            }
+        }
+
+        if let Some(rect) = DirtyRect::clamped(gx0, gy0, gx1 - gx0, gy1 - gy0) {
+            self.mark_dirty(rect);
+        }
     }
 }
 
@@ -151,22 +258,32 @@ impl RenkuAtlas {
         }
     }
 
+    /// If the monochrome glyph atlas was modified, invokes `upload` with the
+    /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM` R8 buffer.
+    pub fn upload_dirty_region<F: FnOnce(DirtyRect, &[u8])>(&self, upload: F) {
+        let mut st = self.mono.lock();
+        if let Some(rect) = st.dirty_rect.take() {
+            upload(rect, &st.pixels);
+        }
+    }
+
+    /// If the polychrome icon/image atlas was modified, invokes `upload` with the
+    /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM × 4` BGRA buffer.
+    pub fn upload_polychrome_dirty_region<F: FnOnce(DirtyRect, &[u8])>(&self, upload: F) {
+        let mut st = self.poly.lock();
+        if let Some(rect) = st.dirty_rect.take() {
+            upload(rect, &st.pixels);
+        }
+    }
+
     /// If the monochrome glyph atlas was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM` R8 bytes.
     pub fn upload_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
-        let mut st = self.mono.lock();
-        if st.dirty {
-            upload(&st.pixels);
-            st.dirty = false;
-        }
+        self.upload_dirty_region(|_, pixels| upload(pixels));
     }
 
     /// If the polychrome icon/image atlas was modified, invokes `upload` with `ATLAS_DIM × ATLAS_DIM × 4` BGRA bytes.
     pub fn upload_polychrome_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
-        let mut st = self.poly.lock();
-        if st.dirty {
-            upload(&st.pixels);
-            st.dirty = false;
-        }
+        self.upload_polychrome_dirty_region(|_, pixels| upload(pixels));
     }
 }
 
@@ -512,5 +629,223 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(icon_still_live.bounds.size.width.0, 24);
+    }
+
+    #[test]
+    fn dirty_subrect_tracks_exact_modified_region_and_resets_after_upload() {
+        let atlas = RenkuAtlas::new();
+
+        // Initial upload covers full atlas so GPU texture starts zero-initialized
+        let mut init_rect = None;
+        atlas.upload_polychrome_dirty_region(|rect, _pixels| {
+            init_rect = Some(rect);
+        });
+        assert_eq!(
+            init_rect,
+            Some(DirtyRect {
+                x: 0,
+                y: 0,
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+            })
+        );
+
+        // Clean atlas performs zero uploads
+        let mut clean_calls = 0usize;
+        atlas.upload_polychrome_dirty_region(|_, _| clean_calls += 1);
+        assert_eq!(clean_calls, 0);
+
+        // Insert a single 24x24 icon -> dirty sub-rect must be tiny (not full 2048x2048!)
+        let icon_key = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(7),
+            frame_index: 0,
+        });
+        let tile = atlas
+            .get_or_insert_with(icon_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![0xab; 24 * 24 * 4]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let tx = tile.bounds.origin.x.0 as u32;
+        let ty = tile.bounds.origin.y.0 as u32;
+
+        let mut icon_rect = None;
+        atlas.upload_polychrome_dirty_region(|rect, _pixels| {
+            icon_rect = Some(rect);
+        });
+        let icon_rect = icon_rect.expect("dirty sub-rect must be reported");
+        assert_eq!(icon_rect.x, tx.saturating_sub(1));
+        assert_eq!(icon_rect.y, ty.saturating_sub(1));
+        assert!(icon_rect.width >= 24 && icon_rect.width <= 26);
+        assert!(icon_rect.height >= 24 && icon_rect.height <= 26);
+
+        // Subsequent insert of two glyphs coalesces into one tight bounding rect
+        let mut mono_init = None;
+        atlas.upload_dirty_region(|r, _| mono_init = Some(r));
+        assert!(mono_init.is_some());
+
+        let make_glyph = |g: u32| {
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(g),
+                font_size: px(14.0),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            })
+        };
+        let g1 = atlas
+            .get_or_insert_with(make_glyph(1), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(8),
+                        height: DevicePixels(12),
+                    },
+                    Cow::Owned(vec![0xff; 96]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let g2 = atlas
+            .get_or_insert_with(make_glyph(2), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(10),
+                        height: DevicePixels(14),
+                    },
+                    Cow::Owned(vec![0xee; 140]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+
+        let mut glyph_rect = None;
+        atlas.upload_dirty_region(|r, _| glyph_rect = Some(r));
+        let glyph_rect = glyph_rect.expect("coalesced glyph dirty rect");
+        assert_eq!(
+            glyph_rect.x,
+            (g1.bounds.origin.x.0 as u32).saturating_sub(1)
+        );
+        assert_eq!(
+            glyph_rect.y,
+            (g1.bounds.origin.y.0 as u32).saturating_sub(1)
+        );
+        let expected_right = (g2.bounds.origin.x.0 as u32) + 10;
+        assert!(glyph_rect.x + glyph_rect.width >= expected_right);
+        assert!(glyph_rect.width < 64 && glyph_rect.height < 32);
+
+        // Clean again after upload
+        let mut again = 0usize;
+        atlas.upload_dirty_region(|_, _| again += 1);
+        assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn reused_reclaimed_tile_clears_all_four_padding_gutters() {
+        let atlas = RenkuAtlas::new();
+        atlas.upload_polychrome_dirty_region(|_, _| {});
+
+        // Fill a large 128x128 non-zero tile, then remove it so shelf space is reclaimed.
+        let big = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(100),
+            frame_index: 0,
+        });
+        atlas
+            .get_or_insert_with(big.clone(), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(128),
+                        height: DevicePixels(128),
+                    },
+                    Cow::Owned(vec![0xff; 128 * 128 * 4]),
+                )))
+            })
+            .unwrap();
+        atlas.remove(&big);
+        atlas.upload_polychrome_dirty_region(|_, _| {});
+
+        // Place a small 20x20 tile, then a wider 60x20 tile on the next shelf (row 22).
+        // Row 21 at x=22..60 still held 0xff from `big` before 4-sided gutter clearing!
+        let small = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(101),
+            frame_index: 0,
+        });
+        let wide_below = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(102),
+            frame_index: 0,
+        });
+        atlas
+            .get_or_insert_with(small, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(20),
+                        height: DevicePixels(20),
+                    },
+                    Cow::Owned(vec![0x11; 20 * 20 * 4]),
+                )))
+            })
+            .unwrap();
+        // Force wrap to next shelf by inserting a tile too wide to fit next to `small`?
+        // Easier: place a 2020px-wide tile or fill next shelf; here 2026px doesn't fit next to 20px.
+        let tile = atlas
+            .get_or_insert_with(wide_below, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(2030),
+                        height: DevicePixels(20),
+                    },
+                    Cow::Owned(vec![0x22; 2030 * 20 * 4]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let tx = tile.bounds.origin.x.0 as u32;
+        let ty = tile.bounds.origin.y.0 as u32;
+        assert!(ty >= 22);
+
+        let mut verified = false;
+        atlas.upload_polychrome_dirty_region(|rect, pixels| {
+            // Dirty rect must include top gutter row (ty - 1) and bottom gutter row (ty + 20)
+            assert!(rect.y < ty);
+            assert!(rect.y + rect.height >= ty + 21);
+            let stride = (ATLAS_DIM * 4) as usize;
+            // Sample top gutter at x = 50 (previously 0xff from `big`!)
+            let top_gutter_off = ((ty - 1) as usize) * stride + 50 * 4;
+            assert_eq!(&pixels[top_gutter_off..top_gutter_off + 4], &[0, 0, 0, 0]);
+            // Sample bottom gutter at x = 50
+            let bot_gutter_off = ((ty + 20) as usize) * stride + 50 * 4;
+            assert_eq!(&pixels[bot_gutter_off..bot_gutter_off + 4], &[0, 0, 0, 0]);
+            // Sample left gutter at (tx - 1, ty)
+            let left_gutter_off = (ty as usize) * stride + ((tx - 1) as usize) * 4;
+            assert_eq!(&pixels[left_gutter_off..left_gutter_off + 4], &[0, 0, 0, 0]);
+            verified = true;
+        });
+        assert!(verified);
+
+        // Overflow safety on DirtyRect::union with extreme coordinates
+        let u = DirtyRect {
+            x: u32::MAX,
+            y: u32::MAX,
+            width: 100,
+            height: 100,
+        }
+        .union(DirtyRect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        });
+        assert_eq!(u.x, 10);
+        assert_eq!(u.y, 20);
+        assert_eq!(u.x + u.width, ATLAS_DIM);
+        assert_eq!(u.y + u.height, ATLAS_DIM);
     }
 }
