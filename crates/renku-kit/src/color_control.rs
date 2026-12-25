@@ -4,7 +4,8 @@
 //! Authentic Haiku `BColorControl` (32-bit RGB ramp picker with live preview
 //! swatch, R/G/B ramp bars with selectors, and numeric R/G/B fields).
 
-use crate::theme::{ControlState, HaikuTheme, tint_color};
+use crate::frame::recessed_outer_frame;
+use crate::theme::{ControlState, HaikuTheme};
 use gpui::{Div, ParentElement, Styled, div, px, rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,16 +51,6 @@ pub fn renku_color_control(
     ctrl_state: ControlState,
 ) -> Div {
     let m = theme.metrics();
-    let recess_tl = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 0.62)
-    } else {
-        theme.panel_bg
-    };
     let frame_col = if ctrl_state.enabled { 0x818181 } else { 0xb7b7b7 };
     let swatch_col = state.to_rgb_u32();
 
@@ -67,23 +58,15 @@ pub fn renku_color_control(
         .w(px(56.0))
         .h(px(64.0))
         .flex_shrink_0()
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(recess_tl))
-        .child(
+        .child(recessed_outer_frame(
+            theme,
+            ctrl_state.enabled,
             div()
                 .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(recess_br))
-                .child(
-                    div()
-                        .size_full()
-                        .border_1()
-                        .border_color(rgb(frame_col))
-                        .bg(rgb(swatch_col)),
-                ),
-        );
+                .border_1()
+                .border_color(rgb(frame_col))
+                .bg(rgb(swatch_col)),
+        ));
 
     let ramp_w = 192.0f32;
     let steps = 32usize;

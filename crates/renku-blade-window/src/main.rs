@@ -305,10 +305,10 @@ fn parse_headless_frames() -> Option<u32> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--headless-frames" {
-            if let Some(val) = args.next() {
-                if let Ok(n) = val.parse::<u32>() {
-                    return Some(n.max(1));
-                }
+            if let Some(val) = args.next()
+                && let Ok(n) = val.parse::<u32>()
+            {
+                return Some(n.max(1));
             }
             return Some(10);
         }

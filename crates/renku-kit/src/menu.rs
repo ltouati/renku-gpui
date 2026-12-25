@@ -6,7 +6,7 @@
 //! `DrawMenuItemBackground`.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
 use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -118,16 +118,6 @@ where
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let m = theme.metrics();
-    let recess_tl = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if ctrl_state.enabled {
-        tint_color(theme.panel_bg, 0.60)
-    } else {
-        theme.panel_bg
-    };
     let (frame_tl, frame_br) = if !ctrl_state.enabled {
         (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
     } else if ctrl_state.focused {
@@ -292,17 +282,7 @@ where
     let button_box = div()
         .w(px(min_width_px))
         .h(px(field_h))
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(recess_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(recess_br))
-                .child(inner_box),
-        );
+        .child(recessed_outer_frame(theme, ctrl_state.enabled, inner_box));
 
     let mut col = div().flex().flex_col().gap(px(2.0)).child(button_box);
     if state.open {

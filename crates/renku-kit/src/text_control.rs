@@ -202,7 +202,7 @@ pub fn renku_text_control_with_state(
                 div()
                     .whitespace_nowrap()
                     .text_size(px(font_size))
-                    .text_color(rgb(theme.doc_text))
+                    .text_color(rgb(fg_col))
                     .child(before.to_string()),
             )
             .child(
@@ -217,7 +217,7 @@ pub fn renku_text_control_with_state(
                     div()
                         .whitespace_nowrap()
                         .text_size(px(font_size))
-                        .text_color(rgb(theme.doc_text))
+                        .text_color(rgb(fg_col))
                         .child(after.to_string()),
                 )
             })

@@ -4,8 +4,10 @@
 //! Core Haiku Interface Kit controls (`BSeparatorView`, `BBox`, `BCheckBox`,
 //! `BRadioButton`, `BSlider`, keycap, and metadata badge) styled with `HaikuControlLook`.
 
-use crate::aa::{AaCanvas, cached_aa_image};
-use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::aa::{AaCanvas, aa_cache_key, cached_aa_image};
+use crate::frame::{
+    FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
+};
 use crate::theme::{
     B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
 };
@@ -257,7 +259,7 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
 
 /// Pure-Rust 4×4 supersampled antialiased diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
 fn renku_checkmark_x(color: u32) -> Div {
-    let key = 0x4348_4b58_0000_0000u64 | (color as u64);
+    let key = aa_cache_key(0x4348_4b58, &color);
     let sprite = cached_aa_image(key, || {
         let mut c = AaCanvas::new(16, 16, 0x000000, 0);
         c.stroke_line(4.2, 4.2, 11.8, 11.8, 2.55, color);
@@ -297,16 +299,6 @@ where
     let m = theme.metrics();
     let label_str: String = label.into();
     let box_sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
-    let recess_tl = if state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.60)
-    } else {
-        theme.panel_bg
-    };
     let (box_top, box_bot) = if state.enabled {
         (tint_color(theme.panel_bg, 0.15), tint_color(theme.panel_bg, 0.0))
     } else {
@@ -316,19 +308,12 @@ where
         &[(box_top, 0.0), (box_bot, 255.0)],
         (box_sz as usize).saturating_sub(4).max(4),
     ));
-    let box_border_tl = if !state.enabled {
-        0xb7b7b7
+    let box_border = if !state.enabled {
+        FrameColors::uniform(0xb7b7b7)
     } else if state.focused {
-        theme.navigation_base
+        FrameColors::uniform(theme.navigation_base)
     } else {
-        0x818181
-    };
-    let box_border_br = if !state.enabled {
-        0xb7b7b7
-    } else if state.focused {
-        theme.navigation_base
-    } else {
-        0x858585
+        FrameColors::new(0x818181, 0x858585)
     };
     let mark_col = if state.enabled {
         theme.control_mark
@@ -341,66 +326,26 @@ where
         tint_color(theme.panel_bg, 1.38)
     };
 
-    let mut interior = div()
+    let mut center_slot = div()
         .size_full()
         .relative()
-        .child(box_grad)
-        .child(
-            div()
-                .size_full()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center(),
-        );
+        .flex()
+        .items_center()
+        .justify_center();
     if checked {
-        interior = div()
-            .size_full()
-            .relative()
-            .child(haiku_gradient_layer(haiku_vertical_gradient(
-                &[(box_top, 0.0), (box_bot, 255.0)],
-                (box_sz as usize).saturating_sub(4).max(4),
-            )))
-            .child(
-                div()
-                    .size_full()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(renku_checkmark_x(mark_col)),
-            );
+        center_slot = center_slot.child(renku_checkmark_x(mark_col));
     }
+    let interior = div().size_full().relative().child(box_grad).child(center_slot);
 
     let box_div = div()
         .w(px(box_sz))
         .h(px(box_sz))
         .flex_shrink_0()
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(recess_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(recess_br))
-                .child(
-                    div()
-                        .size_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(box_border_tl))
-                        .child(
-                            div()
-                                .size_full()
-                                .border_b_1()
-                                .border_r_1()
-                                .border_color(rgb(box_border_br))
-                                .child(interior),
-                        ),
-                ),
-        );
+        .child(recessed_outer_frame(
+            theme,
+            state.enabled,
+            bevel_frame(box_border, interior),
+        ));
 
     let mut row = div().flex().flex_row().items_center().child(box_div);
     if state.enabled {
@@ -474,13 +419,18 @@ where
         tint_color(theme.panel_bg, 1.38)
     };
 
-    let key = 0x5241_4449_0000_0000u64
-        ^ ((sz_u32 as u64) << 28)
-        ^ ((selected as u64) << 27)
-        ^ ((state.enabled as u64) << 26)
-        ^ ((state.focused as u64) << 25)
-        ^ (theme.panel_bg as u64)
-        ^ ((dot_col as u64) << 8);
+    let key = aa_cache_key(
+        0x5241_4449,
+        &(
+            sz_u32,
+            selected,
+            state.enabled,
+            state.focused,
+            theme.panel_bg,
+            theme.navigation_base,
+            dot_col,
+        ),
+    );
     let panel_bg = theme.panel_bg;
     let enabled = state.enabled;
     let sprite = cached_aa_image(key, move || {
@@ -613,24 +563,30 @@ pub fn renku_slider_full(
         let fill_top = tint_color(fc_eff, if state.enabled { 1.10 } else { 1.05 });
         let fill_bot = tint_color(fc_eff, if state.enabled { 0.80 } else { 0.90 });
         let fill_grad = haiku_vertical_gradient(&[(fill_top, 0.0), (fill_bot, 255.0)], 2);
+        let fill_r0 = fill_grad.first().copied().unwrap_or(fill_top);
+        let fill_r1 = fill_grad.get(1).copied().unwrap_or(fill_bot);
         (
             [
                 bar_rows[0],
                 tint_color(fc_eff, if state.enabled { 1.50 } else { 1.25 }),
-                fill_grad[0],
-                fill_grad[1],
+                fill_r0,
+                fill_r1,
                 tint_color(fc_eff, if state.enabled { 1.40 } else { 1.20 }),
                 bar_rows[5],
             ],
             split_x,
         )
     });
-    let bar_key = 0x534c_4944_0000_0000u64
-        ^ ((bar_w_u32 as u64) << 24)
-        ^ ((state.enabled as u64) << 23)
-        ^ ((fill_color.unwrap_or(0) as u64) << 4)
-        ^ ((fill_spec.map(|(_, fx)| fx as u64).unwrap_or(0)) << 16)
-        ^ (theme.panel_bg as u64);
+    let bar_key = aa_cache_key(
+        0x534c_4944,
+        &(
+            bar_w_u32,
+            state.enabled,
+            fill_color,
+            fill_spec.map(|(_, fx)| fx as u32),
+            theme.panel_bg,
+        ),
+    );
     let panel_bg = theme.panel_bg;
     let bar_sprite = cached_aa_image(bar_key, move || {
         let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
@@ -803,7 +759,7 @@ pub fn renku_arrow(direction: ArrowDirection, color: u32) -> Div {
         ArrowDirection::Up | ArrowDirection::Down => (9u32, 5u32),
         ArrowDirection::Left | ArrowDirection::Right => (5u32, 9u32),
     };
-    let key = 0x4152_5257_0000_0000u64 | (dir_id << 24) | (color as u64);
+    let key = aa_cache_key(0x4152_5257, &(dir_id, color));
     let sprite = cached_aa_image(key, move || {
         let mut c = AaCanvas::new(w, h, 0x000000, 0);
         match direction {

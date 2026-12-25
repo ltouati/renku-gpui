@@ -13,6 +13,12 @@ pub struct RenkuDispatcher {
     main_queue: Arc<Mutex<VecDeque<RunnableVariant>>>,
 }
 
+impl Default for RenkuDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RenkuDispatcher {
     pub fn new() -> Self {
         Self {

@@ -36,10 +36,22 @@ impl TextViewState {
         }
     }
 
+    fn ensure_valid_cursor(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+        } else if self.cursor_line >= self.lines.len() {
+            self.cursor_line = self.lines.len() - 1;
+            self.cursor_col = self.lines[self.cursor_line].chars().count();
+        }
+    }
+
     pub fn insert_newline(&mut self) {
         if !self.editable {
             return;
         }
+        self.ensure_valid_cursor();
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = line
             .char_indices()
@@ -59,6 +71,7 @@ impl TextViewState {
         if !self.editable {
             return;
         }
+        self.ensure_valid_cursor();
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = line
             .char_indices()
@@ -95,8 +108,10 @@ pub fn renku_text_view(
         0x707070
     };
 
-    let start = state.scroll.offset;
-    let end = (start + state.scroll.visible_items).min(state.lines.len());
+    let start = state.scroll.offset.min(state.lines.len());
+    let end = start
+        .saturating_add(state.scroll.visible_items)
+        .min(state.lines.len());
     let mut content = div()
         .size_full()
         .p(px(6.0))
@@ -104,7 +119,7 @@ pub fn renku_text_view(
         .flex()
         .flex_col();
 
-    for idx in start..end {
+    for line in &state.lines[start..end] {
         content = content.child(
             div()
                 .w_full()
@@ -113,7 +128,7 @@ pub fn renku_text_view(
                 .text_color(rgb(fg))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .child(state.lines[idx].clone()),
+                .child(line.clone()),
         );
     }
 
@@ -145,5 +160,15 @@ mod tests {
         tv.insert_newline();
         tv.insert_str("Line 3");
         assert_eq!(tv.text(), "Hello\nRenkuOS!\nLine 3");
+    }
+
+    #[test]
+    fn text_view_handles_empty_lines_or_stale_cursor_without_panicking() {
+        let mut tv = TextViewState::new("Hello", 4);
+        tv.lines.clear();
+        tv.cursor_line = 99;
+        tv.insert_str("Safe");
+        tv.insert_newline();
+        assert_eq!(tv.text(), "Safe\n");
     }
 }

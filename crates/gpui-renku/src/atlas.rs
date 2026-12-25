@@ -77,6 +77,12 @@ pub struct RenkuAtlas {
     glyphs_invalidated: AtomicBool,
 }
 
+impl Default for RenkuAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RenkuAtlas {
     pub fn new() -> Self {
         Self {
@@ -119,7 +125,7 @@ impl PlatformAtlas for RenkuAtlas {
         };
         let mut st = storage_lock.lock();
         if let Some(tile) = st.tiles.get(&key) {
-            return Ok(Some(tile.clone()));
+            return Ok(Some(*tile));
         }
         let Some((size, bytes)) = build()? else {
             return Ok(None);
@@ -146,7 +152,7 @@ impl PlatformAtlas for RenkuAtlas {
                 size,
             },
         };
-        st.tiles.insert(key, tile.clone());
+        st.tiles.insert(key, tile);
         Ok(Some(tile))
     }
 

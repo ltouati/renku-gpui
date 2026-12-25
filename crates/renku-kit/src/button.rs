@@ -6,7 +6,9 @@
 //! disabled states.
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
+use crate::frame::{
+    FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
+};
 use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, tint_color};
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
@@ -80,16 +82,6 @@ where
         fg = tint_color(theme.panel_bg, 1.38);
     }
 
-    let recess_tl = if state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.60)
-    } else {
-        theme.panel_bg
-    };
     let (frame_tl, frame_br) = if !state.enabled {
         (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
     } else if state.focused {
@@ -109,13 +101,7 @@ where
     } else {
         0xf8f8f8
     };
-    let bevel_bottom = if !state.enabled {
-        0xdedede
-    } else if state.pressed {
-        0xc6c6c6
-    } else {
-        0xc6c6c6
-    };
+    let bevel_bottom = if !state.enabled { 0xdedede } else { 0xc6c6c6 };
 
     let (t0, t1, t2, t3) = if !state.enabled {
         (0.80, 0.875, 0.95, 1.005)
@@ -261,17 +247,7 @@ where
         div()
             .h(px(h))
             .min_w(px(min_w))
-            .border_t_1()
-            .border_l_1()
-            .border_color(rgb(recess_tl))
-            .child(
-                div()
-                    .size_full()
-                    .border_b_1()
-                    .border_r_1()
-                    .border_color(rgb(recess_br))
-                    .child(inner_btn),
-            )
+            .child(recessed_outer_frame(theme, state.enabled, inner_btn))
     }
 }
 
@@ -290,62 +266,44 @@ where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let base = theme.control_bg;
-    let recess_tl = if state.enabled {
-        tint_color(theme.panel_bg, 1.074)
-    } else {
-        theme.panel_bg
-    };
-    let recess_br = if state.enabled {
-        tint_color(theme.panel_bg, 0.60)
-    } else {
-        theme.panel_bg
-    };
-    let (frame_tl, frame_br) = if !state.enabled {
-        (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
+    let frame_colors = if !state.enabled {
+        FrameColors::new(
+            tint_color(theme.panel_bg, 1.125),
+            tint_color(theme.panel_bg, 1.24),
+        )
     } else if state.pressed {
-        (tint_color(theme.panel_bg, 1.47), tint_color(theme.panel_bg, 1.33))
+        FrameColors::new(
+            tint_color(theme.panel_bg, 1.47),
+            tint_color(theme.panel_bg, 1.33),
+        )
     } else {
-        (tint_color(theme.panel_bg, 1.33), tint_color(theme.panel_bg, 1.47))
+        FrameColors::new(
+            tint_color(theme.panel_bg, 1.33),
+            tint_color(theme.panel_bg, 1.47),
+        )
     };
     let fill = if state.pressed {
         0xc0c0c0
     } else {
         glossy_gradient_color(base, 0.63, 0.76, 0.94, 1.01, 0.4)
     };
-    let mut inner = div()
-        .size_full()
-        .bg(rgb(fill))
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(frame_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(frame_br))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(content),
-        );
+    let mut inner = bevel_frame(
+        frame_colors,
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(content),
+    )
+    .bg(rgb(fill));
     if state.enabled {
         inner = inner.on_mouse_down(MouseButton::Left, on_click);
     }
     div()
         .w(px(width_px))
         .h(px(height_px))
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(recess_tl))
-        .child(
-            div()
-                .size_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(recess_br))
-                .child(inner),
-        )
+        .child(recessed_outer_frame(theme, state.enabled, inner))
 }
 
 /// Authentic Haiku split button with popup arrow matching

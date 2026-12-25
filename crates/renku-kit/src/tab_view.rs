@@ -1,8 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Authentic Haiku `BTabView` (full-width recessed tab frame + flush inactive tabs
-//! + seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
+//! Authentic Haiku `BTabView` (full-width recessed tab frame, flush inactive tabs,
+//! and seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
 //! `DrawActiveTab`, and `DrawInactiveTab`.
 
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};

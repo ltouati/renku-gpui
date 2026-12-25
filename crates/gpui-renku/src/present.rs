@@ -41,6 +41,12 @@ pub struct PresentController {
     active_size: (u32, u32),
 }
 
+impl Default for PresentController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PresentController {
     pub fn new() -> Self {
         Self {

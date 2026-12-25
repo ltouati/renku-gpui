@@ -58,10 +58,14 @@ impl PlatformDisplay for RenkuDisplay {
     }
 }
 
+type ResizeCallback = Box<dyn FnMut(Size<Pixels>, f32)>;
+type HitTestWindowControlCallback = Box<dyn FnMut() -> Option<WindowControlArea>>;
+
+#[derive(Default)]
 pub(crate) struct WindowCallbacks {
     pub request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    pub resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    pub resize: Option<ResizeCallback>,
     pub close: Option<Box<dyn FnOnce()>>,
     pub should_close: Option<Box<dyn FnMut() -> bool>>,
     pub active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -70,26 +74,7 @@ pub(crate) struct WindowCallbacks {
     pub moved: Option<Box<dyn FnMut()>>,
     pub display_changed: Option<Box<dyn FnMut()>>,
     pub appearance_changed: Option<Box<dyn FnMut()>>,
-    pub hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
-}
-
-impl Default for WindowCallbacks {
-    fn default() -> Self {
-        Self {
-            request_frame: None,
-            input: None,
-            resize: None,
-            close: None,
-            should_close: None,
-            active_status_change: None,
-            hover_status_change: None,
-            visibility_change: None,
-            moved: None,
-            display_changed: None,
-            appearance_changed: None,
-            hit_test_window_control: None,
-        }
-    }
+    pub hit_test_window_control: Option<HitTestWindowControlCallback>,
 }
 
 pub struct RenkuWindowState {
@@ -132,7 +117,7 @@ impl RenkuWindow {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .filter(|&s| s >= 1.0 && s <= 4.0)
+            .filter(|s| (1.0..=4.0).contains(s))
             .unwrap_or(1.0);
         let width = (f32::from(params.bounds.size.width) * scale_factor).round().max(1.0) as u32;
         let height = (f32::from(params.bounds.size.height) * scale_factor).round().max(1.0) as u32;
@@ -184,8 +169,12 @@ impl RenkuWindow {
             closed: false,
         };
 
+        // RenkuWindow is main-thread-affine (held inside Rc<RenkuWindow>); Arc
+        // only allows interior sharing with primary_window_state() on the same thread.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let state = Arc::new(Mutex::new(state));
         Ok(Self {
-            state: Arc::new(Mutex::new(state)),
+            state,
             callbacks: Rc::new(RefCell::new(WindowCallbacks::default())),
             display,
         })
@@ -204,10 +193,8 @@ impl RenkuWindow {
             st.renderer.resize(phys_w, phys_h);
             (st.bounds.size, true)
         };
-        if changed {
-            if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
-                cb(logical, clamped);
-            }
+        if changed && let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
+            cb(logical, clamped);
         }
     }
 
@@ -573,10 +560,16 @@ impl PlatformWindow for RenkuWindow {
                 *last_present_path = path;
             }
         } else if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
+            let row_bytes = (w as usize).saturating_mul(4);
             let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
             for y in 0..h as usize {
-                let row = &pixels[y * (stride as usize)..y * (stride as usize) + (w as usize) * 4];
-                for px in row.chunks_exact(4) {
+                let start = y.saturating_mul(stride as usize);
+                let end = start.saturating_add(row_bytes);
+                if end > pixels.len() {
+                    break;
+                }
+                let row = &pixels[start..end];
+                for px in row.as_chunks::<4>().0 {
                     rgb.push(px[2]); // R
                     rgb.push(px[1]); // G
                     rgb.push(px[0]); // B
@@ -651,7 +644,7 @@ pub fn translate_haiku_keystroke(utf8: &str, modifiers: Modifiers) -> Keystroke 
         "\x09" => ("tab".to_string(), None),
         "\x1b" => ("escape".to_string(), None),
         " " => ("space".to_string(), Some(" ".to_string())),
-        other if other.is_empty() => (String::new(), None),
+        "" => (String::new(), None),
         other => (other.to_string(), Some(other.to_string())),
     };
     Keystroke {

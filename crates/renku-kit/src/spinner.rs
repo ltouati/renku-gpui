@@ -23,21 +23,35 @@ pub struct SpinnerState {
 
 impl SpinnerState {
     pub fn integer(value: i64, min: i64, max: i64) -> Self {
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
         Self {
-            value: (value.clamp(min, max)) as f64,
-            min: min as f64,
-            max: max as f64,
+            value: value.clamp(lo, hi) as f64,
+            min: lo as f64,
+            max: hi as f64,
             step: 1.0,
             precision: 0,
         }
     }
 
     pub fn decimal(value: f64, min: f64, max: f64, step: f64, precision: usize) -> Self {
+        let lo = if min.is_finite() { min } else { 0.0 };
+        let hi = if max.is_finite() { max } else { lo };
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let val = if value.is_finite() {
+            value.clamp(lo, hi)
+        } else {
+            lo
+        };
+        let clean_step = if step.is_finite() {
+            step.abs().max(1e-9)
+        } else {
+            1.0
+        };
         Self {
-            value: value.clamp(min, max),
-            min,
-            max,
-            step: step.abs().max(1e-9),
+            value: val,
+            min: lo,
+            max: hi,
+            step: clean_step,
             precision,
         }
     }
@@ -58,6 +72,8 @@ impl SpinnerState {
         }
     }
 }
+
+type StepClickFn = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut gpui::App)>;
 
 /// Renders an authentic Haiku `BSpinner` / `BDecimalSpinner`.
 pub fn renku_spinner<FInc, FDec>(
@@ -95,7 +111,7 @@ where
     let btn_border = if ctrl_state.enabled { 0x909090 } else { 0xb7b7b7 };
     let btn_bg = glossy_gradient_color(theme.control_bg, 0.63, 0.76, 0.94, 1.01, 0.35);
 
-    let make_step_btn = |dir: ArrowDirection, cb: Box<dyn Fn(&MouseDownEvent, &mut Window, &mut gpui::App)>| {
+    let make_step_btn = |dir: ArrowDirection, cb: StepClickFn| {
         let mut b = div()
             .w(px(18.0))
             .flex_1()
@@ -166,5 +182,14 @@ mod tests {
         let mut d = SpinnerState::decimal(1.25, 0.0, 2.0, 0.25, 2);
         d.increment();
         assert_eq!(d.formatted(), "1.50");
+    }
+
+    #[test]
+    fn spinner_normalizes_inverted_bounds_without_panicking() {
+        let s = SpinnerState::integer(5, 10, 0);
+        assert_eq!((s.min, s.max, s.value), (0.0, 10.0, 5.0));
+
+        let d = SpinnerState::decimal(5.0, 10.0, 0.0, -0.5, 1);
+        assert_eq!((d.min, d.max, d.value), (0.0, 10.0, 5.0));
     }
 }

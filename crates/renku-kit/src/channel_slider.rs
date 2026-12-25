@@ -38,6 +38,18 @@ impl ChannelSliderState {
     pub fn set_channel(&mut self, idx: usize, value: f32) {
         self.set_channel_value(idx, value);
     }
+
+    /// Returns channel value normalized to `0.0..=1.0` relative to `[min_limit, max_limit]`.
+    pub fn normalized_value(&self, idx: usize) -> f32 {
+        let Some(val) = self.channels.get(idx).copied() else {
+            return 0.0;
+        };
+        let span = self.max_limit - self.min_limit;
+        if span <= 0.0 || !span.is_finite() {
+            return 0.0;
+        }
+        ((val - self.min_limit) / span).clamp(0.0, 1.0)
+    }
 }
 
 impl ChannelControl for ChannelSliderState {
@@ -90,8 +102,9 @@ pub fn renku_channel_slider(
     match state.orientation {
         Orientation::Vertical => {
             let mut row = div().flex().flex_row().items_center().gap(px(8.0));
-            for &val in &state.channels {
-                let fill_h = ((length_px - 10.0) * val).round().max(0.0);
+            for idx in 0..state.channels.len() {
+                let frac = state.normalized_value(idx);
+                let fill_h = ((length_px - 10.0) * frac).round().max(0.0);
                 let thumb_y = (length_px - 10.0 - fill_h).max(0.0);
                 row = row.child(
                     div()
@@ -129,8 +142,9 @@ pub fn renku_channel_slider(
         }
         Orientation::Horizontal => {
             let mut col = div().flex().flex_col().gap(px(6.0));
-            for &val in &state.channels {
-                let fill_w = ((length_px - 10.0) * val).round().max(0.0);
+            for idx in 0..state.channels.len() {
+                let frac = state.normalized_value(idx);
+                let fill_w = ((length_px - 10.0) * frac).round().max(0.0);
                 col = col.child(
                     div()
                         .w(px(length_px))
@@ -175,5 +189,11 @@ mod tests {
         assert_eq!(cs.channels, vec![0.5, 1.0, 0.0]);
         cs.set_channel(0, 0.75);
         assert!((cs.channels[0] - 0.75).abs() < 1e-5);
+
+        cs.set_limits(10.0, 110.0);
+        cs.set_channel_value(0, 60.0);
+        assert!((cs.normalized_value(0) - 0.5).abs() < 1e-5);
+        cs.set_limits(5.0, 5.0);
+        assert_eq!(cs.normalized_value(0), 0.0);
     }
 }
