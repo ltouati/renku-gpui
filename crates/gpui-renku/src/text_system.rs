@@ -26,6 +26,21 @@ pub struct RenkuTextSystem {
     fonts: RwLock<Vec<LoadedFont>>,
 }
 
+fn font_stem_matches_family(stem: &str, family: &str) -> bool {
+    let fam_norm: String = family
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let base = stem.split(['-', '_']).next().unwrap_or(stem);
+    let base_norm: String = base
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    !fam_norm.is_empty() && base_norm == fam_norm
+}
+
 impl RenkuTextSystem {
     pub fn new() -> Self {
         let mut loaded = Vec::new();
@@ -46,11 +61,6 @@ impl RenkuTextSystem {
             let Some((fam, sty)) = target else {
                 return;
             };
-            let fam_norm: String = fam
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
             let sty_lower = sty.to_ascii_lowercase();
             let want_regular = !is_bold
                 && (sty_lower.contains("regular")
@@ -74,12 +84,7 @@ impl RenkuTextSystem {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or_default();
-                    let stem_norm: String = stem
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .map(|c| c.to_ascii_lowercase())
-                        .collect();
-                    if !stem_norm.starts_with(&fam_norm) {
+                    if !font_stem_matches_family(stem, fam) {
                         continue;
                     }
                     let stem_low = stem.to_ascii_lowercase();
@@ -455,6 +460,24 @@ impl PlatformTextSystem for RenkuTextSystem {
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[test]
+    fn font_stem_matcher_rejects_script_variants() {
+        assert!(font_stem_matches_family("NotoSans-Regular", "Noto Sans"));
+        assert!(font_stem_matches_family("NotoSans-Bold", "Noto Sans"));
+        assert!(font_stem_matches_family(
+            "NotoSansMono-Regular",
+            "Noto Sans Mono"
+        ));
+        assert!(!font_stem_matches_family(
+            "NotoSansArabic-Regular",
+            "Noto Sans"
+        ));
+        assert!(!font_stem_matches_family(
+            "NotoSansDisplay-Regular",
+            "Noto Sans"
+        ));
+    }
 
     #[test]
     fn loads_system_font_and_shapes_line_with_advances() {

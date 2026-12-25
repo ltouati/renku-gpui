@@ -811,7 +811,7 @@ fn main() {
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.0), px(580.0)), cx);
-        cx.open_window(
+        let task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -826,7 +826,12 @@ fn main() {
                 window.focus(&focus, cx);
                 view
             },
-        )
+        );
+        cx.spawn(async move |_| {
+            if let Err(err) = task.await {
+                eprintln!("[renku-kit-gallery] open_window failed: {err:?}");
+            }
+        })
         .detach();
     });
 }
