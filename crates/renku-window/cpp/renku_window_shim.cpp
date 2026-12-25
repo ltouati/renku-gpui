@@ -7,6 +7,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Font.h>
 #include <Locker.h>
 #include <Message.h>
 #include <OS.h>
@@ -486,6 +487,31 @@ renku_window_poll_event(RenkuWindowHandle* handle, RenkuEvent* out_event)
 		handle->eventLock.Unlock();
 	}
 	return got;
+}
+
+int32_t
+renku_window_query_system_font(int32_t kind,
+	char* out_family, uint32_t family_cap,
+	char* out_style, uint32_t style_cap)
+{
+	const BFont* font = be_plain_font;
+	if (kind == 1)
+		font = be_bold_font;
+	else if (kind == 2)
+		font = be_fixed_font;
+	if (font == nullptr)
+		return -1;
+
+	font_family fam;
+	font_style sty;
+	font->GetFamilyAndStyle(&fam, &sty);
+	if (out_family != nullptr && family_cap > 0) {
+		strlcpy(out_family, fam, family_cap);
+	}
+	if (out_style != nullptr && style_cap > 0) {
+		strlcpy(out_style, sty, style_cap);
+	}
+	return 0;
 }
 
 } // extern "C"

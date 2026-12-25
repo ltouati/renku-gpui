@@ -161,7 +161,6 @@ pub fn renku_text_control(
             .child(
                 div()
                     .whitespace_nowrap()
-                    .pb(px(3.0))
                     .text_size(px(font_size - 1.0))
                     .text_color(rgb(tint_color(theme.doc_text, 0.52)))
                     .child(placeholder.to_string()),
@@ -176,7 +175,6 @@ pub fn renku_text_control(
             .child(
                 div()
                     .whitespace_nowrap()
-                    .pb(px(3.0))
                     .text_size(px(font_size))
                     .text_color(rgb(theme.doc_text))
                     .child(before.to_string()),
@@ -192,7 +190,6 @@ pub fn renku_text_control(
                 row.child(
                     div()
                         .whitespace_nowrap()
-                        .pb(px(3.0))
                         .text_size(px(font_size))
                         .text_color(rgb(theme.doc_text))
                         .child(after.to_string()),

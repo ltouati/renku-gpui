@@ -115,7 +115,54 @@ mod sys {
             handle: *mut RenkuWindowHandle,
             out_event: *mut RawEvent,
         ) -> i32;
+        pub fn renku_window_query_system_font(
+            kind: i32,
+            out_family: *mut c_char,
+            family_cap: u32,
+            out_style: *mut c_char,
+            style_cap: u32,
+        ) -> i32;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemFontKind {
+    Plain = 0,
+    Bold = 1,
+    Fixed = 2,
+}
+
+/// Query the live configured Haiku/RenkuOS system font (`be_plain_font`,
+/// `be_bold_font`, or `be_fixed_font`) family and style names.
+pub fn query_system_font(kind: SystemFontKind) -> Option<(String, String)> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut fam = [0u8; 128];
+        let mut sty = [0u8; 128];
+        let rc = unsafe {
+            sys::renku_window_query_system_font(
+                kind as i32,
+                fam.as_mut_ptr() as *mut c_char,
+                fam.len() as u32,
+                sty.as_mut_ptr() as *mut c_char,
+                sty.len() as u32,
+            )
+        };
+        if rc == 0 {
+            let fam_end = fam.iter().position(|&b| b == 0).unwrap_or(fam.len());
+            let sty_end = sty.iter().position(|&b| b == 0).unwrap_or(sty.len());
+            let fam_s = String::from_utf8_lossy(&fam[..fam_end]).into_owned();
+            let sty_s = String::from_utf8_lossy(&sty[..sty_end]).into_owned();
+            if !fam_s.is_empty() {
+                return Some((fam_s, sty_s));
+            }
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = kind;
+    }
+    None
 }
 
 pub struct App {

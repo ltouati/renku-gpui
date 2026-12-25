@@ -29,8 +29,102 @@ pub struct RenkuTextSystem {
 impl RenkuTextSystem {
     pub fn new() -> Self {
         let mut loaded = Vec::new();
+
+        // 1. Query live RenkuOS/Haiku configured system fonts (`be_plain_font`,
+        // `be_bold_font`, `be_fixed_font`) and match them against installed font files.
+        let plain_pref = renku_window::query_system_font(renku_window::SystemFontKind::Plain);
+        let bold_pref = renku_window::query_system_font(renku_window::SystemFontKind::Bold);
+        let fixed_pref = renku_window::query_system_font(renku_window::SystemFontKind::Fixed);
+
+        let font_dirs = [
+            "/boot/home/config/non-packaged/data/fonts",
+            "/boot/system/data/fonts/ttfonts",
+            "/boot/system/data/fonts/otfonts",
+        ];
+
+        let mut try_load_match = |target: &Option<(String, String)>, is_bold: bool| {
+            let Some((fam, sty)) = target else {
+                return;
+            };
+            let fam_norm: String = fam
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let sty_lower = sty.to_ascii_lowercase();
+            let want_regular = !is_bold
+                && (sty_lower.contains("regular")
+                    || sty_lower.contains("book")
+                    || sty_lower.contains("roman")
+                    || sty_lower.is_empty());
+
+            for dir in &font_dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                        continue;
+                    };
+                    if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
+                        continue;
+                    }
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let stem_norm: String = stem
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    if !stem_norm.starts_with(&fam_norm) {
+                        continue;
+                    }
+                    let stem_low = stem.to_ascii_lowercase();
+                    let is_italic = stem_low.contains("italic") || stem_low.contains("oblique");
+                    if is_italic && !sty_lower.contains("italic") {
+                        continue;
+                    }
+                    let file_is_bold = stem_low.contains("bold") && !stem_low.contains("semibold");
+                    let matches_style = if is_bold {
+                        file_is_bold
+                    } else if want_regular {
+                        stem_low.contains("regular")
+                            || stem_low.contains("book")
+                            || (!stem_low.contains("bold")
+                                && !stem_low.contains("light")
+                                && !stem_low.contains("thin")
+                                && !stem_low.contains("medium")
+                                && !stem_low.contains("condensed"))
+                    } else {
+                        stem_low.contains(&sty_lower)
+                    };
+                    if !matches_style {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(&path)
+                        && let Ok(font) =
+                            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                    {
+                        loaded.push(LoadedFont {
+                            family: fam.clone(),
+                            bold: is_bold,
+                            font,
+                        });
+                        return;
+                    }
+                }
+            }
+        };
+
+        try_load_match(&plain_pref, false);
+        try_load_match(&bold_pref, true);
+        try_load_match(&fixed_pref, false);
+
+        // 2. Standard RenkuOS / Haiku & Linux host fallbacks
         let candidates: &[(&str, &str, bool)] = &[
-            // RenkuOS / Haiku system fonts
             (
                 "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf",
                 "Noto Sans",
@@ -75,6 +169,12 @@ impl RenkuTextSystem {
         ];
 
         for &(path, family, bold) in candidates {
+            if loaded
+                .iter()
+                .any(|f| f.family.eq_ignore_ascii_case(family) && f.bold == bold)
+            {
+                continue;
+            }
             if Path::new(path).exists() {
                 if let Ok(bytes) = std::fs::read(path) {
                     if let Ok(font) =
@@ -334,7 +434,9 @@ impl PlatformTextSystem for RenkuTextSystem {
             font_size,
             width: px(x),
             ascent: px(max_ascent),
-            descent: px(min_descent),
+            // GPUI computes `padding_top = (line_height - ascent - descent) / 2.0`
+            // and expects `descent` to be a positive distance below the baseline.
+            descent: px((-min_descent).max(0.0)),
             runs: shaped_runs,
             len: text.len(),
         }
@@ -368,6 +470,11 @@ mod tests {
         );
         assert!(layout.width > px(30.0), "expected positive line width");
         assert!(layout.ascent > px(8.0), "expected positive ascent");
+        assert!(
+            layout.descent > px(0.0),
+            "GPUI LineLayout.descent must be positive (got {:?})",
+            layout.descent
+        );
         assert_eq!(layout.runs.len(), 1);
         assert_eq!(layout.runs[0].glyphs.len(), 7);
     }

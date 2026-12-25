@@ -467,7 +467,6 @@ impl GalleryApp {
     fn render_tab_menus_and_lists(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme;
         let m = t.metrics();
-        let sub_fg = tint_color(t.panel_text, 0.65);
 
         let entity = cx.entity().clone();
         let e_menu = entity.clone();
@@ -547,7 +546,6 @@ impl GalleryApp {
                             )
                             .child(
                                 div()
-                                    .pb(px(2.0))
                                     .text_size(px(m.plain_font))
                                     .text_color(rgb(fg))
                                     .whitespace_nowrap()
@@ -614,8 +612,8 @@ impl GalleryApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(sub_fg))
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(t.panel_text))
                                     .child("BOutlineListView (click > / v to collapse)"),
                             )
                             .child(outline),
@@ -628,8 +626,8 @@ impl GalleryApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(sub_fg))
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(t.panel_text))
                                     .child("BListView + BScrollBar (drag thumb or scroll)"),
                             )
                             .child(scrollable_box),

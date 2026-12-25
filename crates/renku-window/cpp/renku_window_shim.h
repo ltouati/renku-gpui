@@ -61,6 +61,11 @@ int32_t renku_window_set_3d_overlay(RenkuWindowHandle* handle,
 int32_t renku_window_poll_event(RenkuWindowHandle* handle,
 	RenkuEvent* out_event);
 
+/* kind: 0 = be_plain_font, 1 = be_bold_font, 2 = be_fixed_font */
+int32_t renku_window_query_system_font(int32_t kind,
+	char* out_family, uint32_t family_cap,
+	char* out_style, uint32_t style_cap);
+
 #ifdef __cplusplus
 }
 #endif

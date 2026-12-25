@@ -204,7 +204,6 @@ where
                 .child(
                     div()
                         .flex_1()
-                        .pb(px(2.0))
                         .text_size(px(m.plain_font))
                         .text_color(rgb(fg))
                         .whitespace_nowrap()
@@ -214,7 +213,6 @@ where
             if !node.subtitle.is_empty() {
                 row = row.child(
                     div()
-                        .pb(px(2.0))
                         .text_size(px(m.sub_font))
                         .text_color(rgb(sub_col))
                         .whitespace_nowrap()

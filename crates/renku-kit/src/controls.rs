@@ -142,7 +142,36 @@ pub fn renku_keycap(theme: &HaikuTheme, label: impl Into<String>) -> Div {
         .child(label.into())
 }
 
-/// Authentic `BCheckBox` with centered bold `B_CONTROL_MARK_COLOR` cross.
+/// Pixel-exact geometric diagonal X cross matching `HaikuControlLook::DrawCheckBox`.
+fn renku_checkmark_x(color: u32) -> Div {
+    let mut grid = div().w(px(10.0)).h(px(10.0)).relative();
+    for i in 0..9 {
+        let a = i as f32;
+        let b = (8 - i) as f32;
+        grid = grid
+            .child(
+                div()
+                    .absolute()
+                    .left(px(a))
+                    .top(px(a))
+                    .w(px(2.0))
+                    .h(px(2.0))
+                    .bg(rgb(color)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(b))
+                    .top(px(a))
+                    .w(px(2.0))
+                    .h(px(2.0))
+                    .bg(rgb(color)),
+            );
+    }
+    grid
+}
+
+/// Authentic `BCheckBox` with centered pixel-exact `B_CONTROL_MARK_COLOR` cross.
 pub fn renku_checkbox<F>(
     theme: &HaikuTheme,
     label: impl Into<String>,
@@ -154,32 +183,28 @@ where
 {
     let m = theme.metrics();
     let box_sz = (m.plain_font + 2.0).clamp(16.0, 20.0);
+    let mut box_div = div()
+        .w(px(box_sz))
+        .h(px(box_sz))
+        .bg(rgb(theme.doc_bg))
+        .border_1()
+        .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_3_TINT)))
+        .rounded(px(1.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    if checked {
+        box_div = box_div.child(renku_checkmark_x(theme.control_mark));
+    }
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(m.label_spacing))
         .on_mouse_down(MouseButton::Left, on_toggle)
+        .child(box_div)
         .child(
             div()
-                .w(px(box_sz))
-                .h(px(box_sz))
-                .bg(rgb(theme.doc_bg))
-                .border_1()
-                .border_color(rgb(tint_color(theme.panel_bg, B_DARKEN_3_TINT)))
-                .rounded(px(1.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .pb(px(2.0))
-                .text_size(px(m.plain_font - 1.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.control_mark))
-                .child(if checked { "X" } else { "" }),
-        )
-        .child(
-            div()
-                .pb(px(2.0))
                 .text_size(px(m.plain_font))
                 .text_color(rgb(theme.panel_text))
                 .child(label.into()),
@@ -227,7 +252,6 @@ where
         .child(ring)
         .child(
             div()
-                .pb(px(2.0))
                 .text_size(px(m.plain_font))
                 .text_color(rgb(theme.panel_text))
                 .child(label.into()),

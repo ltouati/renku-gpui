@@ -62,31 +62,47 @@ where
     let outer_border = tint_color(base, B_DARKEN_3_TINT);
     let bevel_top = tint_color(base, B_LIGHTEN_MAX_TINT);
     let bevel_bottom = tint_color(base, B_DARKEN_1_TINT);
-    let surface = if style == ButtonStyle::Primary {
+    let surface_top = if style == ButtonStyle::Primary {
+        tint_color(base, 0.88)
+    } else {
+        tint_color(base, 0.72)
+    };
+    let surface_bottom = if style == ButtonStyle::Primary {
         base
     } else {
-        tint_color(base, 0.94)
+        tint_color(base, 0.96)
     };
 
     let core = div()
         .h(px(h))
         .min_w(px(72.0))
         .rounded(px(2.0))
-        .bg(rgb(surface))
+        .bg(rgb(surface_bottom))
         .border_1()
         .border_color(rgb(outer_border))
+        .overflow_hidden()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(
             div()
                 .size_full()
+                .relative()
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(bevel_bottom))
                 .child(
                     div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px((h * 0.48).round()))
+                        .bg(rgb(surface_top)),
+                )
+                .child(
+                    div()
                         .size_full()
+                        .relative()
                         .px(px(pad_x))
-                        .pb(px(3.0))
                         .border_t_1()
                         .border_l_1()
                         .border_color(rgb(bevel_top))

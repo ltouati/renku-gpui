@@ -104,7 +104,6 @@ where
         row = row.child(
             div()
                 .h(px(field_h))
-                .pb(px(2.0))
                 .flex()
                 .items_center()
                 .text_size(px(m.plain_font))
@@ -134,7 +133,6 @@ where
                     div()
                         .flex_1()
                         .px(px(10.0))
-                        .pb(px(2.0))
                         .text_size(px(m.plain_font))
                         .text_color(rgb(theme.control_text))
                         .overflow_hidden()
