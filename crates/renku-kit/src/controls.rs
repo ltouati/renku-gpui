@@ -582,12 +582,16 @@ pub fn renku_slider_full(
     } else {
         [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
     };
+    let bar_pad = 3.0f32;
+    let bar_w = (width_px - bar_pad * 2.0).max(0.0);
     let mut bar_groove = div()
         .absolute()
         .top(px(4.0))
-        .left(px(0.0))
-        .w(px(width_px))
+        .left(px(bar_pad))
+        .w(px(bar_w))
         .h(px(6.0))
+        .rounded(px(3.0))
+        .overflow_hidden()
         .relative()
         .flex()
         .flex_col()
@@ -605,8 +609,8 @@ pub fn renku_slider_full(
             div()
                 .absolute()
                 .top(px(1.0))
-                .left(px(1.0))
-                .w(px((thumb_x + thumb_w * 0.5).clamp(0.0, width_px - 2.0)))
+                .left(px(0.0))
+                .w(px((thumb_x + thumb_w * 0.5 - bar_pad).clamp(0.0, bar_w)))
                 .h(px(4.0))
                 .flex()
                 .flex_col()
