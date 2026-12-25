@@ -92,14 +92,50 @@ renku_kit_query_theme(RenkuKitThemeRaw* out)
 	return 0;
 }
 
+static constexpr uint32_t kMaxIconSize = 512;
+
+static bool
+validate_icon_args(const char* name_or_path, uint32_t size, uint8_t* out_bgra,
+	uint32_t out_len)
+{
+	if (name_or_path == nullptr || out_bgra == nullptr || size == 0
+		|| size > kMaxIconSize) {
+		return false;
+	}
+	uint64_t required = static_cast<uint64_t>(size) * static_cast<uint64_t>(size) * 4ULL;
+	return static_cast<uint64_t>(out_len) >= required;
+}
+
+static int32_t
+copy_bitmap_bgra(const BBitmap& bitmap, uint32_t size, uint8_t* out_bgra)
+{
+	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
+	int32 srcStride = bitmap.BytesPerRow();
+	int32 bitsLen = bitmap.BitsLength();
+	size_t dstStride = static_cast<size_t>(size) * 4U;
+	if (src == nullptr || srcStride <= 0
+		|| static_cast<size_t>(srcStride) < dstStride) {
+		return -6;
+	}
+	uint64_t requiredSrc = static_cast<uint64_t>(size)
+		* static_cast<uint64_t>(srcStride);
+	if (bitsLen < 0 || static_cast<uint64_t>(bitsLen) < requiredSrc)
+		return -6;
+
+	size_t srcRowStride = static_cast<size_t>(srcStride);
+	for (uint32_t y = 0; y < size; ++y) {
+		std::memcpy(out_bgra + static_cast<size_t>(y) * dstStride,
+			src + static_cast<size_t>(y) * srcRowStride, dstStride);
+	}
+	return 0;
+}
+
 extern "C" int32_t
 renku_kit_load_icon_bgra(const char* path, uint32_t size, uint8_t* out_bgra,
 	uint32_t out_len)
 {
-	if (path == nullptr || out_bgra == nullptr || size == 0
-		|| out_len < size * size * 4) {
+	if (!validate_icon_args(path, size, out_bgra, out_len))
 		return -1;
-	}
 
 	BEntry entry(path, true);
 	if (entry.InitCheck() != B_OK || !entry.Exists())
@@ -111,10 +147,12 @@ renku_kit_load_icon_bgra(const char* path, uint32_t size, uint8_t* out_bgra,
 
 	BBitmap bitmap(BRect(0, 0, static_cast<float>(size - 1),
 		static_cast<float>(size - 1)), B_RGBA32);
-	if (bitmap.InitCheck() != B_OK)
+	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr
+		|| bitmap.BitsLength() <= 0) {
 		return -4;
+	}
 
-	std::memset(bitmap.Bits(), 0, bitmap.BitsLength());
+	std::memset(bitmap.Bits(), 0, static_cast<size_t>(bitmap.BitsLength()));
 	status_t st = BNodeInfo::GetTrackerIcon(&ref, &bitmap,
 		static_cast<icon_size>(size));
 	if (st != B_OK) {
@@ -127,38 +165,26 @@ renku_kit_load_icon_bgra(const char* path, uint32_t size, uint8_t* out_bgra,
 	if (st != B_OK)
 		return -5;
 
-	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
-	int32 srcStride = bitmap.BytesPerRow();
-	uint32_t dstStride = size * 4;
-	for (uint32_t y = 0; y < size; ++y) {
-		std::memcpy(out_bgra + y * dstStride, src + y * srcStride, dstStride);
-	}
-	return 0;
+	return copy_bitmap_bgra(bitmap, size, out_bgra);
 }
 
 extern "C" int32_t
 renku_kit_load_system_icon_bgra(const char* icon_name, uint32_t size,
 	uint8_t* out_bgra, uint32_t out_len)
 {
-	if (icon_name == nullptr || out_bgra == nullptr || size == 0
-		|| out_len < size * size * 4) {
+	if (!validate_icon_args(icon_name, size, out_bgra, out_len))
 		return -1;
-	}
 
 	BBitmap bitmap(BRect(0, 0, static_cast<float>(size - 1),
 		static_cast<float>(size - 1)), B_RGBA32);
-	if (bitmap.InitCheck() != B_OK)
+	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr
+		|| bitmap.BitsLength() <= 0) {
 		return -2;
+	}
 
-	std::memset(bitmap.Bits(), 0, bitmap.BitsLength());
+	std::memset(bitmap.Bits(), 0, static_cast<size_t>(bitmap.BitsLength()));
 	if (BIconUtils::GetSystemIcon(icon_name, &bitmap) != B_OK)
 		return -3;
 
-	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
-	int32 srcStride = bitmap.BytesPerRow();
-	uint32_t dstStride = size * 4;
-	for (uint32_t y = 0; y < size; ++y) {
-		std::memcpy(out_bgra + y * dstStride, src + y * srcStride, dstStride);
-	}
-	return 0;
+	return copy_bitmap_bgra(bitmap, size, out_bgra);
 }

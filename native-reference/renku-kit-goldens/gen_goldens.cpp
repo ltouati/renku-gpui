@@ -1,7 +1,7 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 //
-// Generates 24 per-widget native Haiku golden PPM snapshots at exact fixed
+// Generates 32 per-widget native Haiku golden PPM snapshots at exact fixed
 // rects covering every Interface Kit widget and feature/state combination
 // (normal, default, pressed, focused, disabled, on/off, 0%/68%/100%).
 
@@ -25,23 +25,31 @@
 static bool
 WritePPM(const std::string& path, BBitmap* bmp)
 {
+	if (bmp == nullptr || bmp->InitCheck() != B_OK)
+		return false;
+	const uint8_t* bits = static_cast<const uint8_t*>(bmp->Bits());
 	int w = bmp->Bounds().IntegerWidth() + 1;
 	int h = bmp->Bounds().IntegerHeight() + 1;
+	int32 stride = bmp->BytesPerRow();
+	if (bits == nullptr || w <= 0 || h <= 0 || stride < w * 4)
+		return false;
 	FILE* f = fopen(path.c_str(), "wb");
 	if (f == nullptr)
 		return false;
-	fprintf(f, "P6\n%d %d\n255\n", w, h);
-	const uint8_t* bits = static_cast<const uint8_t*>(bmp->Bits());
-	int32 stride = bmp->BytesPerRow();
-	for (int y = 0; y < h; ++y) {
-		const uint8_t* row = bits + y * stride;
+	bool ok = fprintf(f, "P6\n%d %d\n255\n", w, h) > 0;
+	for (int y = 0; ok && y < h; ++y) {
+		const uint8_t* row = bits + static_cast<size_t>(y) * static_cast<size_t>(stride);
 		for (int x = 0; x < w; ++x) {
 			uint8_t rgb[3] = { row[x * 4 + 2], row[x * 4 + 1], row[x * 4 + 0] };
-			fwrite(rgb, 1, 3, f);
+			if (fwrite(rgb, 1, 3, f) != 3) {
+				ok = false;
+				break;
+			}
 		}
 	}
-	fclose(f);
-	return true;
+	if (fclose(f) != 0)
+		ok = false;
+	return ok;
 }
 
 static void
@@ -50,6 +58,10 @@ RenderWidget(const std::string& dir, const char* name, int w, int h,
 {
 	BRect bounds(0, 0, static_cast<float>(w - 1), static_cast<float>(h - 1));
 	BBitmap bmp(bounds, B_RGBA32, true);
+	if (bmp.InitCheck() != B_OK) {
+		fprintf(stderr, "  [error] failed to allocate bitmap for %s\n", name);
+		return;
+	}
 	BView* view = new BView(bounds, name, B_FOLLOW_NONE, B_WILL_DRAW);
 	bmp.Lock();
 	bmp.AddChild(view);
@@ -62,7 +74,10 @@ RenderWidget(const std::string& dir, const char* name, int w, int h,
 	view->Sync();
 	bmp.Unlock();
 	std::string outPath = dir + "/" + name + ".ppm";
-	WritePPM(outPath, &bmp);
+	if (!WritePPM(outPath, &bmp)) {
+		fprintf(stderr, "  [error] failed to write %s\n", outPath.c_str());
+		return;
+	}
 	printf("  [golden] %s (%dx%d)\n", name, w, h);
 }
 

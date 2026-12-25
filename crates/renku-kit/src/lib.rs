@@ -36,7 +36,7 @@ pub mod text_control;
 pub mod text_view;
 pub mod theme;
 
-pub use aa::{AaCanvas, cached_aa_image};
+pub use aa::{AaCanvas, MAX_AA_CACHE_ENTRIES, MAX_AA_CANVAS_DIM, aa_cache_key, cached_aa_image};
 pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
 pub use button::{
@@ -82,5 +82,5 @@ pub use text_view::{TextViewState, renku_text_view};
 pub use theme::{
     B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT, B_DARKEN_4_TINT, B_DARKEN_MAX_TINT,
     B_LIGHTEN_1_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT, ControlLookMetrics, ControlState,
-    HaikuTheme, IconCache, tint_color,
+    HaikuTheme, IconCache, MAX_ICON_SIZE, tint_color, validated_icon_buf_len,
 };

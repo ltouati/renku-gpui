@@ -20,37 +20,75 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
+#include <memory>
+#include <new>
 
 
 namespace {
 
-static BApplication* sApp = nullptr;
+static constexpr uint32_t kMaxSurfaceDim = 16384;
+static constexpr size_t kMaxEventQueueSize = 256;
+
+static BLocker sAppInitLock("renku_gpui_app_init");
+static std::atomic<BApplication*> sApp{nullptr};
 static thread_id sAppThread = -1;
 static sem_id sAppReadySem = -1;
 static std::atomic<bool> sAppQuitting{false};
 static char sAppSignature[128] = "application/x-vnd.RenkuOS-GPUI";
 
+struct RenkuEventQueue {
+	std::deque<RenkuEvent> events;
+	BLocker lock;
+
+	void Push(const RenkuEvent& ev)
+	{
+		if (lock.Lock()) {
+			if (events.size() < kMaxEventQueueSize)
+				events.push_back(ev);
+			lock.Unlock();
+		}
+	}
+
+	bool Pop(RenkuEvent* out)
+	{
+		if (out == nullptr)
+			return false;
+		bool got = false;
+		if (lock.Lock()) {
+			if (!events.empty()) {
+				*out = events.front();
+				events.pop_front();
+				got = true;
+			}
+			lock.Unlock();
+		}
+		return got;
+	}
+};
+
 static int32
 app_looper_entry(void* /*arg*/)
 {
-	sApp = new BApplication(sAppSignature);
+	BApplication* app = new (std::nothrow) BApplication(sAppSignature);
+	sApp.store(app, std::memory_order_release);
 	release_sem(sAppReadySem);
-	sApp->Run();
-	delete sApp;
-	sApp = nullptr;
+	if (app != nullptr) {
+		app->Run();
+		sApp.store(nullptr, std::memory_order_release);
+		delete app;
+	}
 	return 0;
 }
 
 class RenkuSurfaceView : public BView {
 public:
 	RenkuSurfaceView(BRect frame, bool borderless,
-		std::deque<RenkuEvent>* queue, BLocker* lock)
+		std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
 			B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 		fBitmap(nullptr),
-		fQueue(queue),
-		fQueueLock(lock),
+		fQueue(std::move(queue)),
 		fBorderless(borderless),
 		fDragMode(0)
 	{
@@ -65,17 +103,23 @@ public:
 	status_t PresentBGRA(const uint8_t* pixels, uint32_t width,
 		uint32_t height, uint32_t rowStride)
 	{
-		if (pixels == nullptr || width == 0 || height == 0)
+		if (pixels == nullptr || width == 0 || height == 0
+			|| width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
 			return B_BAD_VALUE;
-		if (rowStride < width * 4)
+		}
+		uint64_t minRowBytes = static_cast<uint64_t>(width) * 4ULL;
+		if (static_cast<uint64_t>(rowStride) < minRowBytes)
 			return B_BAD_VALUE;
 
 		if (fBitmap == nullptr
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerWidth() + 1) != width
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerHeight() + 1) != height) {
 			delete fBitmap;
-			fBitmap = new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32);
-			if (fBitmap->InitCheck() != B_OK) {
+			fBitmap = new (std::nothrow) BBitmap(
+				BRect(0, 0, static_cast<float>(width - 1),
+					static_cast<float>(height - 1)),
+				B_RGB32);
+			if (fBitmap == nullptr || fBitmap->InitCheck() != B_OK) {
 				delete fBitmap;
 				fBitmap = nullptr;
 				return B_NO_MEMORY;
@@ -84,11 +128,20 @@ public:
 
 		uint8_t* dst = static_cast<uint8_t*>(fBitmap->Bits());
 		int32 dstStride = fBitmap->BytesPerRow();
-		uint32_t copyBytes = std::min<uint32_t>(width * 4,
-			static_cast<uint32_t>(dstStride));
+		int32 bitsLen = fBitmap->BitsLength();
+		if (dst == nullptr || dstStride <= 0 || bitsLen <= 0)
+			return B_NO_MEMORY;
+		uint64_t requiredDst = static_cast<uint64_t>(height)
+			* static_cast<uint64_t>(dstStride);
+		if (static_cast<uint64_t>(bitsLen) < requiredDst)
+			return B_BAD_VALUE;
+
+		size_t copyBytes = std::min<size_t>(static_cast<size_t>(minRowBytes),
+			static_cast<size_t>(dstStride));
 		for (uint32_t y = 0; y < height; ++y) {
-			std::memcpy(dst + static_cast<size_t>(y) * dstStride,
-				pixels + static_cast<size_t>(y) * rowStride, copyBytes);
+			std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(dstStride),
+				pixels + static_cast<size_t>(y) * static_cast<size_t>(rowStride),
+				copyBytes);
 		}
 
 		Invalidate();
@@ -235,16 +288,12 @@ public:
 private:
 	void _PushEvent(const RenkuEvent& ev)
 	{
-		if (fQueueLock->Lock()) {
-			if (fQueue->size() < 256)
-				fQueue->push_back(ev);
-			fQueueLock->Unlock();
-		}
+		if (fQueue != nullptr)
+			fQueue->Push(ev);
 	}
 
 	BBitmap* fBitmap;
-	std::deque<RenkuEvent>* fQueue;
-	BLocker* fQueueLock;
+	std::shared_ptr<RenkuEventQueue> fQueue;
 	bool fBorderless;
 	int fDragMode;
 	BPoint fDragStartScreen;
@@ -254,16 +303,17 @@ private:
 class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
-		window_feel feel, std::deque<RenkuEvent>* queue, BLocker* lock)
+		window_feel feel, std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BWindow(frame, title, look, feel, B_ASYNCHRONOUS_CONTROLS),
-		fQueue(queue),
-		fQueueLock(lock)
+		fQueue(std::move(queue))
 	{
 		bool borderless = (look == B_NO_BORDER_WINDOW_LOOK);
-		fView = new RenkuSurfaceView(Bounds(), borderless, queue, lock);
-		AddChild(fView);
-		fView->MakeFocus(true);
+		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless, fQueue);
+		if (fView != nullptr) {
+			AddChild(fView);
+			fView->MakeFocus(true);
+		}
 	}
 
 	RenkuSurfaceView* SurfaceView() const { return fView; }
@@ -285,10 +335,8 @@ public:
 			if (key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE)) {
 				RenkuEvent ev = {};
 				ev.kind = RENKU_EVENT_QUIT;
-				if (fQueueLock->Lock()) {
-					fQueue->push_back(ev);
-					fQueueLock->Unlock();
-				}
+				if (fQueue != nullptr)
+					fQueue->Push(ev);
 				return;
 			}
 		}
@@ -299,10 +347,8 @@ public:
 	{
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_QUIT;
-		if (fQueueLock->Lock()) {
-			fQueue->push_back(ev);
-			fQueueLock->Unlock();
-		}
+		if (fQueue != nullptr)
+			fQueue->Push(ev);
 		if (sAppQuitting.load(std::memory_order_acquire))
 			return true;
 		return false;
@@ -310,16 +356,14 @@ public:
 
 private:
 	RenkuSurfaceView* fView;
-	std::deque<RenkuEvent>* fQueue;
-	BLocker* fQueueLock;
+	std::shared_ptr<RenkuEventQueue> fQueue;
 };
 
 } // namespace
 
 struct RenkuWindowHandle {
-	RenkuHostWindow*       window;
-	std::deque<RenkuEvent> events;
-	BLocker                eventLock;
+	RenkuHostWindow*                 window;
+	std::shared_ptr<RenkuEventQueue> queue;
 };
 
 extern "C" {
@@ -327,51 +371,73 @@ extern "C" {
 int32_t
 renku_app_init(const char* signature)
 {
-	if (sApp != nullptr)
+	if (!sAppInitLock.Lock())
+		return -1;
+
+	if (sApp.load(std::memory_order_acquire) != nullptr) {
+		sAppInitLock.Unlock();
 		return 0;
+	}
 	if (signature != nullptr && signature[0] != '\0') {
-		std::strncpy(sAppSignature, signature, sizeof(sAppSignature) - 1);
-		sAppSignature[sizeof(sAppSignature) - 1] = '\0';
+		strlcpy(sAppSignature, signature, sizeof(sAppSignature));
 	}
 	sAppReadySem = create_sem(0, "renku_gpui_app_ready");
-	if (sAppReadySem < B_OK)
+	if (sAppReadySem < B_OK) {
+		sAppInitLock.Unlock();
 		return -1;
+	}
 	sAppThread = spawn_thread(app_looper_entry, "renku_gpui_app",
 		B_NORMAL_PRIORITY, nullptr);
 	if (sAppThread < B_OK) {
 		delete_sem(sAppReadySem);
 		sAppReadySem = -1;
+		sAppInitLock.Unlock();
 		return -1;
 	}
 	resume_thread(sAppThread);
 	acquire_sem(sAppReadySem);
 	delete_sem(sAppReadySem);
 	sAppReadySem = -1;
-	return sApp != nullptr ? 0 : -1;
+	int32_t rc = (sApp.load(std::memory_order_acquire) != nullptr) ? 0 : -1;
+	sAppInitLock.Unlock();
+	return rc;
 }
 
 void
 renku_app_shutdown(void)
 {
-	if (sAppThread < 0)
+	if (!sAppInitLock.Lock())
 		return;
+	if (sAppThread < 0) {
+		sAppInitLock.Unlock();
+		return;
+	}
 	sAppQuitting.store(true, std::memory_order_release);
-	if (sApp != nullptr)
-		sApp->PostMessage(B_QUIT_REQUESTED);
+	BApplication* app = sApp.load(std::memory_order_acquire);
+	if (app != nullptr)
+		app->PostMessage(B_QUIT_REQUESTED);
 	status_t exitCode = 0;
 	wait_for_thread(sAppThread, &exitCode);
 	sAppThread = -1;
 	sAppQuitting.store(false, std::memory_order_release);
+	sAppInitLock.Unlock();
 }
 
 RenkuWindowHandle*
 renku_window_create(const char* title, uint32_t width, uint32_t height,
 	uint32_t flags)
 {
-	if (width == 0 || height == 0)
+	if (width == 0 || height == 0 || width > kMaxSurfaceDim
+		|| height > kMaxSurfaceDim) {
 		return nullptr;
+	}
 
-	RenkuWindowHandle* handle = new RenkuWindowHandle();
+	auto queue = std::make_shared<RenkuEventQueue>();
+	RenkuWindowHandle* handle = new (std::nothrow) RenkuWindowHandle();
+	if (handle == nullptr)
+		return nullptr;
+	handle->queue = queue;
+
 	window_look look = (flags & RENKU_WINDOW_FLAG_BORDERLESS)
 		? B_NO_BORDER_WINDOW_LOOK
 		: B_TITLED_WINDOW_LOOK;
@@ -394,9 +460,14 @@ renku_window_create(const char* title, uint32_t width, uint32_t height,
 
 	BRect frame(left, top, left + static_cast<float>(width) - 1.0f,
 		top + static_cast<float>(height) - 1.0f);
-	handle->window = new RenkuHostWindow(frame,
-		title != nullptr ? title : "RenkuOS GPUI", look, feel,
-		&handle->events, &handle->eventLock);
+	handle->window = new (std::nothrow) RenkuHostWindow(frame,
+		title != nullptr ? title : "RenkuOS GPUI", look, feel, queue);
+	if (handle->window == nullptr || handle->window->SurfaceView() == nullptr) {
+		if (handle->window != nullptr && handle->window->Lock())
+			handle->window->Quit();
+		delete handle;
+		return nullptr;
+	}
 	handle->window->Show();
 	if (handle->window->Lock()) {
 		handle->window->Activate(true);
@@ -426,8 +497,10 @@ renku_window_present_bgra(RenkuWindowHandle* handle, const uint8_t* pixels,
 		return -1;
 	if (!handle->window->Lock())
 		return -1;
-	status_t st = handle->window->SurfaceView()->PresentBGRA(pixels, width,
-		height, row_stride_bytes);
+	RenkuSurfaceView* view = handle->window->SurfaceView();
+	status_t st = (view != nullptr)
+		? view->PresentBGRA(pixels, width, height, row_stride_bytes)
+		: B_ERROR;
 	handle->window->Unlock();
 	return st == B_OK ? 0 : -1;
 }
@@ -475,18 +548,9 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 int32_t
 renku_window_poll_event(RenkuWindowHandle* handle, RenkuEvent* out_event)
 {
-	if (handle == nullptr || out_event == nullptr)
+	if (handle == nullptr || handle->queue == nullptr || out_event == nullptr)
 		return 0;
-	int32_t got = 0;
-	if (handle->eventLock.Lock()) {
-		if (!handle->events.empty()) {
-			*out_event = handle->events.front();
-			handle->events.pop_front();
-			got = 1;
-		}
-		handle->eventLock.Unlock();
-	}
-	return got;
+	return handle->queue->Pop(out_event) ? 1 : 0;
 }
 
 int32_t

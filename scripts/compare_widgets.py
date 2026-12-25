@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
 """Per-widget pixel-by-pixel diff table and contact-sheet generator."""
 import os
 import sys

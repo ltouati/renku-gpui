@@ -380,6 +380,8 @@ impl gpu::ShaderData for SpriteShaderData {
     }
 }
 
+const MAX_RENDER_DIM: u32 = 8192;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawBackground {
@@ -389,7 +391,16 @@ struct RawBackground {
     _rest: [u32; 12],
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<RawBackground>() <= std::mem::size_of::<gpui::Background>());
+    assert!(std::mem::align_of::<RawBackground>() <= std::mem::align_of::<gpui::Background>());
+    assert!(std::mem::size_of::<gpui::ScaledPixels>() == std::mem::size_of::<f32>());
+    assert!(std::mem::align_of::<gpui::ScaledPixels>() == std::mem::align_of::<f32>());
+};
+
 fn extract_solid_rgba(quad: &Quad) -> [f32; 4] {
+    // SAFETY: compile-time const assertions above guarantee RawBackground fits
+    // within and respects the alignment of gpui::Background.
     let raw: RawBackground =
         unsafe { std::ptr::read((&quad.background as *const gpui::Background).cast()) };
     let rgba: Rgba = raw.solid.into();
@@ -397,7 +408,13 @@ fn extract_solid_rgba(quad: &Quad) -> [f32; 4] {
 }
 
 fn sp_f32(v: gpui::ScaledPixels) -> f32 {
+    // SAFETY: compile-time const assertions above guarantee ScaledPixels is
+    // layout-identical to f32.
     unsafe { std::mem::transmute::<gpui::ScaledPixels, f32>(v) }
+}
+
+fn clamp_render_dim(dim: u32) -> u32 {
+    dim.clamp(1, MAX_RENDER_DIM)
 }
 
 pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
@@ -748,8 +765,10 @@ impl RenkuBladeRenderer {
             ..Default::default()
         });
 
+        let w = clamp_render_dim(width);
+        let h = clamp_render_dim(height);
         let (target, target_view, readback, bytes_per_row) =
-            Self::alloc_targets(&context, width.max(1), height.max(1));
+            Self::alloc_targets(&context, w, h);
 
         Ok(Self {
             context,
@@ -772,8 +791,8 @@ impl RenkuBladeRenderer {
             target,
             target_view,
             readback,
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
             bytes_per_row,
             text_config: TextRenderConfig::default(),
         })
@@ -843,8 +862,8 @@ impl RenkuBladeRenderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let w = clamp_render_dim(width);
+        let h = clamp_render_dim(height);
         if w == self.width && h == self.height {
             return;
         }
@@ -874,8 +893,10 @@ impl RenkuBladeRenderer {
 
         if !quads.is_empty() {
             let bytes = bytemuck::cast_slice(&quads);
+            let max_bytes = MAX_QUADS * std::mem::size_of::<GpuQuad>();
+            let copy_len = bytes.len().min(max_bytes);
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.quad_buffer.data(), bytes.len());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.quad_buffer.data(), copy_len);
             }
             self.context.sync_buffer(self.quad_buffer);
         }
@@ -893,11 +914,13 @@ impl RenkuBladeRenderer {
 
         if !sprites.is_empty() {
             let bytes = bytemuck::cast_slice(&sprites);
+            let max_bytes = MAX_SPRITES * std::mem::size_of::<GpuSprite>();
+            let copy_len = bytes.len().min(max_bytes);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     self.sprite_buffer.data(),
-                    bytes.len(),
+                    copy_len,
                 );
             }
             self.context.sync_buffer(self.sprite_buffer);
@@ -916,23 +939,27 @@ impl RenkuBladeRenderer {
 
         if !poly_sprites.is_empty() {
             let bytes = bytemuck::cast_slice(&poly_sprites);
+            let max_bytes = MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>();
+            let copy_len = bytes.len().min(max_bytes);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     self.poly_buffer.data(),
-                    bytes.len(),
+                    copy_len,
                 );
             }
             self.context.sync_buffer(self.poly_buffer);
         }
 
         let mut upload_atlas = false;
+        let mono_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize);
         atlas.upload_if_dirty(|pixels| {
+            let copy_len = pixels.len().min(mono_cap);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr(),
                     self.atlas_staging.data(),
-                    pixels.len(),
+                    copy_len,
                 );
             }
             self.context.sync_buffer(self.atlas_staging);
@@ -940,12 +967,14 @@ impl RenkuBladeRenderer {
         });
 
         let mut upload_poly = false;
+        let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
         atlas.upload_polychrome_if_dirty(|pixels| {
+            let copy_len = pixels.len().min(poly_cap);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr(),
                     self.poly_staging.data(),
-                    pixels.len(),
+                    copy_len,
                 );
             }
             self.context.sync_buffer(self.poly_staging);
@@ -1188,5 +1217,13 @@ mod tests {
         assert_eq!(gpu_snapped.bounds, [12.0, 21.0, 10.0, 14.0]);
         let gpu_unsnapped = sprite_to_gpu(&sprite, false);
         assert_eq!(gpu_unsnapped.bounds, [12.4, 20.6, 10.2, 13.8]);
+    }
+
+    #[test]
+    fn render_dimensions_clamp_safely_within_gpu_limits() {
+        assert_eq!(clamp_render_dim(0), 1);
+        assert_eq!(clamp_render_dim(720), 720);
+        assert_eq!(clamp_render_dim(u32::MAX), MAX_RENDER_DIM);
+        assert_eq!(align_up(clamp_render_dim(u32::MAX) * 4, 256), MAX_RENDER_DIM * 4);
     }
 }

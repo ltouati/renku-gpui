@@ -41,6 +41,12 @@ fn font_stem_matches_family(stem: &str, family: &str) -> bool {
     !fam_norm.is_empty() && base_norm == fam_norm
 }
 
+impl Default for RenkuTextSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RenkuTextSystem {
     pub fn new() -> Self {
         let mut loaded = Vec::new();
@@ -180,18 +186,15 @@ impl RenkuTextSystem {
             {
                 continue;
             }
-            if Path::new(path).exists() {
-                if let Ok(bytes) = std::fs::read(path) {
-                    if let Ok(font) =
-                        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-                    {
-                        loaded.push(LoadedFont {
-                            family: family.to_string(),
-                            bold,
-                            font,
-                        });
-                    }
-                }
+            if Path::new(path).exists()
+                && let Ok(bytes) = std::fs::read(path)
+                && let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+            {
+                loaded.push(LoadedFont {
+                    family: family.to_string(),
+                    bold,
+                    font,
+                });
             }
         }
 
@@ -263,7 +266,7 @@ impl PlatformTextSystem for RenkuTextSystem {
         let guard = self.fonts.read();
         let idx = font_id.0.min(guard.len().saturating_sub(1));
         if let Some(loaded) = guard.get(idx) {
-            let units = loaded.font.units_per_em() as f32;
+            let units = loaded.font.units_per_em();
             let lm = loaded.font.horizontal_line_metrics(units);
             let (ascent, descent, line_gap) = match lm {
                 Some(m) => (m.ascent, m.descent, m.line_gap),
@@ -305,7 +308,7 @@ impl PlatformTextSystem for RenkuTextSystem {
         let loaded = guard
             .get(self.get_font_index(font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
-        let units = loaded.font.units_per_em() as f32;
+        let units = loaded.font.units_per_em();
         let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
         Ok(Bounds {
             origin: Point {
@@ -324,7 +327,7 @@ impl PlatformTextSystem for RenkuTextSystem {
         let loaded = guard
             .get(self.get_font_index(font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
-        let units = loaded.font.units_per_em() as f32;
+        let units = loaded.font.units_per_em();
         let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
         Ok(Size {
             width: m.advance_width,
@@ -395,8 +398,10 @@ impl PlatformTextSystem for RenkuTextSystem {
         let mut offset = 0usize;
 
         for run in runs {
-            let end = (offset + run.len).min(text.len());
-            let slice = &text[offset..end];
+            let start = text.floor_char_boundary(offset.min(text.len()));
+            let raw_end = offset.saturating_add(run.len).min(text.len());
+            let end = text.floor_char_boundary(raw_end).max(start);
+            let slice = &text[start..end];
             let font_idx = run.font_id.0.min(guard.len().saturating_sub(1));
             let mut glyphs = Vec::new();
 
@@ -407,10 +412,10 @@ impl PlatformTextSystem for RenkuTextSystem {
                 }
                 let mut prev_char: Option<char> = None;
                 for (rel_idx, ch) in slice.char_indices() {
-                    if let Some(prev) = prev_char {
-                        if let Some(kern) = loaded.font.horizontal_kern(prev, ch, size_f) {
-                            x += kern;
-                        }
+                    if let Some(prev) = prev_char
+                        && let Some(kern) = loaded.font.horizontal_kern(prev, ch, size_f)
+                    {
+                        x += kern;
                     }
                     let gid = loaded.font.lookup_glyph_index(ch);
                     let m = loaded.font.metrics_indexed(gid, size_f);
@@ -420,7 +425,7 @@ impl PlatformTextSystem for RenkuTextSystem {
                             x: px(x),
                             y: px(0.0),
                         },
-                        index: offset + rel_idx,
+                        index: start + rel_idx,
                         is_emoji: false,
                     });
                     x += m.advance_width;
@@ -522,5 +527,21 @@ mod tests {
         let (size, bytes) = ts.rasterize_glyph(&params, bounds).unwrap();
         assert_eq!(bytes.len(), (size.width.0 * size.height.0) as usize);
         assert!(bytes.iter().any(|&b| b > 128), "expected inked pixels for 'R'");
+    }
+
+    #[test]
+    fn layout_line_handles_non_char_boundary_run_without_panicking() {
+        let ts = RenkuTextSystem::new();
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+        let text = "éa"; // 'é' is 2 bytes, so len=1 lands mid-codepoint
+        let layout = ts.layout_line(
+            text,
+            px(16.0),
+            &[
+                FontRun { len: 1, font_id: fid },
+                FontRun { len: 2, font_id: fid },
+            ],
+        );
+        assert_eq!(layout.len, text.len());
     }
 }

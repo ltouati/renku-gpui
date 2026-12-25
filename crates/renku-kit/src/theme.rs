@@ -290,9 +290,27 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Maximum supported native HVIF icon rasterization size (512×512 = 1 MiB BGRA).
+pub const MAX_ICON_SIZE: u32 = 512;
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
+const MAX_SYSTEM_ICON_CACHE_ENTRIES: usize = 128;
+
+type IconCacheMap = HashMap<(String, u32), Option<Arc<RenderImage>>>;
+
+/// Validates `size` against `1..=MAX_ICON_SIZE` and computes the required BGRA
+/// byte buffer length without integer overflow.
+pub fn validated_icon_buf_len(size: u32) -> Option<usize> {
+    if size == 0 || size > MAX_ICON_SIZE {
+        return None;
+    }
+    (size as usize)
+        .checked_mul(size as usize)?
+        .checked_mul(4)
+}
+
 /// Caches rasterized native Haiku HVIF icons (`Arc<RenderImage>`) by `(path, size)`.
 pub struct IconCache {
-    cache: HashMap<(String, u32), Option<Arc<RenderImage>>>,
+    cache: IconCacheMap,
 }
 
 impl Default for IconCache {
@@ -308,12 +326,23 @@ impl IconCache {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     pub fn get_or_load(&mut self, path: &Path, size: u32) -> Option<Arc<RenderImage>> {
         let key = (path.display().to_string(), size);
         if let Some(entry) = self.cache.get(&key) {
             return entry.clone();
         }
         let loaded = load_native_icon(path, size);
+        if self.cache.len() >= MAX_ICON_CACHE_ENTRIES {
+            self.cache.clear();
+        }
         self.cache.insert(key, loaded.clone());
         loaded
     }
@@ -323,35 +352,34 @@ impl IconCache {
 /// `"dialog-information"`, `"dialog-idea"`, `"dialog-error"`) via `BIconUtils::GetSystemIcon`.
 pub fn load_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(String, u32), Option<Arc<RenderImage>>>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<IconCacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (name.to_string(), size);
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(&key)
     {
-        return entry.clone();
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            return entry.clone();
+        }
     }
     let loaded = load_native_system_icon(name, size);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, loaded.clone());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_SYSTEM_ICON_CACHE_ENTRIES {
+        guard.clear();
     }
+    guard.insert(key, loaded.clone());
     loaded
 }
 
 fn load_native_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
+    let byte_len = validated_icon_buf_len(size)?;
     #[cfg(target_os = "haiku")]
     {
         use std::ffi::CString;
+        let out_len = u32::try_from(byte_len).ok()?;
         let c_name = CString::new(name.as_bytes()).ok()?;
-        let mut bgra = vec![0u8; (size * size * 4) as usize];
+        let mut bgra = vec![0u8; byte_len];
         let rc = unsafe {
-            renku_kit_load_system_icon_bgra(
-                c_name.as_ptr(),
-                size,
-                bgra.as_mut_ptr(),
-                bgra.len() as u32,
-            )
+            renku_kit_load_system_icon_bgra(c_name.as_ptr(), size, bgra.as_mut_ptr(), out_len)
         };
         if rc != 0 {
             return None;
@@ -361,19 +389,21 @@ fn load_native_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (name, size);
+        let _ = (name, byte_len);
         None
     }
 }
 
 fn load_native_icon(path: &Path, size: u32) -> Option<Arc<RenderImage>> {
+    let byte_len = validated_icon_buf_len(size)?;
     #[cfg(target_os = "haiku")]
     {
         use std::ffi::CString;
+        let out_len = u32::try_from(byte_len).ok()?;
         let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-        let mut bgra = vec![0u8; (size * size * 4) as usize];
+        let mut bgra = vec![0u8; byte_len];
         let rc = unsafe {
-            renku_kit_load_icon_bgra(c_path.as_ptr(), size, bgra.as_mut_ptr(), bgra.len() as u32)
+            renku_kit_load_icon_bgra(c_path.as_ptr(), size, bgra.as_mut_ptr(), out_len)
         };
         if rc != 0 {
             return None;
@@ -383,7 +413,7 @@ fn load_native_icon(path: &Path, size: u32) -> Option<Arc<RenderImage>> {
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (path, size);
+        let _ = (path, byte_len);
         None
     }
 }
@@ -405,8 +435,10 @@ mod tests {
 
     #[test]
     fn control_look_metrics_match_haiku_formulas() {
-        let mut t = HaikuTheme::default();
-        t.plain_font_size = 12.0;
+        let mut t = HaikuTheme {
+            plain_font_size: 12.0,
+            ..Default::default()
+        };
         let m12 = t.metrics();
         assert_eq!(m12.label_spacing, 6.0);
         assert_eq!(m12.item_spacing, 11.0);
@@ -418,5 +450,26 @@ mod tests {
         assert_eq!(m18.item_spacing, 17.0);
         assert_eq!(m18.button_height, 44.0);
         assert_eq!(m18.list_row_height, 69.0);
+    }
+
+    #[test]
+    fn icon_buffer_validation_rejects_zero_and_u32_wraparound_sizes() {
+        assert_eq!(validated_icon_buf_len(0), None);
+        assert_eq!(validated_icon_buf_len(32), Some(32 * 32 * 4));
+        assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE), Some(512 * 512 * 4));
+        assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE + 1), None);
+        // 32768 * 32768 * 4 wraps to 0 in u32 — must always be rejected
+        assert_eq!(validated_icon_buf_len(32_768), None);
+        assert_eq!(validated_icon_buf_len(u32::MAX), None);
+    }
+
+    #[test]
+    fn icon_cache_enforces_upper_bound() {
+        let mut cache = IconCache::new();
+        for i in 0..(MAX_ICON_CACHE_ENTRIES + 16) {
+            let p = Path::new("/nonexistent").join(format!("icon_{i}"));
+            let _ = cache.get_or_load(&p, 32);
+        }
+        assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
     }
 }

@@ -21,6 +21,8 @@ fn main() {
             .include(format!("{}/storage", inc_os))
             .include(format!("{}/support", inc_os))
             .flag("-std=c++17")
+            .flag("-Wall")
+            .flag("-Wextra")
             .flag("-fno-exceptions")
             .compile("renku_kit_bridge");
         println!("cargo:rustc-link-lib=be");

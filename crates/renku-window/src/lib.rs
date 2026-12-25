@@ -238,8 +238,16 @@ impl Window {
         height: u32,
         row_stride_bytes: u32,
     ) -> Result<(), String> {
-        let min_bytes = (row_stride_bytes as usize).saturating_mul(height as usize);
-        if pixels.len() < min_bytes || row_stride_bytes < width.saturating_mul(4) {
+        if width == 0 || height == 0 {
+            return Err("frame dimensions must be non-zero".to_string());
+        }
+        let min_row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "frame width overflows byte stride".to_string())?;
+        let min_bytes = (row_stride_bytes as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "frame buffer size overflow".to_string())?;
+        if (row_stride_bytes as usize) < min_row_bytes || pixels.len() < min_bytes {
             return Err("pixel buffer too small for dimensions/stride".to_string());
         }
         #[cfg(target_os = "haiku")]
@@ -356,5 +364,14 @@ mod tests {
         let app = App::init("application/x-vnd.RenkuOS-Test").unwrap();
         let mut win = Window::create(&app, "test", 64, 64, WindowFlags::TITLED).unwrap();
         assert!(win.present_bgra(&[0u8; 16], 64, 64, 256).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_dimensions_and_overflowing_stride() {
+        let app = App::init("application/x-vnd.RenkuOS-Test").unwrap();
+        let mut win = Window::create(&app, "test", 64, 64, WindowFlags::TITLED).unwrap();
+        assert!(win.present_bgra(&[0u8; 64], 0, 10, 4).is_err());
+        assert!(win.present_bgra(&[0u8; 64], 10, 0, 40).is_err());
+        assert!(win.present_bgra(&[0u8; 64], u32::MAX / 2, 1, u32::MAX).is_err());
     }
 }

@@ -13,9 +13,19 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SS: usize = 4; // 4x4 = 16 subpixel samples per pixel
+
+/// Upper bound on software AA sprite dimensions (matches `ATLAS_DIM = 1024`,
+/// capping each canvas at 4 MiB and preventing integer overflow or OOM DoS).
+pub const MAX_AA_CANVAS_DIM: u32 = 1024;
+
+/// Maximum number of sprites retained in the global AA sprite cache so
+/// interactive drags/resizes cannot grow memory or GPU atlas slots unboundedly.
+pub const MAX_AA_CACHE_ENTRIES: usize = 512;
 
 /// Lightweight pure-Rust 2D software canvas with 4×4 supersampled antialiasing.
 #[derive(Debug, Clone)]
@@ -28,6 +38,9 @@ pub struct AaCanvas {
 
 impl AaCanvas {
     pub fn new(width: u32, height: u32, fill_rgb: u32, alpha: u8) -> Self {
+        let w = width.clamp(1, MAX_AA_CANVAS_DIM);
+        let h = height.clamp(1, MAX_AA_CANVAS_DIM);
+        let len = (w as usize).saturating_mul(h as usize);
         let px = [
             ((fill_rgb >> 16) & 0xff) as u8,
             ((fill_rgb >> 8) & 0xff) as u8,
@@ -35,14 +48,18 @@ impl AaCanvas {
             alpha,
         ];
         Self {
-            width,
-            height,
-            pixels: vec![px; (width * height) as usize],
+            width: w,
+            height: h,
+            pixels: vec![px; len],
         }
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        self.pixels[(y * self.width + x) as usize]
+        if x >= self.width || y >= self.height {
+            return [0, 0, 0, 0];
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels.get(idx).copied().unwrap_or([0, 0, 0, 0])
     }
 
     #[inline]
@@ -88,6 +105,9 @@ impl AaCanvas {
         let y1 = (cy + radius).ceil().min(self.height as f32) as usize;
         let span = y1.saturating_sub(y0).max(1);
         let rows = haiku_vertical_gradient(stops, span);
+        if rows.is_empty() {
+            return;
+        }
         let r2 = radius * radius;
         for y in 0..self.height {
             let row_idx = (y as usize).saturating_sub(y0).min(rows.len() - 1);
@@ -331,7 +351,10 @@ impl AaCanvas {
 
     /// Convert to a GPUI `RenderImage` (BGRA byte order expected by `gpui-renku`).
     pub fn into_render_image(self) -> Arc<RenderImage> {
-        let mut bgra = Vec::with_capacity((self.width * self.height * 4) as usize);
+        let byte_len = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        let mut bgra = Vec::with_capacity(byte_len);
         for [r, g, b, a] in self.pixels {
             bgra.push(b);
             bgra.push(g);
@@ -344,20 +367,40 @@ impl AaCanvas {
     }
 }
 
-/// Global cache for pure-Rust antialiased widget sprites keyed by deterministic parameters.
+/// Computes a collision-resistant 64-bit cache key for a tagged widget sprite
+/// parameter tuple instead of ad-hoc XOR bit-packing.
+pub fn aa_cache_key<T: Hash>(tag: u32, payload: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    tag.hash(&mut hasher);
+    payload.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn aa_cache() -> &'static Mutex<HashMap<u64, Arc<RenderImage>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bounded global cache for pure-Rust antialiased widget sprites keyed by
+/// deterministic parameters. Builds sprites outside the mutex lock and recovers
+/// cleanly if a previous builder panicked.
 pub fn cached_aa_image<F>(key: u64, build: F) -> Arc<RenderImage>
 where
     F: FnOnce() -> AaCanvas,
 {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some(img) = guard.get(&key) {
-        return img.clone();
+    let cache = aa_cache();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(img) = guard.get(&key) {
+            return img.clone();
+        }
     }
     let img = build().into_render_image();
-    guard.insert(key, img.clone());
-    img
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_AA_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.entry(key).or_insert_with(|| img.clone()).clone()
 }
 
 #[cfg(test)]
@@ -391,5 +434,39 @@ mod tests {
         tri.fill_triangle((0.5, 0.5), (8.5, 0.5), (4.5, 4.5), 0x4d4d4d);
         assert!(tri.pixel(4, 2)[3] == 255);
         assert!(tri.pixel(2, 3)[3] < 255);
+    }
+
+    #[test]
+    fn aa_canvas_handles_empty_stops_and_oob_pixel_without_panicking() {
+        let mut canvas = AaCanvas::new(12, 12, 0xd8d8d8, 255);
+        canvas.fill_circle_vertical_gradient(6.0, 6.0, 4.0, &[]);
+        assert_eq!(canvas.pixel(999, 999), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn aa_canvas_bounds_zero_and_oversized_dimensions() {
+        let tiny = AaCanvas::new(0, 0, 0x000000, 0);
+        assert!(tiny.width >= 1 && tiny.height >= 1);
+        let _img = tiny.into_render_image();
+
+        let huge = AaCanvas::new(100_000, 100_000, 0x000000, 0);
+        assert!(huge.width <= MAX_AA_CANVAS_DIM && huge.height <= MAX_AA_CANVAS_DIM);
+    }
+
+    #[test]
+    fn cached_aa_image_enforces_entry_cap_and_distinct_keys() {
+        assert_ne!(
+            aa_cache_key(1, &(300u32, 0x112233u32)),
+            aa_cache_key(1, &(300u32, 0x112234u32))
+        );
+        for i in 0..(MAX_AA_CACHE_ENTRIES + 32) {
+            let k = aa_cache_key(0x5445_5354, &(i as u64));
+            let _ = cached_aa_image(k, || AaCanvas::new(2, 2, 0xffffff, 255));
+        }
+        let len = aa_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(
+            len <= MAX_AA_CACHE_ENTRIES,
+            "cache exceeded cap: {len} > {MAX_AA_CACHE_ENTRIES}"
+        );
     }
 }
