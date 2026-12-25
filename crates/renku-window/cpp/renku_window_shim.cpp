@@ -223,6 +223,7 @@ public:
 			ev.kind = RENKU_EVENT_MOUSE_WHEEL;
 			ev.x = dx;
 			ev.y = dy;
+			ev.modifiers = static_cast<uint32_t>(modifiers());
 			_PushEvent(ev);
 			return;
 		}
@@ -359,7 +360,10 @@ public:
 		BWindow(frame, title, look, feel, B_ASYNCHRONOUS_CONTROLS),
 		fQueue(std::move(queue)),
 		fScreenFrame(0, 0, -1, -1),
-		fWasFullyOnScreen(true)
+		fWasFullyOnScreen(true),
+		fFullscreen(false),
+		fSavedFrame(frame),
+		fSavedLook(look)
 	{
 		BScreen screen(this);
 		if (screen.IsValid()) {
@@ -375,6 +379,34 @@ public:
 	}
 
 	RenkuSurfaceView* SurfaceView() const { return fView; }
+	bool IsFullscreen() const { return fFullscreen; }
+
+	void SetFullscreen(bool enable)
+	{
+		if (enable == fFullscreen)
+			return;
+		if (enable) {
+			BScreen screen(this);
+			BRect sf = screen.IsValid() ? screen.Frame() : fScreenFrame;
+			if (!sf.IsValid() || sf.Width() <= 0 || sf.Height() <= 0)
+				return;
+			fSavedFrame = Frame();
+			fSavedLook = Look();
+			fFullscreen = true;
+			SetLook(B_NO_BORDER_WINDOW_LOOK);
+			MoveTo(sf.left, sf.top);
+			ResizeTo(sf.Width(), sf.Height());
+			Activate(true);
+		} else {
+			fFullscreen = false;
+			SetLook(fSavedLook);
+			MoveTo(fSavedFrame.left, fSavedFrame.top);
+			ResizeTo(fSavedFrame.Width(), fSavedFrame.Height());
+			Activate(true);
+		}
+		if (fView != nullptr)
+			fView->MakeFocus(true);
+	}
 
 	void ScreenChanged(BRect screenSize, color_space depth) override
 	{
@@ -411,6 +443,10 @@ public:
 			message->FindInt32("key", &key);
 			message->FindString("bytes", &bytes);
 			if (key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE)) {
+				if (fFullscreen) {
+					SetFullscreen(false);
+					return;
+				}
 				RenkuEvent ev = {};
 				ev.kind = RENKU_EVENT_QUIT;
 				if (fQueue != nullptr)
@@ -451,6 +487,9 @@ private:
 	std::shared_ptr<RenkuEventQueue> fQueue;
 	BRect fScreenFrame;
 	bool fWasFullyOnScreen;
+	bool fFullscreen;
+	BRect fSavedFrame;
+	window_look fSavedLook;
 };
 
 } // namespace
@@ -592,6 +631,31 @@ renku_window_set_title(RenkuWindowHandle* handle, const char* title)
 		handle->window->SetTitle(title);
 		handle->window->Unlock();
 	}
+}
+
+int32_t
+renku_window_set_fullscreen(RenkuWindowHandle* handle, int32_t fullscreen)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return -1;
+	if (!handle->window->Lock())
+		return -1;
+	handle->window->SetFullscreen(fullscreen != 0);
+	bool actual = handle->window->IsFullscreen();
+	handle->window->Unlock();
+	return actual ? 1 : 0;
+}
+
+int32_t
+renku_window_is_fullscreen(RenkuWindowHandle* handle)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return 0;
+	if (!handle->window->Lock())
+		return 0;
+	bool actual = handle->window->IsFullscreen();
+	handle->window->Unlock();
+	return actual ? 1 : 0;
 }
 
 int32_t

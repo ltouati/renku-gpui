@@ -52,6 +52,8 @@ RenkuWindowHandle* renku_window_create(const char* title, uint32_t width,
 	uint32_t height, uint32_t flags);
 void    renku_window_destroy(RenkuWindowHandle* handle);
 void    renku_window_set_title(RenkuWindowHandle* handle, const char* title);
+int32_t renku_window_set_fullscreen(RenkuWindowHandle* handle, int32_t fullscreen);
+int32_t renku_window_is_fullscreen(RenkuWindowHandle* handle);
 
 int32_t renku_window_present_bgra(RenkuWindowHandle* handle,
 	const uint8_t* pixels, uint32_t width, uint32_t height,

@@ -71,7 +71,7 @@ pub enum Event {
     MouseMoved { x: f32, y: f32 },
     MouseDown { x: f32, y: f32, buttons: u32, click_count: u32 },
     MouseUp { x: f32, y: f32 },
-    MouseWheel { delta_x: f32, delta_y: f32 },
+    MouseWheel { delta_x: f32, delta_y: f32, modifiers: u32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
     AppearanceChanged,
     DisplayBoundaryChanged,
@@ -111,6 +111,7 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
         6 => Some(Event::MouseWheel {
             delta_x: raw.x,
             delta_y: raw.y,
+            modifiers: raw.modifiers,
         }),
         7 => {
             let end = raw.utf8.iter().position(|&b| b == 0).unwrap_or(raw.utf8.len());
@@ -147,6 +148,11 @@ mod sys {
         ) -> *mut RenkuWindowHandle;
         pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
         pub fn renku_window_set_title(handle: *mut RenkuWindowHandle, title: *const c_char);
+        pub fn renku_window_set_fullscreen(
+            handle: *mut RenkuWindowHandle,
+            fullscreen: i32,
+        ) -> i32;
+        pub fn renku_window_is_fullscreen(handle: *mut RenkuWindowHandle) -> i32;
         pub fn renku_window_present_bgra(
             handle: *mut RenkuWindowHandle,
             pixels: *const u8,
@@ -513,6 +519,28 @@ impl Window {
         }
     }
 
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
+        #[cfg(target_os = "haiku")]
+        {
+            unsafe { sys::renku_window_set_fullscreen(self.raw, i32::from(fullscreen)) > 0 }
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            fullscreen
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        #[cfg(target_os = "haiku")]
+        {
+            unsafe { sys::renku_window_is_fullscreen(self.raw) != 0 }
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            false
+        }
+    }
+
     pub fn poll_event(&mut self) -> Option<Event> {
         #[cfg(target_os = "haiku")]
         {
@@ -606,8 +634,18 @@ mod tests {
             Some(Event::MouseUp { x: 3.0, y: 4.0 })
         );
         assert_eq!(
-            decode_raw_event(&RawEvent { kind: 6, x: -1.0, y: 2.0, ..Default::default() }),
-            Some(Event::MouseWheel { delta_x: -1.0, delta_y: 2.0 })
+            decode_raw_event(&RawEvent {
+                kind: 6,
+                x: -1.0,
+                y: 2.0,
+                modifiers: 0x04,
+                ..Default::default()
+            }),
+            Some(Event::MouseWheel {
+                delta_x: -1.0,
+                delta_y: 2.0,
+                modifiers: 0x04
+            })
         );
         // Full 8-byte UTF-8 array with no NUL terminator decodes cleanly
         let full_utf8 = RawEvent {

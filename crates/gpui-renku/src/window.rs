@@ -87,6 +87,7 @@ pub struct RenkuWindowState {
     pub modifiers: Modifiers,
     pub active: bool,
     pub hovered: bool,
+    pub fullscreen: bool,
     pub appearance: WindowAppearance,
     pub background_appearance: WindowBackgroundAppearance,
     pub input_handler: Option<PlatformInputHandler>,
@@ -164,6 +165,7 @@ impl RenkuWindow {
             modifiers: Modifiers::default(),
             active: true,
             hovered: true,
+            fullscreen: false,
             appearance: appearance_from_dark_flag(renku_window::is_system_dark()),
             background_appearance: WindowBackgroundAppearance::Opaque,
             input_handler: None,
@@ -321,10 +323,16 @@ impl RenkuWindow {
                         }));
                     }
                 }
-                RenkuEvent::MouseWheel { delta_x, delta_y } => {
-                    let (pos, mods) = {
-                        let st = self.state.lock();
-                        (st.mouse_position, st.modifiers)
+                RenkuEvent::MouseWheel {
+                    delta_x,
+                    delta_y,
+                    modifiers,
+                } => {
+                    let mods = decode_haiku_modifiers(modifiers);
+                    let pos = {
+                        let mut st = self.state.lock();
+                        st.modifiers = mods;
+                        st.mouse_position
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::Scroll(ScrollEvent {
@@ -342,6 +350,10 @@ impl RenkuWindow {
                     utf8,
                 } => {
                     if is_escape_key(&utf8, key_code) {
+                        if self.is_fullscreen() {
+                            self.toggle_fullscreen();
+                            continue;
+                        }
                         self.close_native();
                         if let Some(cb) = self.callbacks.borrow_mut().close.take() {
                             cb();
@@ -545,9 +557,21 @@ impl PlatformWindow for RenkuWindow {
 
     fn minimize(&self) {}
     fn zoom(&self) {}
-    fn toggle_fullscreen(&self) {}
+    fn toggle_fullscreen(&self) {
+        let mut st = self.state.lock();
+        let next = !st.fullscreen;
+        if let Some(native) = st.native.as_mut() {
+            st.fullscreen = native.set_fullscreen(next);
+        } else {
+            st.fullscreen = next;
+        }
+    }
     fn is_fullscreen(&self) -> bool {
-        false
+        let mut st = self.state.lock();
+        if let Some(native) = st.native.as_ref() {
+            st.fullscreen = native.is_fullscreen();
+        }
+        st.fullscreen
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
