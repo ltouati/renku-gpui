@@ -1,0 +1,14 @@
+[package]
+name = "renku-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authentic RenkuOS / Haiku Interface Kit widgets for GPUI (HaikuControlLook, BButton, BTextControl, BScrollBar, BListView, BCheckBox, BRadioButton, BSlider, BBox)"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+
+[build-dependencies]
+cc = "1"

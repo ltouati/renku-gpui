@@ -6,6 +6,7 @@ members = [
     "crates/renku-window",
     "crates/renku-blade-window",
     "crates/gpui-renku",
+    "crates/renku-kit",
     "crates/renku-gpui-demo",
 ]
 

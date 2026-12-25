@@ -1,0 +1,263 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Authentic `BScrollBar` state & widget mirroring `src/kits/interface/ScrollBar.cpp`
+//! and `HaikuControlLook::DrawScrollBar*`:
+//! - Proportional thumb with `min_knob_size * (plain_font / 12.0)`
+//! - Double-arrow / single-arrow mode from `get_scroll_bar_info()`
+//! - Interactive thumb drag (`begin_drag` / `drag_to` / `end_drag`)
+//! - Clickable track page-up/page-down & arrow buttons
+
+use crate::theme::{B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, HaikuTheme, tint_color};
+use gpui::{
+    Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
+    rgb,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct ScrollBarState {
+    pub offset: usize,
+    pub total_items: usize,
+    pub visible_items: usize,
+    drag_anchor_y: Option<f32>,
+    drag_anchor_offset: usize,
+}
+
+impl ScrollBarState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_bounds(&mut self, total_items: usize, visible_items: usize) {
+        self.total_items = total_items;
+        self.visible_items = visible_items.max(1);
+        self.clamp();
+    }
+
+    pub fn max_offset(&self) -> usize {
+        self.total_items.saturating_sub(self.visible_items)
+    }
+
+    pub fn is_scrollable(&self) -> bool {
+        self.total_items > self.visible_items
+    }
+
+    pub fn clamp(&mut self) {
+        let max = self.max_offset();
+        if self.offset > max {
+            self.offset = max;
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = self.max_offset() as isize;
+        self.offset = (self.offset as isize + delta).clamp(0, max) as usize;
+    }
+
+    pub fn ensure_visible(&mut self, index: usize) {
+        if index < self.offset {
+            self.offset = index;
+        } else if self.visible_items > 0 && index >= self.offset + self.visible_items {
+            self.offset = index + 1 - self.visible_items;
+        }
+        self.clamp();
+    }
+
+    pub fn begin_drag(&mut self, mouse_y: f32) {
+        self.drag_anchor_y = Some(mouse_y);
+        self.drag_anchor_offset = self.offset;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag_anchor_y.is_some()
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag_anchor_y = None;
+    }
+
+    /// Update scroll offset while dragging the thumb across `travel_px` available pixels.
+    pub fn drag_to(&mut self, mouse_y: f32, travel_px: f32) -> bool {
+        let Some(anchor_y) = self.drag_anchor_y else {
+            return false;
+        };
+        let max = self.max_offset();
+        if max == 0 || travel_px <= 1.0 {
+            return false;
+        }
+        let dy = mouse_y - anchor_y;
+        let delta_items = ((dy / travel_px) * (max as f32)).round() as isize;
+        let next = (self.drag_anchor_offset as isize + delta_items).clamp(0, max as isize) as usize;
+        if next != self.offset {
+            self.offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Compute `(thumb_top, thumb_height, travel_px)` for a track of height `track_h`.
+    pub fn thumb_geometry(&self, track_h: f32, proportional: bool, min_knob: f32) -> (f32, f32, f32) {
+        let track = track_h.max(min_knob);
+        let thumb_h = if proportional && self.total_items > 0 {
+            ((self.visible_items as f32 / self.total_items as f32) * track).clamp(min_knob, track)
+        } else {
+            (min_knob * 1.6).min(track)
+        };
+        let travel = (track - thumb_h).max(0.0);
+        let max = self.max_offset();
+        let top = if max == 0 {
+            0.0
+        } else {
+            (self.offset as f32 / max as f32) * travel
+        };
+        (top, thumb_h, travel)
+    }
+}
+
+/// Render an authentic Haiku vertical `BScrollBar` matching `HaikuControlLook`.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_vertical_scrollbar<FStep, FPage, FThumb>(
+    theme: &HaikuTheme,
+    state: &ScrollBarState,
+    total_height: f32,
+    on_step: FStep,
+    on_page: FPage,
+    on_thumb_down: FThumb,
+) -> Div
+where
+    FStep: Fn(isize, &mut Window, &mut gpui::App) + Clone + 'static,
+    FPage: Fn(isize, &mut Window, &mut gpui::App) + Clone + 'static,
+    FThumb: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let m = theme.metrics();
+    let breadth = m.scrollbar_breadth;
+    let arrow_count = if theme.double_arrows { 4.0 } else { 2.0 };
+    let track_h = (total_height - arrow_count * breadth).max(m.min_knob_size);
+    let (thumb_top, thumb_h, _travel) =
+        state.thumb_geometry(track_h, theme.proportional_scrollbar, m.min_knob_size);
+
+    let track_bg = tint_color(theme.panel_bg, B_DARKEN_1_TINT);
+    let border_col = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
+    let thumb_bg = theme.scrollbar_thumb;
+    let thumb_hi = tint_color(thumb_bg, B_LIGHTEN_2_TINT);
+    let arrow_bg = theme.control_bg;
+    let arrow_fg = theme.control_text;
+    let page = state.visible_items.max(1) as isize;
+
+    let make_arrow = |glyph: &'static str, delta: isize, cb: FStep| {
+        div()
+            .w_full()
+            .h(px(breadth))
+            .pb(px(1.0))
+            .bg(rgb(arrow_bg))
+            .border_b_1()
+            .border_color(rgb(border_col))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((breadth * 0.62).clamp(9.0, 12.0)))
+            .text_color(rgb(arrow_fg))
+            .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                cb(delta, win, cx);
+            })
+            .child(glyph)
+    };
+
+    let page_up = on_page.clone();
+    let page_dn = on_page;
+
+    let mut bar = div()
+        .w(px(breadth))
+        .h_full()
+        .bg(rgb(track_bg))
+        .border_l_1()
+        .border_color(rgb(border_col))
+        .flex()
+        .flex_col()
+        .child(make_arrow("^", -1, on_step.clone()));
+
+    if theme.double_arrows {
+        bar = bar.child(make_arrow("v", 1, on_step.clone()));
+    }
+
+    bar = bar.child(
+        div()
+            .flex_1()
+            .w_full()
+            .bg(rgb(track_bg))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(thumb_top))
+                    .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                        page_up(-page, win, cx);
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(thumb_h))
+                    .bg(rgb(thumb_bg))
+                    .border_1()
+                    .border_color(rgb(border_col))
+                    .on_mouse_down(MouseButton::Left, on_thumb_down)
+                    .child(
+                        div()
+                            .size_full()
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(rgb(thumb_hi))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .child(div().w(px(6.0)).h(px(1.0)).bg(rgb(border_col)))
+                            .child(div().w(px(6.0)).h(px(1.0)).bg(rgb(border_col))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .on_mouse_down(MouseButton::Left, move |_ev, win, cx| {
+                        page_dn(page, win, cx);
+                    }),
+            ),
+    );
+
+    if theme.double_arrows {
+        bar = bar.child(make_arrow("^", -1, on_step.clone()));
+    }
+    bar.child(make_arrow("v", 1, on_step))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumb_drag_and_ensure_visible_match_bscrollbar_behavior() {
+        let mut sb = ScrollBarState::new();
+        sb.update_bounds(20, 5);
+        assert!(sb.is_scrollable());
+        assert_eq!(sb.max_offset(), 15);
+
+        let (top0, h, travel) = sb.thumb_geometry(200.0, true, 15.0);
+        assert_eq!(top0, 0.0);
+        assert!((h - 50.0).abs() < 0.01);
+        assert!((travel - 150.0).abs() < 0.01);
+
+        sb.begin_drag(100.0);
+        assert!(sb.drag_to(150.0, travel)); // 1/3 down -> offset 5
+        assert_eq!(sb.offset, 5);
+        sb.end_drag();
+        assert!(!sb.is_dragging());
+
+        sb.ensure_visible(18);
+        assert_eq!(sb.offset, 14);
+    }
+}

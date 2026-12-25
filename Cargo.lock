@@ -2465,6 +2465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "renku-kit"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gpui",
+ "image",
+ "smallvec",
+]
+
+[[package]]
 name = "renku-vulkan-smoke"
 version = "0.1.0"
 dependencies = [
