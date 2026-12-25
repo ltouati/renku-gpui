@@ -1,8 +1,19 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+//! Phase 0A.2 & 0B.1 RenkuOS Rust toolchain + Vulkan smoke test:
+//! 1. Multi-threaded `std` (`std::thread`, `mpsc`, `Mutex`) + file locking (`flock`)
+//! 2. C-FFI call into `libroot` (`getpid`)
+//! 3. Dynamic `ash` Vulkan loader (`libvulkan.so` + physical device probe)
+
 use ash::vk;
 use std::ffi::CStr;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+unsafe extern "C" {
+    fn getpid() -> i32;
+}
 
 fn format_api_version(version: u32) -> String {
     format!(
@@ -11,6 +22,78 @@ fn format_api_version(version: u32) -> String {
         vk::api_version_minor(version),
         vk::api_version_patch(version)
     )
+}
+
+/// Verifies multi-threaded `std` scheduling, mutexes, and channels across 4 threads.
+fn check_multithreaded_std() -> Result<u64, String> {
+    let shared = Arc::new(Mutex::new(0u64));
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::with_capacity(4);
+
+    for tid in 1u64..=4 {
+        let shared_c = Arc::clone(&shared);
+        let tx_c = tx.clone();
+        handles.push(thread::spawn(move || {
+            let subtotal: u64 = (1..=100).map(|i| i * tid).sum();
+            *shared_c.lock().unwrap_or_else(|e| e.into_inner()) += subtotal;
+            let _ = tx_c.send(subtotal);
+        }));
+    }
+    drop(tx);
+
+    for h in handles {
+        h.join().map_err(|_| "worker thread panicked".to_string())?;
+    }
+    let chan_sum: u64 = rx.iter().sum();
+    let mutex_sum = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    let expected: u64 = (1u64..=4).map(|tid| (1u64..=100).map(|i| i * tid).sum::<u64>()).sum();
+    if chan_sum != expected || mutex_sum != expected {
+        return Err(format!(
+            "multithreaded sum mismatch: chan={chan_sum}, mutex={mutex_sum}, expected={expected}"
+        ));
+    }
+    Ok(mutex_sum)
+}
+
+/// Verifies direct C-FFI linkage to POSIX/libroot (`getpid`).
+fn check_c_ffi_pid() -> Result<i32, String> {
+    // SAFETY: POSIX `getpid()` has no preconditions and always returns the current PID.
+    let pid = unsafe { getpid() };
+    if pid <= 0 {
+        return Err(format!("invalid pid from C FFI getpid(): {pid}"));
+    }
+    Ok(pid)
+}
+
+/// RAII guard that removes a temporary test file on drop.
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Verifies `std::fs::File::try_lock()` (Haiku `flock` patch in Rust 1.99+).
+fn check_file_locking() -> Result<(), String> {
+    let pid = check_c_ffi_pid()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("renku_rust_flock_{pid}_{nanos}.tmp"));
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to create lock test file: {e}"))?;
+    let _guard = TempFileGuard(path);
+    file.try_lock()
+        .map_err(|e| format!("File::try_lock() failed: {e}"))?;
+    file.unlock()
+        .map_err(|e| format!("File::unlock() failed: {e}"))?;
+    Ok(())
 }
 
 fn probe_vulkan() -> Result<Vec<(String, String, bool)>, String> {
@@ -51,19 +134,50 @@ fn probe_vulkan() -> Result<Vec<(String, String, bool)>, String> {
 }
 
 fn main() {
-    println!("RenkuOS Phase 0B.1 Vulkan (ash) Headless Smoke Test");
+    let require_vulkan = !std::env::args().any(|a| a == "--allow-no-vulkan");
+    println!("RenkuOS Phase 0A.2 / 0B.1 Rust Toolchain + Vulkan Smoke Test");
+
+    match check_multithreaded_std() {
+        Ok(sum) => println!("  [PASS] Multi-threaded std (4 threads, Mutex + mpsc): sum={sum}"),
+        Err(err) => {
+            eprintln!("  [FAIL] Multi-threaded std: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    match check_c_ffi_pid() {
+        Ok(pid) => println!("  [PASS] C-FFI (libroot getpid): pid={pid}"),
+        Err(err) => {
+            eprintln!("  [FAIL] C-FFI: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    match check_file_locking() {
+        Ok(()) => println!("  [PASS] std::fs::File flock (try_lock/unlock)"),
+        Err(err) => {
+            eprintln!("  [FAIL] File locking: {err}");
+            std::process::exit(1);
+        }
+    }
+
     match probe_vulkan() {
         Ok(devices) => {
-            println!("  Found {} Vulkan physical device(s):", devices.len());
+            println!(
+                "  [PASS] Vulkan (ash) loaded: {} physical device(s):",
+                devices.len()
+            );
             for (idx, (name, api, compute)) in devices.iter().enumerate() {
-                println!(
-                    "    [{idx}] {name} (Vulkan {api}, compute={compute})"
-                );
+                println!("    [{idx}] {name} (Vulkan {api}, compute={compute})");
             }
         }
         Err(err) => {
-            eprintln!("  [ERROR] {err}");
-            std::process::exit(1);
+            if require_vulkan {
+                eprintln!("  [FAIL] Vulkan (ash): {err}");
+                std::process::exit(1);
+            } else {
+                println!("  [SKIP] Vulkan (ash) not present on image (--allow-no-vulkan): {err}");
+            }
         }
     }
 }
@@ -76,5 +190,12 @@ mod tests {
     fn formats_vulkan_version_correctly() {
         assert_eq!(format_api_version(vk::API_VERSION_1_2), "1.2.0");
         assert_eq!(format_api_version(vk::API_VERSION_1_3), "1.3.0");
+    }
+
+    #[test]
+    fn multithreaded_std_c_ffi_and_flock_checks_pass() {
+        assert_eq!(check_multithreaded_std().unwrap(), 50_500);
+        assert!(check_c_ffi_pid().unwrap() > 0);
+        check_file_locking().unwrap();
     }
 }

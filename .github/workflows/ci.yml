@@ -1,0 +1,60 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-check:
+    name: Tests, Clippy, Safety & Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system fonts for text layout tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+
+      - name: Install pinned nightly toolchain & clippy
+        run: |
+          rustup show
+          rustup component add clippy
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --target x86_64-unknown-linux-gnu --workspace
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
+
+      - name: Verify SPDX headers & #![forbid(unsafe_code)]
+        run: |
+          set -euo pipefail
+          for f in $(git ls-files | grep -E '\.(rs|cpp|c|h|py|sh)$'); do
+            head -n 5 "$f" | grep -q 'SPDX-License-Identifier' || { echo "Missing SPDX: $f"; exit 1; }
+          done
+          for crate_root in \
+            crates/renku-kit/src/lib.rs \
+            crates/renku-kit-gallery/src/main.rs \
+            crates/renku-kit-gallery/src/bin/renku-kit-diff.rs \
+            crates/renku-gpui-demo/src/main.rs; do
+            grep -q '^#!\[forbid(unsafe_code)\]' "$crate_root" || { echo "Missing forbid(unsafe_code): $crate_root"; exit 1; }
+          done
+
+      - name: Validate rust_bin-1.99.0.recipe & cargo LIBRARY_PATH wrapper
+        run: |
+          set -euo pipefail
+          recipe="packaging/rust_bin-1.99.0.recipe"
+          ! grep -q '[[:blank:]]$' "$recipe"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/bin" "$tmp/develop/tools/rust/bin"
+          printf '#!/bin/sh\nprintf "LP=%%s ARGS=%%s\\n" "$LIBRARY_PATH" "$*"\n' > "$tmp/develop/tools/rust/bin/cargo"
+          chmod 755 "$tmp/develop/tools/rust/bin/cargo"
+          awk '/^#!/,/^EOF$/' "$recipe" | grep -v '^EOF$' > "$tmp/bin/cargo"
+          chmod 755 "$tmp/bin/cargo"
+          env -u LIBRARY_PATH "$tmp/bin/cargo" --version | grep -q '/boot/system/lib'
+          LIBRARY_PATH=/custom/lib "$tmp/bin/cargo" check | grep -q '^LP=/custom/lib ARGS=check$'

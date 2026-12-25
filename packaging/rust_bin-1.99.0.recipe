@@ -3,49 +3,52 @@ DESCRIPTION="Rust is a systems programming language that runs blazingly fast, \
 prevents almost all crashes*, and eliminates data races."
 HOMEPAGE="https://www.rust-lang.org/"
 COPYRIGHT="2026 The Rust Project Developers"
-LICENSE="MIT"
+LICENSE="MIT
+	Apache v2"
 REVISION="1"
 
 SOURCE_URI="https://github.com/duncanmcqueen/rust-on-haiku/releases/download/$portVersion/rust-$portVersion-x86_64-unknown-haiku.tar.xz"
 CHECKSUM_SHA256="b7bf61492da5da972c081e77625e2ea7f9cbbf9c761553b84014be9543fa8006"
 SOURCE_DIR="rust-$portVersion-x86_64-unknown-haiku"
 
-ARCHITECTURES="!x86_gcc2 !x86 x86_64"
+ARCHITECTURES="!x86_gcc2 x86_64"
 DISABLE_SOURCE_PACKAGE=yes
 
-cargoVersion="0.99.0"
-rustfmtVersion="1.8.0"
+cargoVersion="0.100.0"
+rustfmtVersion="1.10.0"
 clippyVersion="0.1.99"
 
 PROVIDES="
-	rust_bin = $portVersion
-	cmd:rustc = $portVersion
-	cmd:rustdoc = $portVersion
-	cmd:rustfmt = $portVersion
-	cmd:rust_demangler = $portVersion
-	cmd:cargo = $cargoVersion
-	cmd:cargo_clippy = $clippyVersion
-	cmd:cargo_fmt = $cargoVersion
-	cmd:clippy_driver = $clippyVersion
+	rust_bin$secondaryArchSuffix = $portVersion
+	cmd:rustc$secondaryArchSuffix = $portVersion
+	cmd:rustdoc$secondaryArchSuffix = $portVersion
+	cmd:rustfmt$secondaryArchSuffix = $rustfmtVersion
+	cmd:rust_gdb$secondaryArchSuffix = $portVersion
+	cmd:rust_gdbgui$secondaryArchSuffix = $portVersion
+	cmd:rust_lldb$secondaryArchSuffix = $portVersion
+	cmd:cargo$secondaryArchSuffix = $cargoVersion
+	cmd:cargo_clippy$secondaryArchSuffix = $clippyVersion
+	cmd:cargo_fmt$secondaryArchSuffix = $cargoVersion
+	cmd:clippy_driver$secondaryArchSuffix = $clippyVersion
 	"
 
 REQUIRES="
-	haiku
-	lib:libcrypto >= 3
-	lib:libcurl
-	lib:libssh2
-	lib:libssl >= 3
-	lib:libz
+	haiku$secondaryArchSuffix
+	lib:libcrypto$secondaryArchSuffix >= 3
+	lib:libcurl$secondaryArchSuffix
+	lib:libssh2$secondaryArchSuffix
+	lib:libssl$secondaryArchSuffix >= 3
+	lib:libz$secondaryArchSuffix
 	"
 CONFLICTS="
-	rust
+	rust$secondaryArchSuffix
 	"
 
 BUILD_REQUIRES="
-	haiku_devel
+	haiku${secondaryArchSuffix}_devel
 	"
 
-relativeInstallDir="develop/tools/rust"
+relativeInstallDir="develop/tools$secondaryArchSubDir/rust"
 installDir="$prefix/$relativeInstallDir"
 
 INSTALL()
@@ -57,13 +60,13 @@ INSTALL()
 		--sysconfdir=$dataDir \
 		--disable-ldconfig
 
-	# move zsh completions if present
+	# move zsh data to the datadir
 	if [ -d "$installDir/share/zsh" ]; then
 		mv $installDir/share/zsh $dataDir
 	fi
 	rm -rf $installDir/share
 
-	# clean out unnecessary installer metadata
+	# clean out unnecessary files created by the rust installer
 	rm -f $installDir/lib/rustlib/components
 	rm -f $installDir/lib/rustlib/install.log
 	rm -f $installDir/lib/rustlib/manifest-*
@@ -72,9 +75,8 @@ INSTALL()
 
 	# link the binaries in $binDir
 	mkdir -p $binDir
-	for f in cargo-clippy cargo-fmt clippy-driver rust-analyzer \
-	         rust-demangler rust-gdb rust-gdbgui rust-lldb rustc rustdoc \
-	         rustfmt; do
+	for f in cargo-clippy cargo-fmt clippy-driver rust-gdb rust-gdbgui \
+	         rust-lldb rustc rustdoc rustfmt; do
 		if [ -e "$installDir/bin/$f" ]; then
 			symlinkRelative -sfn $installDir/bin/$f $binDir
 		fi
@@ -83,15 +85,19 @@ INSTALL()
 	# Wrap cargo so that when LIBRARY_PATH is unset (e.g., over SSH),
 	# Haiku's default system library paths remain searchable when cargo
 	# prepends Rust's lib directory (fixes RenkuOS/Source#97).
-	cat > $binDir/cargo << 'EOF'
+	cat > "$binDir/cargo" << 'EOF'
 #!/bin/sh
 if [ -z "$LIBRARY_PATH" ]; then
-	export LIBRARY_PATH="/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib:/boot/system/lib"
+	LIBRARY_PATH="/boot/home/config/non-packaged/lib:/boot/home/config/lib"
+	LIBRARY_PATH="$LIBRARY_PATH:/boot/system/non-packaged/lib:/boot/system/lib"
+	export LIBRARY_PATH
 fi
-exec /boot/system/develop/tools/rust/bin/cargo "$@"
+bindir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$bindir/../develop/tools/rust/bin/cargo" "$@"
 EOF
-	chmod 755 $binDir/cargo
+	chmod 755 "$binDir/cargo"
 
-	# make sure runtime_loader can find libraries relative to the binaries
+	# make sure runtime_loader can find the libraries in the lib dir relative
+	# to the binaries
 	symlinkRelative -sfn $installDir/lib $installDir/bin/lib
 }
