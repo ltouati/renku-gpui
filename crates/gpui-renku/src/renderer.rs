@@ -9,7 +9,7 @@
 use crate::atlas::{ATLAS_DIM, RenkuAtlas};
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
-use gpui::{Hsla, MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
+use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
 
 const MAX_QUADS: usize = 2048;
 const MAX_SPRITES: usize = 4096;
@@ -382,39 +382,209 @@ impl gpu::ShaderData for SpriteShaderData {
 
 const MAX_RENDER_DIM: u32 = 8192;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawBackground {
-    tag: u32,
-    color_space: u32,
-    solid: Hsla,
-    _rest: [u32; 12],
-}
+/// Safe `serde::Serializer` extracting `gpui::Background`'s `pub(crate) solid`
+/// color without `unsafe` pointer casting or layout assumptions across `gpui`
+/// versions. `gpui::Hsla` serializes via `Rgba::serialize` as `"#rrggbbaa"`.
+mod solid_bg_extract {
+    use gpui::Rgba;
+    use serde::ser::{self, Serialize, SerializeStruct};
+    use std::fmt;
 
-const _: () = {
-    assert!(std::mem::size_of::<RawBackground>() <= std::mem::size_of::<gpui::Background>());
-    assert!(std::mem::align_of::<RawBackground>() <= std::mem::align_of::<gpui::Background>());
-    assert!(std::mem::size_of::<gpui::ScaledPixels>() == std::mem::size_of::<f32>());
-    assert!(std::mem::align_of::<gpui::ScaledPixels>() == std::mem::align_of::<f32>());
-};
+    #[derive(Debug)]
+    struct ExtractErr;
+
+    impl fmt::Display for ExtractErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("background extract error")
+        }
+    }
+
+    impl std::error::Error for ExtractErr {}
+    impl ser::Error for ExtractErr {
+        fn custom<T: fmt::Display>(_msg: T) -> Self {
+            Self
+        }
+    }
+
+    fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
+        let hex = s.strip_prefix('#')?;
+        if hex.len() != 8 {
+            return None;
+        }
+        let val = u32::from_str_radix(hex, 16).ok()?;
+        let rgba: Rgba = gpui::rgba(val);
+        Some([rgba.r, rgba.g, rgba.b, rgba.a])
+    }
+
+    struct RgbaStrSink<'a>(&'a mut [f32; 4]);
+
+    impl ser::Serializer for RgbaStrSink<'_> {
+        type Ok = ();
+        type Error = ExtractErr;
+        type SerializeSeq = ser::Impossible<(), ExtractErr>;
+        type SerializeTuple = ser::Impossible<(), ExtractErr>;
+        type SerializeTupleStruct = ser::Impossible<(), ExtractErr>;
+        type SerializeTupleVariant = ser::Impossible<(), ExtractErr>;
+        type SerializeMap = ser::Impossible<(), ExtractErr>;
+        type SerializeStruct = ser::Impossible<(), ExtractErr>;
+        type SerializeStructVariant = ser::Impossible<(), ExtractErr>;
+
+        fn serialize_str(self, v: &str) -> Result<(), ExtractErr> {
+            if let Some(rgba) = parse_hex_rgba(v) {
+                *self.0 = rgba;
+            }
+            Ok(())
+        }
+
+        fn serialize_bool(self, _: bool) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i8(self, _: i8) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i16(self, _: i16) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i32(self, _: i32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i64(self, _: i64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u8(self, _: u8) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u16(self, _: u16) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u32(self, _: u32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u64(self, _: u64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_f32(self, _: f32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_f64(self, _: f64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_char(self, _: char) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_none(self) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit(self) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, ExtractErr> { Err(ExtractErr) }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, ExtractErr> { Err(ExtractErr) }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, ExtractErr> { Err(ExtractErr) }
+        fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, ExtractErr> { Err(ExtractErr) }
+    }
+
+    struct BgSink<'a>(&'a mut [f32; 4]);
+
+    impl SerializeStruct for BgSink<'_> {
+        type Ok = ();
+        type Error = ExtractErr;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), ExtractErr> {
+            if key == "solid" {
+                value.serialize(RgbaStrSink(self.0))?;
+            }
+            Ok(())
+        }
+
+        fn end(self) -> Result<(), ExtractErr> {
+            Ok(())
+        }
+    }
+
+    impl<'a> ser::Serializer for BgSink<'a> {
+        type Ok = ();
+        type Error = ExtractErr;
+        type SerializeSeq = ser::Impossible<(), ExtractErr>;
+        type SerializeTuple = ser::Impossible<(), ExtractErr>;
+        type SerializeTupleStruct = ser::Impossible<(), ExtractErr>;
+        type SerializeTupleVariant = ser::Impossible<(), ExtractErr>;
+        type SerializeMap = ser::Impossible<(), ExtractErr>;
+        type SerializeStruct = BgSink<'a>;
+        type SerializeStructVariant = ser::Impossible<(), ExtractErr>;
+
+        fn serialize_struct(
+            self,
+            _name: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeStruct, ExtractErr> {
+            Ok(self)
+        }
+
+        fn serialize_bool(self, _: bool) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i8(self, _: i8) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i16(self, _: i16) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i32(self, _: i32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_i64(self, _: i64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u8(self, _: u8) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u16(self, _: u16) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u32(self, _: u32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_u64(self, _: u64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_f32(self, _: f32) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_f64(self, _: f64) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_char(self, _: char) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_str(self, _: &str) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_none(self) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit(self) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), ExtractErr> { Ok(()) }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, ExtractErr> { Err(ExtractErr) }
+        fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, ExtractErr> { Err(ExtractErr) }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, ExtractErr> { Err(ExtractErr) }
+        fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, ExtractErr> { Err(ExtractErr) }
+    }
+
+    pub fn extract_rgba(bg: &gpui::Background) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        let _ = bg.serialize(BgSink(&mut out));
+        out
+    }
+}
 
 fn extract_solid_rgba(quad: &Quad) -> [f32; 4] {
-    // SAFETY: compile-time const assertions above guarantee RawBackground fits
-    // within and respects the alignment of gpui::Background.
-    let raw: RawBackground =
-        unsafe { std::ptr::read((&quad.background as *const gpui::Background).cast()) };
-    let rgba: Rgba = raw.solid.into();
-    [rgba.r, rgba.g, rgba.b, rgba.a]
+    solid_bg_extract::extract_rgba(&quad.background)
 }
 
+#[inline]
 fn sp_f32(v: gpui::ScaledPixels) -> f32 {
-    // SAFETY: compile-time const assertions above guarantee ScaledPixels is
-    // layout-identical to f32.
-    unsafe { std::mem::transmute::<gpui::ScaledPixels, f32>(v) }
+    v.0
 }
 
 fn clamp_render_dim(dim: u32) -> u32 {
     dim.clamp(1, MAX_RENDER_DIM)
+}
+
+/// Bounds-checked write into a Blade `Memory::Shared` GPU buffer.
+fn write_shared_buffer(
+    context: &gpu::Context,
+    buf: gpu::Buffer,
+    capacity_bytes: usize,
+    src: &[u8],
+) {
+    let len = src.len().min(capacity_bytes);
+    if len == 0 {
+        return;
+    }
+    let dst = buf.data();
+    assert!(!dst.is_null(), "Blade shared GPU buffer pointer is null");
+    // SAFETY: `buf` was allocated with `Memory::Shared` of `capacity_bytes`
+    // bytes, `dst` is non-null, `len <= src.len()` and `len <= capacity_bytes`,
+    // and `src` is a separate CPU slice that cannot overlap mapped GPU memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
+    }
+    context.sync_buffer(buf);
+}
+
+/// Bounds-checked read from a completed Blade `Memory::Shared` readback buffer.
+fn read_shared_buffer<'a>(buf: gpu::Buffer, capacity_bytes: usize, len: usize) -> &'a [u8] {
+    let n = len.min(capacity_bytes);
+    let ptr = buf.data();
+    assert!(!ptr.is_null(), "Blade readback GPU buffer pointer is null");
+    // SAFETY: `buf` is a live `Memory::Shared` buffer of `capacity_bytes` bytes
+    // whose GPU transfer completed (`wait_for` succeeded) before this read.
+    unsafe { std::slice::from_raw_parts(ptr, n) }
 }
 
 pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
@@ -893,12 +1063,12 @@ impl RenkuBladeRenderer {
 
         if !quads.is_empty() {
             let bytes = bytemuck::cast_slice(&quads);
-            let max_bytes = MAX_QUADS * std::mem::size_of::<GpuQuad>();
-            let copy_len = bytes.len().min(max_bytes);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.quad_buffer.data(), copy_len);
-            }
-            self.context.sync_buffer(self.quad_buffer);
+            write_shared_buffer(
+                &self.context,
+                self.quad_buffer,
+                MAX_QUADS * std::mem::size_of::<GpuQuad>(),
+                bytes,
+            );
         }
 
         let snap = self.text_config.snap_to_pixels;
@@ -914,16 +1084,12 @@ impl RenkuBladeRenderer {
 
         if !sprites.is_empty() {
             let bytes = bytemuck::cast_slice(&sprites);
-            let max_bytes = MAX_SPRITES * std::mem::size_of::<GpuSprite>();
-            let copy_len = bytes.len().min(max_bytes);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.sprite_buffer.data(),
-                    copy_len,
-                );
-            }
-            self.context.sync_buffer(self.sprite_buffer);
+            write_shared_buffer(
+                &self.context,
+                self.sprite_buffer,
+                MAX_SPRITES * std::mem::size_of::<GpuSprite>(),
+                bytes,
+            );
         }
 
         let mut order_and_poly: Vec<(u32, GpuSprite)> = scene
@@ -939,45 +1105,25 @@ impl RenkuBladeRenderer {
 
         if !poly_sprites.is_empty() {
             let bytes = bytemuck::cast_slice(&poly_sprites);
-            let max_bytes = MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>();
-            let copy_len = bytes.len().min(max_bytes);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    self.poly_buffer.data(),
-                    copy_len,
-                );
-            }
-            self.context.sync_buffer(self.poly_buffer);
+            write_shared_buffer(
+                &self.context,
+                self.poly_buffer,
+                MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>(),
+                bytes,
+            );
         }
 
         let mut upload_atlas = false;
         let mono_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize);
         atlas.upload_if_dirty(|pixels| {
-            let copy_len = pixels.len().min(mono_cap);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr(),
-                    self.atlas_staging.data(),
-                    copy_len,
-                );
-            }
-            self.context.sync_buffer(self.atlas_staging);
+            write_shared_buffer(&self.context, self.atlas_staging, mono_cap, pixels);
             upload_atlas = true;
         });
 
         let mut upload_poly = false;
         let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
         atlas.upload_polychrome_if_dirty(|pixels| {
-            let copy_len = pixels.len().min(poly_cap);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr(),
-                    self.poly_staging.data(),
-                    copy_len,
-                );
-            }
-            self.context.sync_buffer(self.poly_staging);
+            write_shared_buffer(&self.context, self.poly_staging, poly_cap, pixels);
             upload_poly = true;
         });
 
@@ -1112,8 +1258,8 @@ impl RenkuBladeRenderer {
         let ok = self.context.wait_for(&sp, 5000);
         assert!(ok, "GPUI Blade frame wait timed out");
 
-        let total = (self.bytes_per_row as usize) * (self.height as usize);
-        unsafe { std::slice::from_raw_parts(self.readback.data(), total) }
+        let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
+        read_shared_buffer(self.readback, total, total)
     }
 }
 
@@ -1160,13 +1306,13 @@ mod tests {
         );
     }
     use gpui::{
-        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels, Point,
-        ScaledPixels, Size, TileId, TransformationMatrix,
+        AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, DevicePixels, Hsla,
+        Point, ScaledPixels, Size, TileId, TransformationMatrix,
     };
 
     #[test]
     fn sprite_to_gpu_snaps_fractional_glyph_bounds_to_integers() {
-        let sp = |v: f32| unsafe { std::mem::transmute::<f32, ScaledPixels>(v) };
+        let sp = ScaledPixels;
         let sprite = MonochromeSprite {
             order: 1,
             animation: Default::default(),
@@ -1225,5 +1371,16 @@ mod tests {
         assert_eq!(clamp_render_dim(720), 720);
         assert_eq!(clamp_render_dim(u32::MAX), MAX_RENDER_DIM);
         assert_eq!(align_up(clamp_render_dim(u32::MAX) * 4, 256), MAX_RENDER_DIM * 4);
+    }
+
+    #[test]
+    fn safe_background_extractor_matches_exact_rgba_without_unsafe() {
+        let bg: gpui::Background = gpui::rgba(0x33669880).into();
+        let got = solid_bg_extract::extract_rgba(&bg);
+        let expected: Rgba = gpui::rgba(0x33669880);
+        assert!((got[0] - expected.r).abs() < 1e-3);
+        assert!((got[1] - expected.g).abs() < 1e-3);
+        assert!((got[2] - expected.b).abs() < 1e-3);
+        assert!((got[3] - expected.a).abs() < 1e-3);
     }
 }

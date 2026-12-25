@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#![forbid(unsafe_code)]
+
 //! Headless 32-widget GPUI renderer covering every `renku-kit` widget and
 //! `ControlState` (normal, default, pressed, focused, disabled, on/off,
 //! 0%/68%/100%) at exact fixed coordinates for pixel-by-pixel comparison

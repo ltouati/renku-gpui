@@ -6,6 +6,7 @@ use std::env;
 fn main() {
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.h");
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.cpp");
+    println!("cargo:rerun-if-changed=cpp/renku_kit_bridge.cpp");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "haiku" {
@@ -24,10 +25,13 @@ fn main() {
         .cpp(true)
         .compiler(&gxx)
         .file("cpp/renku_window_shim.cpp")
+        .file("cpp/renku_kit_bridge.cpp")
         .include("cpp")
+        .include(&headers)
         .include(format!("{headers}/os"))
         .include(format!("{headers}/os/app"))
         .include(format!("{headers}/os/interface"))
+        .include(format!("{headers}/os/storage"))
         .include(format!("{headers}/os/support"))
         .include(format!("{headers}/os/kernel"))
         .include(format!("{headers}/posix"))

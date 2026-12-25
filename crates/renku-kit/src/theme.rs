@@ -5,13 +5,13 @@
 //! `HaikuControlLook` spacing metrics, and HVIF icon cache.
 
 use gpui::RenderImage;
-#[cfg(target_os = "haiku")]
 use image::{Frame, RgbaImage};
-#[cfg(target_os = "haiku")]
 use smallvec::smallvec;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+pub use renku_window::{MAX_ICON_SIZE, validated_icon_buf_len};
 
 // Exact tint constants from headers/os/interface/InterfaceDefs.h
 pub const B_LIGHTEN_MAX_TINT: f32 = 0.0;
@@ -191,35 +191,30 @@ pub struct ControlLookMetrics {
 impl HaikuTheme {
     /// Query live configured Haiku/RenkuOS colors, font sizes, and scrollbar preferences.
     pub fn from_system() -> Self {
-        #[cfg(target_os = "haiku")]
-        {
-            let mut raw = RenkuKitThemeRaw::default();
-            let rc = unsafe { renku_kit_query_theme(&mut raw) };
-            if rc == 0 {
-                return Self {
-                    panel_bg: raw.panel_bg,
-                    panel_text: raw.panel_text,
-                    doc_bg: raw.doc_bg,
-                    doc_text: raw.doc_text,
-                    control_bg: raw.control_bg,
-                    control_text: raw.control_text,
-                    control_border: raw.control_border,
-                    control_highlight: raw.control_highlight,
-                    control_mark: raw.control_mark,
-                    navigation_base: raw.navigation_base,
-                    list_bg: raw.list_bg,
-                    list_selected_bg: raw.list_selected_bg,
-                    list_text: raw.list_text,
-                    list_selected_text: raw.list_selected_text,
-                    scrollbar_thumb: raw.scrollbar_thumb,
-                    plain_font_size: raw.plain_font_size.clamp(9.0, 24.0),
-                    bold_font_size: raw.bold_font_size.clamp(9.0, 24.0),
-                    double_arrows: raw.double_arrows != 0,
-                    proportional_scrollbar: raw.proportional != 0,
-                    knob_style: raw.knob_style,
-                    min_knob_size: raw.min_knob_size.max(9),
-                };
-            }
+        if let Some(raw) = renku_window::query_system_theme() {
+            return Self {
+                panel_bg: raw.panel_bg,
+                panel_text: raw.panel_text,
+                doc_bg: raw.doc_bg,
+                doc_text: raw.doc_text,
+                control_bg: raw.control_bg,
+                control_text: raw.control_text,
+                control_border: raw.control_border,
+                control_highlight: raw.control_highlight,
+                control_mark: raw.control_mark,
+                navigation_base: raw.navigation_base,
+                list_bg: raw.list_bg,
+                list_selected_bg: raw.list_selected_bg,
+                list_text: raw.list_text,
+                list_selected_text: raw.list_selected_text,
+                scrollbar_thumb: raw.scrollbar_thumb,
+                plain_font_size: raw.plain_font_size.clamp(9.0, 24.0),
+                bold_font_size: raw.bold_font_size.clamp(9.0, 24.0),
+                double_arrows: raw.double_arrows != 0,
+                proportional_scrollbar: raw.proportional != 0,
+                knob_style: raw.knob_style,
+                min_knob_size: raw.min_knob_size.max(9),
+            };
         }
         Self::default()
     }
@@ -246,67 +241,10 @@ impl HaikuTheme {
     }
 }
 
-#[cfg(target_os = "haiku")]
-#[repr(C)]
-#[derive(Default)]
-struct RenkuKitThemeRaw {
-    panel_bg: u32,
-    panel_text: u32,
-    doc_bg: u32,
-    doc_text: u32,
-    control_bg: u32,
-    control_text: u32,
-    control_border: u32,
-    control_highlight: u32,
-    control_mark: u32,
-    navigation_base: u32,
-    list_bg: u32,
-    list_selected_bg: u32,
-    list_text: u32,
-    list_selected_text: u32,
-    scrollbar_thumb: u32,
-    plain_font_size: f32,
-    bold_font_size: f32,
-    double_arrows: u32,
-    proportional: u32,
-    knob_style: u32,
-    min_knob_size: u32,
-}
-
-#[cfg(target_os = "haiku")]
-unsafe extern "C" {
-    fn renku_kit_query_theme(out: *mut RenkuKitThemeRaw) -> i32;
-    fn renku_kit_load_icon_bgra(
-        path: *const std::os::raw::c_char,
-        size: u32,
-        out_bgra: *mut u8,
-        out_len: u32,
-    ) -> i32;
-    fn renku_kit_load_system_icon_bgra(
-        icon_name: *const std::os::raw::c_char,
-        size: u32,
-        out_bgra: *mut u8,
-        out_len: u32,
-    ) -> i32;
-}
-
-/// Maximum supported native HVIF icon rasterization size (512×512 = 1 MiB BGRA).
-pub const MAX_ICON_SIZE: u32 = 512;
 const MAX_ICON_CACHE_ENTRIES: usize = 512;
 const MAX_SYSTEM_ICON_CACHE_ENTRIES: usize = 128;
 
 type IconCacheMap = HashMap<(String, u32), Option<Arc<RenderImage>>>;
-
-/// Validates `size` against `1..=MAX_ICON_SIZE` and computes the required BGRA
-/// byte buffer length without integer overflow.
-pub fn validated_icon_buf_len(size: u32) -> Option<usize> {
-    if size == 0 || size > MAX_ICON_SIZE {
-        return None;
-    }
-    (size as usize)
-        .checked_mul(size as usize)?
-        .checked_mul(4)
-}
 
 /// Caches rasterized native Haiku HVIF icons (`Arc<RenderImage>`) by `(path, size)`.
 pub struct IconCache {
@@ -370,52 +308,19 @@ pub fn load_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
     loaded
 }
 
+fn bgra_to_render_image(size: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let img = RgbaImage::from_raw(size, size, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
 fn load_native_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
-    let byte_len = validated_icon_buf_len(size)?;
-    #[cfg(target_os = "haiku")]
-    {
-        use std::ffi::CString;
-        let out_len = u32::try_from(byte_len).ok()?;
-        let c_name = CString::new(name.as_bytes()).ok()?;
-        let mut bgra = vec![0u8; byte_len];
-        let rc = unsafe {
-            renku_kit_load_system_icon_bgra(c_name.as_ptr(), size, bgra.as_mut_ptr(), out_len)
-        };
-        if rc != 0 {
-            return None;
-        }
-        let img = RgbaImage::from_raw(size, size, bgra)?;
-        Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
-    }
-    #[cfg(not(target_os = "haiku"))]
-    {
-        let _ = (name, byte_len);
-        None
-    }
+    let bgra = renku_window::load_system_icon_bgra(name, size)?;
+    bgra_to_render_image(size, bgra)
 }
 
 fn load_native_icon(path: &Path, size: u32) -> Option<Arc<RenderImage>> {
-    let byte_len = validated_icon_buf_len(size)?;
-    #[cfg(target_os = "haiku")]
-    {
-        use std::ffi::CString;
-        let out_len = u32::try_from(byte_len).ok()?;
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-        let mut bgra = vec![0u8; byte_len];
-        let rc = unsafe {
-            renku_kit_load_icon_bgra(c_path.as_ptr(), size, bgra.as_mut_ptr(), out_len)
-        };
-        if rc != 0 {
-            return None;
-        }
-        let img = RgbaImage::from_raw(size, size, bgra)?;
-        Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
-    }
-    #[cfg(not(target_os = "haiku"))]
-    {
-        let _ = (path, byte_len);
-        None
-    }
+    let bgra = renku_window::load_icon_bgra(path, size)?;
+    bgra_to_render_image(size, bgra)
 }
 
 #[cfg(test)]

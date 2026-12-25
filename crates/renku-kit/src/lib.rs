@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#![forbid(unsafe_code)]
+
 //! Authentic RenkuOS / Haiku Interface Kit widgets for GPUI.
 //!
 //! Mirrors `HaikuControlLook`, `BButton`, `BTextControl`, `BScrollBar`,

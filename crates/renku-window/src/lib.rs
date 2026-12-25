@@ -8,6 +8,49 @@
 use std::ffi::CString;
 #[cfg(target_os = "haiku")]
 use std::os::raw::c_char;
+use std::path::Path;
+
+/// Maximum supported native HVIF icon rasterization size (`512×512` = 1 MiB BGRA).
+pub const MAX_ICON_SIZE: u32 = 512;
+
+/// Validates `size` against `1..=MAX_ICON_SIZE` and computes the required BGRA
+/// byte buffer length without integer overflow.
+pub fn validated_icon_buf_len(size: u32) -> Option<usize> {
+    if size == 0 || size > MAX_ICON_SIZE {
+        return None;
+    }
+    (size as usize)
+        .checked_mul(size as usize)?
+        .checked_mul(4)
+}
+
+/// Raw system theme palette, font metrics, and scrollbar preferences queried
+/// from live Haiku/RenkuOS `ui_color()`, `be_plain_font`, and `get_scroll_bar_info()`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SystemThemeRaw {
+    pub panel_bg: u32,
+    pub panel_text: u32,
+    pub doc_bg: u32,
+    pub doc_text: u32,
+    pub control_bg: u32,
+    pub control_text: u32,
+    pub control_border: u32,
+    pub control_highlight: u32,
+    pub control_mark: u32,
+    pub navigation_base: u32,
+    pub list_bg: u32,
+    pub list_selected_bg: u32,
+    pub list_text: u32,
+    pub list_selected_text: u32,
+    pub scrollbar_thumb: u32,
+    pub plain_font_size: f32,
+    pub bold_font_size: f32,
+    pub double_arrows: u32,
+    pub proportional: u32,
+    pub knob_style: u32,
+    pub min_knob_size: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFlags(pub u32);
@@ -122,6 +165,19 @@ mod sys {
             out_style: *mut c_char,
             style_cap: u32,
         ) -> i32;
+        pub fn renku_kit_query_theme(out: *mut SystemThemeRaw) -> i32;
+        pub fn renku_kit_load_icon_bgra(
+            path: *const c_char,
+            size: u32,
+            out_bgra: *mut u8,
+            out_len: u32,
+        ) -> i32;
+        pub fn renku_kit_load_system_icon_bgra(
+            icon_name: *const c_char,
+            size: u32,
+            out_bgra: *mut u8,
+            out_len: u32,
+        ) -> i32;
     }
 }
 
@@ -161,6 +217,66 @@ pub fn query_system_font(kind: SystemFontKind) -> Option<(String, String)> {
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = kind;
+    }
+    None
+}
+
+/// Query live configured Haiku/RenkuOS `ui_color` palette, font sizes, and
+/// `scroll_bar_info`. Returns `None` on non-Haiku hosts or if the query fails.
+pub fn query_system_theme() -> Option<SystemThemeRaw> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = SystemThemeRaw::default();
+        let rc = unsafe { sys::renku_kit_query_theme(&mut raw) };
+        if rc == 0 {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+/// Rasterize a native Haiku file/app HVIF icon via `BNodeInfo::GetTrackerIcon`
+/// into a `size × size × 4` BGRA byte vector.
+pub fn load_icon_bgra(path: &Path, size: u32) -> Option<Vec<u8>> {
+    let byte_len = validated_icon_buf_len(size)?;
+    #[cfg(target_os = "haiku")]
+    {
+        let out_len = u32::try_from(byte_len).ok()?;
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let mut bgra = vec![0u8; byte_len];
+        let rc = unsafe {
+            sys::renku_kit_load_icon_bgra(c_path.as_ptr(), size, bgra.as_mut_ptr(), out_len)
+        };
+        if rc == 0 {
+            return Some(bgra);
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (path, byte_len);
+    }
+    None
+}
+
+/// Rasterize a native Haiku system HVIF icon by name via `BIconUtils::GetSystemIcon`
+/// into a `size × size × 4` BGRA byte vector.
+pub fn load_system_icon_bgra(icon_name: &str, size: u32) -> Option<Vec<u8>> {
+    let byte_len = validated_icon_buf_len(size)?;
+    #[cfg(target_os = "haiku")]
+    {
+        let out_len = u32::try_from(byte_len).ok()?;
+        let c_name = CString::new(icon_name.as_bytes()).ok()?;
+        let mut bgra = vec![0u8; byte_len];
+        let rc = unsafe {
+            sys::renku_kit_load_system_icon_bgra(c_name.as_ptr(), size, bgra.as_mut_ptr(), out_len)
+        };
+        if rc == 0 {
+            return Some(bgra);
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (icon_name, byte_len);
     }
     None
 }

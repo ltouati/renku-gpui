@@ -1085,6 +1085,7 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "renku-window",
+ "serde",
  "uuid",
 ]
 
@@ -2468,9 +2469,9 @@ dependencies = [
 name = "renku-kit"
 version = "0.1.0"
 dependencies = [
- "cc",
  "gpui",
  "image",
+ "renku-window",
  "smallvec",
 ]
 

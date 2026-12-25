@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#![forbid(unsafe_code)]
+
 use gpui::{
     App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Render, Styled, Window, WindowBounds, WindowOptions, div, px,

@@ -8,7 +8,5 @@ description = "Authentic RenkuOS / Haiku Interface Kit widgets for GPUI (HaikuCo
 [dependencies]
 gpui = { version = "0.3.0", default-features = false }
 image = { version = "0.25", default-features = false }
+renku-window = { path = "../renku-window" }
 smallvec = "1"
-
-[build-dependencies]
-cc = "1"

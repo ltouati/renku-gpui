@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#![forbid(unsafe_code)]
+
 //! Interactive gallery showcasing all `renku-kit` Interface Kit widgets
 //! (`BTabView`, `BButton`, `BTextControl`, `BCheckBox`, `BRadioButton`,
 //! `BSlider`, `BStatusBar`, `BMenuField`, `BPopUpMenu`, `BOutlineListView`,

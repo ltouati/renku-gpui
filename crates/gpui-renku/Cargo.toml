@@ -15,4 +15,5 @@ gpui = { version = "0.3.0", default-features = false }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
 renku-window = { path = "../renku-window" }
+serde = "1"
 uuid = "1"
