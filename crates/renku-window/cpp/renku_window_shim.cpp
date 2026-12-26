@@ -149,6 +149,11 @@ public:
 		return fHasBitmap.load(std::memory_order_acquire);
 	}
 
+	void MarkUnderlayPresented()
+	{
+		fHasEverPresented.store(true, std::memory_order_release);
+	}
+
 	void ReleaseFallbackBitmap()
 	{
 		if (fBitmap != nullptr) {
@@ -962,11 +967,15 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 		bool needShow = !handle->window->HasBeenShown();
 		bool needRelease = (view != nullptr && view->HasFallbackBitmap());
 		if ((needShow || needRelease) && handle->window->Lock()) {
+			if (view != nullptr)
+				view->MarkUnderlayPresented();
 			if (needShow)
 				handle->window->EnsureShown();
 			if (needRelease && view != nullptr)
 				view->ReleaseFallbackBitmap();
 			handle->window->Unlock();
+		} else if (view != nullptr) {
+			view->MarkUnderlayPresented();
 		}
 	}
 	if (out_active != nullptr)

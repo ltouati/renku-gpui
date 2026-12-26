@@ -243,6 +243,9 @@ impl RenkuWindow {
         let mut st = self.state.lock();
         st.closed = true;
         if let Some(mut native) = st.native.take() {
+            // Hide the window BEFORE clearing the 3D underlay so app_server
+            // never composites a 1-frame empty WindowBuffer flash during close.
+            native.set_visible(false);
             let mut sink = NativeSink(&mut native);
             st.present.clear_underlay(&mut sink);
         }
@@ -290,10 +293,12 @@ impl RenkuWindow {
             ..
         } = &mut *st;
         if let Some(native_win) = native.as_mut() {
+            // Hide BEFORE clearing the 3D underlay so app_server never flashes
+            // an empty 2D fallback WindowBuffer for one frame on hide.
+            native_win.set_visible(false);
             let mut sink = NativeSink(native_win);
             present.clear_underlay(&mut sink);
             *last_present_path = PresentPath::DirectBitmapFallback;
-            native_win.set_visible(false);
         }
     }
 
