@@ -27,6 +27,21 @@ pub fn validated_icon_buf_len(size: u32) -> Option<usize> {
         .checked_mul(4)
 }
 
+/// Live main screen dimensions and Deskbar location/frame queried via
+/// `BScreen(B_MAIN_SCREEN_ID)` and `BDeskbar`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DesktopLayoutRaw {
+    pub screen_width: f32,
+    pub screen_height: f32,
+    pub deskbar_location: i32,
+    pub deskbar_left: f32,
+    pub deskbar_top: f32,
+    pub deskbar_right: f32,
+    pub deskbar_bottom: f32,
+    pub deskbar_expanded: u32,
+}
+
 /// Raw system theme palette, font metrics, and scrollbar preferences queried
 /// from live Haiku/RenkuOS `ui_color()`, `be_plain_font`, and `get_scroll_bar_info()`.
 #[repr(C)]
@@ -150,8 +165,17 @@ mod sys {
             height: u32,
             flags: u32,
         ) -> *mut RenkuWindowHandle;
+        pub fn renku_window_create_at(
+            title: *const c_char,
+            x: f32,
+            y: f32,
+            width: u32,
+            height: u32,
+            flags: u32,
+        ) -> *mut RenkuWindowHandle;
         pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
         pub fn renku_window_set_title(handle: *mut RenkuWindowHandle, title: *const c_char);
+        pub fn renku_window_set_position(handle: *mut RenkuWindowHandle, x: f32, y: f32);
         pub fn renku_window_set_fullscreen(
             handle: *mut RenkuWindowHandle,
             fullscreen: i32,
@@ -184,6 +208,7 @@ mod sys {
             style_cap: u32,
         ) -> i32;
         pub fn renku_kit_query_theme(out: *mut SystemThemeRaw) -> i32;
+        pub fn renku_kit_query_desktop_layout(out: *mut DesktopLayoutRaw) -> i32;
         pub fn renku_kit_is_dark() -> i32;
         pub fn renku_kit_get_appearance_mode() -> i32;
         pub fn renku_kit_set_appearance_mode(mode: i32) -> i32;
@@ -258,6 +283,19 @@ pub fn query_system_theme() -> Option<SystemThemeRaw> {
     {
         let mut raw = SystemThemeRaw::default();
         let rc = unsafe { sys::renku_kit_query_theme(&mut raw) };
+        if rc == 0 {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+/// Queries the live main screen dimensions and Deskbar location/frame.
+pub fn query_desktop_layout() -> Option<DesktopLayoutRaw> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = DesktopLayoutRaw::default();
+        let rc = unsafe { sys::renku_kit_query_desktop_layout(&mut raw) };
         if rc == 0 {
             return Some(raw);
         }
@@ -500,6 +538,47 @@ impl Window {
         {
             let _ = (title, flags);
             Ok(Self { _stub: () })
+        }
+    }
+
+    pub fn create_at(
+        _app: &App,
+        title: &str,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+        flags: WindowFlags,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("window dimensions must be non-zero".to_string());
+        }
+        #[cfg(target_os = "haiku")]
+        {
+            let ctitle = CString::new(title).map_err(|e| e.to_string())?;
+            let raw = unsafe {
+                sys::renku_window_create_at(ctitle.as_ptr(), x, y, width, height, flags.0)
+            };
+            if raw.is_null() {
+                return Err("renku_window_create_at returned null".to_string());
+            }
+            Ok(Self { raw })
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (title, x, y, flags);
+            Ok(Self { _stub: () })
+        }
+    }
+
+    pub fn set_position(&mut self, x: f32, y: f32) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_window_set_position(self.raw, x, y);
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (x, y);
         }
     }
 

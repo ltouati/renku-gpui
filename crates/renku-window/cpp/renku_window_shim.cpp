@@ -567,9 +567,9 @@ renku_app_shutdown(void)
 	sAppInitLock.Unlock();
 }
 
-RenkuWindowHandle*
-renku_window_create(const char* title, uint32_t width, uint32_t height,
-	uint32_t flags)
+static RenkuWindowHandle*
+create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
+	uint32_t width, uint32_t height, uint32_t flags)
 {
 	if (width == 0 || height == 0 || width > kMaxSurfaceDim
 		|| height > kMaxSurfaceDim) {
@@ -591,8 +591,18 @@ renku_window_create(const char* title, uint32_t width, uint32_t height,
 
 	float left = 120.0f;
 	float top = 100.0f;
-	if ((flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0) {
-		BScreen screen(B_MAIN_SCREEN_ID);
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (has_pos) {
+		left = pos_x;
+		top = pos_y;
+		if (screen.IsValid()) {
+			BRect sf = screen.Frame();
+			float max_left = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
+			float max_top = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
+			left = std::max(sf.left, std::min(left, max_left));
+			top = std::max(sf.top, std::min(top, max_top));
+		}
+	} else if ((flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0) {
 		if (screen.IsValid()) {
 			BRect sf = screen.Frame();
 			float sw = sf.Width() + 1.0f;
@@ -619,6 +629,42 @@ renku_window_create(const char* title, uint32_t width, uint32_t height,
 		handle->window->Unlock();
 	}
 	return handle;
+}
+
+RenkuWindowHandle*
+renku_window_create(const char* title, uint32_t width, uint32_t height,
+	uint32_t flags)
+{
+	return create_window_impl(title, false, 0.0f, 0.0f, width, height, flags);
+}
+
+RenkuWindowHandle*
+renku_window_create_at(const char* title, float x, float y, uint32_t width,
+	uint32_t height, uint32_t flags)
+{
+	return create_window_impl(title, true, x, y, width, height, flags);
+}
+
+void
+renku_window_set_position(RenkuWindowHandle* handle, float x, float y)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return;
+	if (handle->window->Lock()) {
+		BRect frame = handle->window->Frame();
+		float w = frame.Width() + 1.0f;
+		float h = frame.Height() + 1.0f;
+		BScreen screen(B_MAIN_SCREEN_ID);
+		if (screen.IsValid()) {
+			BRect sf = screen.Frame();
+			float max_x = std::max(sf.left, sf.right - w + 1.0f);
+			float max_y = std::max(sf.top, sf.bottom - h + 1.0f);
+			x = std::max(sf.left, std::min(x, max_x));
+			y = std::max(sf.top, std::min(y, max_y));
+		}
+		handle->window->MoveTo(x, y);
+		handle->window->Unlock();
+	}
 }
 
 void

@@ -51,8 +51,11 @@ void    renku_app_shutdown(void);
 
 RenkuWindowHandle* renku_window_create(const char* title, uint32_t width,
 	uint32_t height, uint32_t flags);
+RenkuWindowHandle* renku_window_create_at(const char* title, float x, float y,
+	uint32_t width, uint32_t height, uint32_t flags);
 void    renku_window_destroy(RenkuWindowHandle* handle);
 void    renku_window_set_title(RenkuWindowHandle* handle, const char* title);
+void    renku_window_set_position(RenkuWindowHandle* handle, float x, float y);
 int32_t renku_window_set_fullscreen(RenkuWindowHandle* handle, int32_t fullscreen);
 int32_t renku_window_is_fullscreen(RenkuWindowHandle* handle);
 

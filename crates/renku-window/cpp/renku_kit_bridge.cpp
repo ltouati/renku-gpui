@@ -11,6 +11,7 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <Clipboard.h>
+#include <Deskbar.h>
 #include <Entry.h>
 #include <Font.h>
 #include <IconUtils.h>
@@ -19,6 +20,7 @@
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Rect.h>
+#include <Screen.h>
 
 #include <cstdint>
 #include <cstring>
@@ -66,6 +68,45 @@ u32_to_rgb(uint32_t c)
 		255,
 	};
 	return out;
+}
+
+struct RenkuDesktopLayoutRaw {
+	float    screen_width;
+	float    screen_height;
+	int32_t  deskbar_location;
+	float    deskbar_left;
+	float    deskbar_top;
+	float    deskbar_right;
+	float    deskbar_bottom;
+	uint32_t deskbar_expanded;
+};
+
+extern "C" int32_t
+renku_kit_query_desktop_layout(RenkuDesktopLayoutRaw* out)
+{
+	if (out == nullptr || be_app == nullptr)
+		return -1;
+
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (screen.IsValid()) {
+		BRect sf = screen.Frame();
+		out->screen_width = sf.Width() + 1.0f;
+		out->screen_height = sf.Height() + 1.0f;
+	} else {
+		out->screen_width = 1280.0f;
+		out->screen_height = 800.0f;
+	}
+
+	BDeskbar deskbar;
+	bool expanded = true;
+	out->deskbar_location = static_cast<int32_t>(deskbar.Location(&expanded));
+	BRect df = deskbar.Frame();
+	out->deskbar_left = df.left;
+	out->deskbar_top = df.top;
+	out->deskbar_right = df.right;
+	out->deskbar_bottom = df.bottom;
+	out->deskbar_expanded = expanded ? 1 : 0;
+	return 0;
 }
 
 extern "C" int32_t

@@ -143,15 +143,25 @@ impl RenkuWindow {
         println!("  [gpui-renku] Blade GPU initialized: {}", renderer.device_name());
 
         let native = if let Some(app) = native_app {
-            let flags = if params.titlebar.is_none() {
-                WindowFlags::BORDERLESS
+            let mut flag_bits = if params.titlebar.is_none() {
+                WindowFlags::BORDERLESS.0
             } else {
-                WindowFlags::TITLED
+                WindowFlags::TITLED.0
             };
-            Some(
-                NativeWindow::create(app, &title, width, height, flags)
-                    .map_err(anyhow::Error::msg)?,
-            )
+            if matches!(params.kind, gpui::WindowKind::PopUp) {
+                flag_bits |= WindowFlags::FLOATING.0;
+                let x = f32::from(params.bounds.origin.x) * scale_factor;
+                let y = f32::from(params.bounds.origin.y) * scale_factor;
+                Some(
+                    NativeWindow::create_at(app, &title, x, y, width, height, WindowFlags(flag_bits))
+                        .map_err(anyhow::Error::msg)?,
+                )
+            } else {
+                Some(
+                    NativeWindow::create(app, &title, width, height, WindowFlags(flag_bits))
+                        .map_err(anyhow::Error::msg)?,
+                )
+            }
         } else {
             None
         };
