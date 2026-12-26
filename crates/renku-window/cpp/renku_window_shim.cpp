@@ -304,6 +304,13 @@ public:
 			}
 		}
 
+		// Capture pointer events until MouseUp so dragging sliders, scrollbars,
+		// and selections continues smoothly even if the cursor leaves the view.
+		if (buttons != 0) {
+			SetMouseEventMask(B_POINTER_EVENTS,
+				B_LOCK_WINDOW_FOCUS | B_NO_POINTER_HISTORY);
+		}
+
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_DOWN;
 		ev.x = where.x;

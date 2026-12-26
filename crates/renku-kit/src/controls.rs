@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, Window, div, img, px, rgb,
+    Styled, Window, div, img, px, relative, rgb,
 };
 
 /// Authentic `BSeparatorView` 2px etched horizontal hairline divider (dark top, light bottom).
@@ -476,6 +476,128 @@ where
     row
 }
 
+/// Interactive slider state supporting click-to-jump, smooth thumb dragging,
+/// and keyboard stepping (mirroring `ScrollBarState`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliderState {
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+    pub dragging: bool,
+    pub track_left: f32,
+    pub track_width: f32,
+    pub thumb_width: f32,
+}
+
+impl Default for SliderState {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl SliderState {
+    pub fn new(value: f32) -> Self {
+        Self::with_limits(value, 0.0, 1.0)
+    }
+
+    pub fn with_limits(value: f32, min: f32, max: f32) -> Self {
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let clamped = if value.is_finite() {
+            value.clamp(lo, hi)
+        } else {
+            lo
+        };
+        Self {
+            value: clamped,
+            min: lo,
+            max: hi,
+            dragging: false,
+            track_left: 0.0,
+            track_width: 200.0,
+            thumb_width: 16.0,
+        }
+    }
+
+    /// Returns `value` normalized to `0.0..=1.0`.
+    pub fn normalized(&self) -> f32 {
+        let span = self.max - self.min;
+        if !span.is_finite() || span <= 0.0 {
+            return 0.0;
+        }
+        ((self.value - self.min) / span).clamp(0.0, 1.0)
+    }
+
+    /// Updates `value` from a normalized `0.0..=1.0` fraction.
+    pub fn set_normalized(&mut self, fraction: f32) -> f32 {
+        if !fraction.is_finite() {
+            return self.value;
+        }
+        let frac = fraction.clamp(0.0, 1.0);
+        self.value = (self.min + (self.max - self.min) * frac).clamp(self.min, self.max);
+        self.value
+    }
+
+    pub fn set_value(&mut self, value: f32) {
+        if value.is_finite() {
+            self.value = value.clamp(self.min, self.max);
+        }
+    }
+
+    /// Maps a window-relative pointer X coordinate onto `0.0..=1.0` aligned to
+    /// the slider thumb center so grabbing the thumb tracks 1:1 with zero jump.
+    pub fn fraction_for_x(&self, mouse_x: f32) -> f32 {
+        let usable = (self.track_width - self.thumb_width).max(1.0);
+        let origin = self.track_left + self.thumb_width * 0.5;
+        ((mouse_x - origin) / usable).clamp(0.0, 1.0)
+    }
+
+    /// Starts a click-and-drag gesture at `mouse_x`, snapping to the clicked
+    /// position and recording track geometry for subsequent `drag_to` updates.
+    pub fn begin_drag(
+        &mut self,
+        mouse_x: f32,
+        track_left: f32,
+        track_width: f32,
+        thumb_width: f32,
+    ) -> f32 {
+        self.track_left = track_left;
+        self.track_width = track_width.max(1.0);
+        self.thumb_width = thumb_width.clamp(0.0, self.track_width);
+        self.dragging = true;
+        if mouse_x.is_finite() {
+            let frac = self.fraction_for_x(mouse_x);
+            self.set_normalized(frac);
+        }
+        self.value
+    }
+
+    /// Updates the slider smoothly while `dragging` is active. Returns
+    /// `Some(new_value)` if valid while dragging, or `None` otherwise.
+    pub fn drag_to(&mut self, mouse_x: f32) -> Option<f32> {
+        if !self.dragging || !mouse_x.is_finite() {
+            return None;
+        }
+        let frac = self.fraction_for_x(mouse_x);
+        Some(self.set_normalized(frac))
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Steps the slider value by `delta` (clamped to `[min, max]`).
+    pub fn step_by(&mut self, delta: f32) -> f32 {
+        if delta.is_finite() {
+            self.value = (self.value + delta).clamp(self.min, self.max);
+        }
+        self.value
+    }
+}
+
 /// Authentic Haiku `BSlider` thumb style (`B_BLOCK_THUMB` vs `B_TRIANGLE_THUMB`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliderThumbStyle {
@@ -524,8 +646,21 @@ pub fn renku_slider_full(
     };
     let thumb_top = tint_color(theme.control_bg, if state.enabled { 0.68 } else { 0.88 });
     let thumb_bot = tint_color(theme.control_bg, if state.enabled { 1.02 } else { 1.00 });
-    let thumb_hi = if state.enabled { 0xf8f8f8 } else { 0xebebeb };
-    let thumb_sh = if state.enabled { 0xc6c6c6 } else { 0xdedede };
+    let is_dark = theme.is_dark();
+    let thumb_hi = if is_dark {
+        if state.enabled { 0x626262 } else { 0x484848 }
+    } else if state.enabled {
+        0xf8f8f8
+    } else {
+        0xebebeb
+    };
+    let thumb_sh = if is_dark {
+        if state.enabled { 0x262626 } else { 0x303030 }
+    } else if state.enabled {
+        0xc6c6c6
+    } else {
+        0xdedede
+    };
     let ridge_dark = lerp_color(
         theme.control_bg,
         tint_color(theme.control_bg, B_DARKEN_2_TINT),
@@ -540,7 +675,13 @@ pub fn renku_slider_full(
     let tick_light = tint_color(theme.panel_bg, if state.enabled { 0.80 } else { 0.90 });
 
     // Exact 6-row recessed HaikuControlLook::DrawSliderBar groove (y=4..10)
-    let bar_rows: [u32; 6] = if !state.enabled {
+    let bar_rows: [u32; 6] = if is_dark {
+        if !state.enabled {
+            [theme.panel_bg, 0x3c3c3c, 0x282828, 0x2a2a2a, 0x3e3e3e, theme.panel_bg]
+        } else {
+            [theme.panel_bg, 0x161616, 0x1f1f1f, 0x242424, 0x484848, theme.panel_bg]
+        }
+    } else if !state.enabled {
         [
             theme.panel_bg,
             0x989898,
@@ -628,7 +769,13 @@ pub fn renku_slider_full(
                 full_thumb.get(1..10).unwrap_or(&full_thumb).to_vec(),
             );
 
-            let shadow_col = if state.enabled { 0xa5a5a5 } else { 0xbebebe };
+            let shadow_col = if is_dark {
+                0x1c1c1c
+            } else if state.enabled {
+                0xa5a5a5
+            } else {
+                0xbebebe
+            };
             div()
                 .absolute()
                 .top(px(0.0))
@@ -737,6 +884,138 @@ pub fn renku_slider_full(
         .child(bar_groove)
         .child(thumb)
         .child(hash_row)
+}
+
+/// Interactive authentic Haiku `BSlider` wired to `SliderState` + `on_mouse_down`
+/// (pair with `on_mouse_move` -> `state.drag_to(x)` and `on_mouse_up` -> `state.end_drag()`
+/// on the enclosing view for smooth 60/120Hz dragging).
+#[allow(clippy::too_many_arguments)]
+pub fn renku_slider_interactive<F>(
+    theme: &HaikuTheme,
+    state: &SliderState,
+    width_px: f32,
+    ctrl_state: ControlState,
+    thumb_style: SliderThumbStyle,
+    fill_color: Option<u32>,
+    on_mouse_down: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let base = renku_slider_full(
+        theme,
+        state.normalized(),
+        width_px,
+        ctrl_state,
+        thumb_style,
+        fill_color,
+    );
+    if ctrl_state.enabled {
+        base.cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_mouse_down)
+    } else {
+        base
+    }
+}
+
+/// Interactive theme-aware continuous pill slider (for Control Center, Media
+/// controls, and Settings) with full-area `on_mouse_down` click-and-drag
+/// capture and a visible active halo while the thumb button is grabbed.
+pub fn renku_smooth_slider<F>(
+    theme: &HaikuTheme,
+    state: &SliderState,
+    width_px: f32,
+    fill_color: u32,
+    ctrl_state: ControlState,
+    on_mouse_down: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let is_dark = theme.is_dark();
+    let frac = state.normalized();
+    let track_w = width_px.max(32.0);
+    let thumb_d = 18.0;
+    let thumb_x = ((track_w - thumb_d) * frac).clamp(0.0, track_w - thumb_d);
+
+    let track_bg = if is_dark { 0x222222 } else { 0xd2d2d2 };
+    let track_border = if is_dark { 0x4c4c4c } else { 0xb5b5b5 };
+    let active_fill = if ctrl_state.enabled {
+        fill_color
+    } else {
+        lerp_color(fill_color, track_bg, 0.55)
+    };
+    let thumb_bg = if is_dark {
+        if state.dragging { 0xffffff } else { 0xe2e2e2 }
+    } else if state.dragging {
+        0xf0f6fc
+    } else {
+        0xffffff
+    };
+    let thumb_border = if state.dragging {
+        active_fill
+    } else if is_dark {
+        0x707070
+    } else {
+        0x828282
+    };
+
+    let thumb = if state.dragging {
+        div()
+            .absolute()
+            .top(px(3.0))
+            .left(px(thumb_x))
+            .w(px(thumb_d))
+            .h(px(thumb_d))
+            .rounded(px(thumb_d * 0.5))
+            .bg(rgb(thumb_bg))
+            .border_2()
+            .border_color(rgb(thumb_border))
+    } else {
+        div()
+            .absolute()
+            .top(px(3.0))
+            .left(px(thumb_x))
+            .w(px(thumb_d))
+            .h(px(thumb_d))
+            .rounded(px(thumb_d * 0.5))
+            .bg(rgb(thumb_bg))
+            .border_1()
+            .border_color(rgb(thumb_border))
+    };
+
+    let slider = div()
+        .relative()
+        .w(px(track_w))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(8.0))
+                .rounded(px(4.0))
+                .bg(rgb(track_bg))
+                .border_1()
+                .border_color(rgb(track_border))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(frac))
+                        .rounded(px(3.0))
+                        .bg(rgb(active_fill)),
+                ),
+        )
+        .child(thumb);
+
+    if ctrl_state.enabled {
+        slider
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_mouse_down)
+    } else {
+        slider
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -849,6 +1128,70 @@ mod tests {
         }
         let _ = renku_slider(&t, 0.42, 200.0);
         let _ = renku_slider_with_state(&t, 0.42, 200.0, ControlState::DISABLED);
+    }
+
+    #[test]
+    fn slider_state_tracks_click_drag_bounds_and_stepping_cleanly() {
+        let mut s = SliderState::new(0.25);
+        assert!(!s.is_dragging());
+        assert_eq!(s.normalized(), 0.25);
+
+        // Track from x=20..220 (width=200), thumb=16 => usable center travel 28..212 (184px)
+        let v_mid = s.begin_drag(120.0, 20.0, 200.0, 16.0);
+        assert!(s.is_dragging());
+        assert!((v_mid - 0.5).abs() < 0.01, "expected ~0.5, got {v_mid}");
+
+        // Dragging smoothly right to track right edge clamps cleanly to 1.0
+        assert_eq!(s.drag_to(500.0), Some(1.0));
+        assert_eq!(s.normalized(), 1.0);
+
+        // Dragging left past track start clamps cleanly to 0.0
+        assert_eq!(s.drag_to(-50.0), Some(0.0));
+        assert_eq!(s.normalized(), 0.0);
+
+        // Non-finite drag coordinate is ignored safely
+        assert_eq!(s.drag_to(f32::NAN), None);
+
+        s.end_drag();
+        assert!(!s.is_dragging());
+        assert_eq!(s.drag_to(120.0), None);
+
+        // Step clamping
+        assert!((s.step_by(0.1) - 0.1).abs() < 1e-5);
+        assert_eq!(s.step_by(-1.0), 0.0);
+    }
+
+    #[test]
+    fn interactive_and_smooth_sliders_build_in_light_and_dark_themes() {
+        for theme in [HaikuTheme::default(), HaikuTheme::dark()] {
+            let mut st = SliderState::new(0.6);
+            st.dragging = true;
+            let _ = renku_slider_interactive(
+                &theme,
+                &st,
+                280.0,
+                ControlState::NORMAL,
+                SliderThumbStyle::Block,
+                Some(0x336698),
+                |_, _, _| {},
+            );
+            let _ = renku_smooth_slider(
+                &theme,
+                &st,
+                280.0,
+                0x336698,
+                ControlState::NORMAL,
+                |_, _, _| {},
+            );
+            let _ = renku_smooth_slider(
+                &theme,
+                &st,
+                280.0,
+                0x336698,
+                ControlState::DISABLED,
+                |_, _, _| {},
+            );
+        }
     }
 
     #[test]

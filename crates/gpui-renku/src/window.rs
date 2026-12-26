@@ -84,6 +84,7 @@ pub struct RenkuWindowState {
     pub scale_factor: f32,
     pub title: String,
     pub mouse_position: Point<Pixels>,
+    pub pressed_button: Option<MouseButton>,
     pub modifiers: Modifiers,
     pub active: bool,
     pub hovered: bool,
@@ -172,6 +173,7 @@ impl RenkuWindow {
             scale_factor,
             title,
             mouse_position: Point::default(),
+            pressed_button: None,
             modifiers: Modifiers::default(),
             active: true,
             hovered: true,
@@ -273,17 +275,17 @@ impl RenkuWindow {
                     }
                 }
                 RenkuEvent::MouseMoved { x, y } => {
-                    let (pos, mods) = {
+                    let (pos, mods, pressed_button) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let p = Point::new(px(x / s), px(y / s));
                         st.mouse_position = p;
-                        (p, st.modifiers)
+                        (p, st.modifiers, st.pressed_button)
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::MouseMove(MouseMoveEvent {
                             position: pos,
-                            pressed_button: None,
+                            pressed_button,
                             modifiers: mods,
                         }));
                     }
@@ -294,19 +296,14 @@ impl RenkuWindow {
                     buttons,
                     click_count,
                 } => {
+                    let button = decode_haiku_mouse_button(buttons);
                     let (pos, mods) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let p = Point::new(px(x / s), px(y / s));
                         st.mouse_position = p;
+                        st.pressed_button = Some(button);
                         (p, st.modifiers)
-                    };
-                    let button = if (buttons & 2) != 0 {
-                        MouseButton::Right
-                    } else if (buttons & 4) != 0 {
-                        MouseButton::Middle
-                    } else {
-                        MouseButton::Left
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::MouseDown(MouseDownEvent {
@@ -319,14 +316,15 @@ impl RenkuWindow {
                     }
                 }
                 RenkuEvent::MouseUp { x, y } => {
-                    let (pos, mods) = {
-                        let st = self.state.lock();
+                    let (pos, mods, button) = {
+                        let mut st = self.state.lock();
                         let s = st.scale_factor;
-                        (Point::new(px(x / s), px(y / s)), st.modifiers)
+                        let btn = st.pressed_button.take().unwrap_or(MouseButton::Left);
+                        (Point::new(px(x / s), px(y / s)), st.modifiers, btn)
                     };
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::MouseUp(MouseUpEvent {
-                            button: MouseButton::Left,
+                            button,
                             position: pos,
                             modifiers: mods,
                             click_count: 1,
@@ -392,6 +390,9 @@ impl RenkuWindow {
                         let mut st = self.state.lock();
                         let prev = st.active;
                         st.active = active;
+                        if !active {
+                            st.pressed_button = None;
+                        }
                         prev != active
                     };
                     if changed
@@ -764,6 +765,16 @@ fn record_sample_pixels(
     }
 }
 
+fn decode_haiku_mouse_button(buttons: u32) -> MouseButton {
+    if (buttons & 2) != 0 {
+        MouseButton::Right
+    } else if (buttons & 4) != 0 {
+        MouseButton::Middle
+    } else {
+        MouseButton::Left
+    }
+}
+
 fn appearance_from_dark_flag(is_dark: bool) -> WindowAppearance {
     if is_dark {
         WindowAppearance::Dark
@@ -1109,5 +1120,13 @@ mod tests {
                 RenkuEvent::Activated { active: false },
             ]
         );
+    }
+
+    #[test]
+    fn decodes_haiku_mouse_buttons_for_drag_tracking() {
+        assert_eq!(decode_haiku_mouse_button(1), MouseButton::Left);
+        assert_eq!(decode_haiku_mouse_button(2), MouseButton::Right);
+        assert_eq!(decode_haiku_mouse_button(4), MouseButton::Middle);
+        assert_eq!(decode_haiku_mouse_button(0), MouseButton::Left);
     }
 }

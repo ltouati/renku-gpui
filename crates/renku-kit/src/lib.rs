@@ -54,10 +54,11 @@ pub use control::{
     B_CONTROL_OFF, B_CONTROL_ON, B_CONTROL_PARTIALLY_ON, CheckBoxState, Control,
 };
 pub use controls::{
-    ArrowDirection, SliderThumbStyle, TextAlignment, renku_arrow, renku_badge, renku_box,
-    renku_checkbox, renku_checkbox_with_state, renku_group_frame, renku_keycap, renku_labeled_box,
-    renku_radio_button, renku_radio_button_with_state, renku_separator, renku_separator_vertical,
-    renku_slider, renku_slider_full, renku_slider_with_state, renku_string_view, renku_tooltip,
+    ArrowDirection, SliderState, SliderThumbStyle, TextAlignment, renku_arrow, renku_badge,
+    renku_box, renku_checkbox, renku_checkbox_with_state, renku_group_frame, renku_keycap,
+    renku_labeled_box, renku_radio_button, renku_radio_button_with_state, renku_separator,
+    renku_separator_vertical, renku_slider, renku_slider_full, renku_slider_interactive,
+    renku_slider_with_state, renku_smooth_slider, renku_string_view, renku_tooltip,
 };
 pub use dragger::renku_dragger;
 pub use frame::{
