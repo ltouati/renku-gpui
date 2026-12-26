@@ -21,6 +21,7 @@ enum RenkuWindowFlags {
 	RENKU_WINDOW_FLAG_ALL_WORKSPACES = 1 << 3,
 	RENKU_WINDOW_FLAG_AVOID_FOCUS    = 1 << 4,
 	RENKU_WINDOW_FLAG_MATCH_SCREEN   = 1 << 5,
+	RENKU_WINDOW_FLAG_SHADOW         = 1 << 6,
 };
 
 enum RenkuEventKind {

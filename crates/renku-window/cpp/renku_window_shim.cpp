@@ -440,8 +440,8 @@ class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
 		window_feel feel, uint32 winFlags, uint32 workspaces,
-		bool allowBorderlessDrag, bool avoidFocus, bool matchScreen,
-		std::shared_ptr<RenkuEventQueue> queue)
+		bool borderless, bool allowBorderlessDrag, bool avoidFocus,
+		bool matchScreen, std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BWindow(frame, title, look, feel, winFlags, workspaces),
 		fQueue(std::move(queue)),
@@ -459,7 +459,6 @@ public:
 			fScreenFrame = screen.Frame();
 			fWasFullyOnScreen = fScreenFrame.Contains(frame);
 		}
-		bool borderless = (look == B_NO_BORDER_WINDOW_LOOK);
 		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless,
 			allowBorderlessDrag, fQueue);
 		if (fView != nullptr) {
@@ -716,8 +715,10 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		return nullptr;
 	handle->queue = queue;
 
-	window_look look = (flags & RENKU_WINDOW_FLAG_BORDERLESS)
-		? B_NO_BORDER_WINDOW_LOOK
+	bool borderless = (flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0;
+	bool hasShadow = (flags & RENKU_WINDOW_FLAG_SHADOW) != 0;
+	window_look look = borderless
+		? (hasShadow ? B_BORDERED_WINDOW_LOOK : B_NO_BORDER_WINDOW_LOOK)
 		: B_TITLED_WINDOW_LOOK;
 	window_feel feel = (flags & RENKU_WINDOW_FLAG_FLOATING)
 		? B_FLOATING_ALL_WINDOW_FEEL
@@ -764,7 +765,8 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		top + static_cast<float>(height) - 1.0f);
 	handle->window = new (std::nothrow) RenkuHostWindow(frame,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel, winFlags,
-		workspaces, allowBorderlessDrag, avoidFocus, matchScreen, queue);
+		workspaces, borderless, allowBorderlessDrag, avoidFocus, matchScreen,
+		queue);
 	if (handle->window == nullptr || handle->window->SurfaceView() == nullptr) {
 		if (handle->window != nullptr && handle->window->Lock())
 			handle->window->Quit();

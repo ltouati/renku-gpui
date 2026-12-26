@@ -81,6 +81,17 @@ impl WindowFlags {
     pub const ALL_WORKSPACES: Self = Self(1 << 3);
     pub const AVOID_FOCUS: Self = Self(1 << 4);
     pub const MATCH_SCREEN: Self = Self(1 << 5);
+    /// Requests a native `app_server` compositor drop shadow for borderless
+    /// surfaces (maps `BORDERLESS | SHADOW` to `B_BORDERED_WINDOW_LOOK`, matching
+    /// Haiku's native Deskbar and floating popups).
+    pub const SHADOW: Self = Self(1 << 6);
+
+    /// Returns `true` when the native window should use `B_BORDERED_WINDOW_LOOK`
+    /// so `app_server`'s compositor casts a soft drop shadow around a borderless
+    /// panel or popup without adding a title tab.
+    pub const fn uses_bordered_shadow_look(self) -> bool {
+        (self.0 & Self::BORDERLESS.0) != 0 && (self.0 & Self::SHADOW.0) != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -948,7 +959,7 @@ mod tests {
         assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE + 1), None);
         assert_eq!(validated_icon_buf_len(32_768), None);
 
-        // Verify MATCH_SCREEN has a distinct flag bit from all other flags.
+        // Verify MATCH_SCREEN and SHADOW have distinct flag bits from all other flags.
         let others = WindowFlags::BORDERLESS.0
             | WindowFlags::FLOATING.0
             | WindowFlags::DESKBAR.0
@@ -956,5 +967,17 @@ mod tests {
             | WindowFlags::AVOID_FOCUS.0;
         assert_eq!(WindowFlags::MATCH_SCREEN.0 & others, 0);
         assert_eq!(WindowFlags::MATCH_SCREEN.0, 1 << 5);
+        assert_eq!(WindowFlags::SHADOW.0 & (others | WindowFlags::MATCH_SCREEN.0), 0);
+        assert_eq!(WindowFlags::SHADOW.0, 1 << 6);
+
+        assert!(!WindowFlags::TITLED.uses_bordered_shadow_look());
+        assert!(!WindowFlags::BORDERLESS.uses_bordered_shadow_look());
+        assert!(!WindowFlags::SHADOW.uses_bordered_shadow_look());
+        assert!(WindowFlags(WindowFlags::BORDERLESS.0 | WindowFlags::SHADOW.0)
+            .uses_bordered_shadow_look());
+        assert!(
+            WindowFlags(WindowFlags::BORDERLESS.0 | WindowFlags::DESKBAR.0 | WindowFlags::SHADOW.0)
+                .uses_bordered_shadow_look()
+        );
     }
 }
