@@ -117,6 +117,72 @@ impl TextInputState {
         self.last_activity = Instant::now();
     }
 
+    pub fn delete_to_start(&mut self) -> bool {
+        if self.cursor_chars == 0 {
+            return false;
+        }
+        let end = self.byte_index_of_char(self.cursor_chars);
+        self.text.replace_range(0..end, "");
+        self.cursor_chars = 0;
+        self.last_activity = Instant::now();
+        true
+    }
+
+    pub fn delete_to_end(&mut self) -> bool {
+        let total = self.text.chars().count();
+        if self.cursor_chars >= total {
+            return false;
+        }
+        let start = self.byte_index_of_char(self.cursor_chars);
+        self.text.truncate(start);
+        self.last_activity = Instant::now();
+        true
+    }
+
+    pub fn delete_prev_word(&mut self) -> bool {
+        if self.cursor_chars == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut new_cursor = self.cursor_chars;
+        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        let start = self.byte_index_of_char(new_cursor);
+        let end = self.byte_index_of_char(self.cursor_chars);
+        self.text.replace_range(start..end, "");
+        self.cursor_chars = new_cursor;
+        self.last_activity = Instant::now();
+        true
+    }
+
+    /// Inserts pasted text normalized to a single line (newlines/tabs become
+    /// single spaces; non-printable control characters are stripped).
+    pub fn insert_sanitized_single_line(&mut self, s: &str) -> bool {
+        let mut clean = String::with_capacity(s.len());
+        let mut prev_space = false;
+        for ch in s.chars() {
+            if ch == '\r' || ch == '\n' || ch == '\t' {
+                if !prev_space && !clean.is_empty() {
+                    clean.push(' ');
+                    prev_space = true;
+                }
+            } else if !ch.is_control() {
+                clean.push(ch);
+                prev_space = ch == ' ';
+            }
+        }
+        let trimmed = clean.trim_end();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.insert_str(trimmed);
+        true
+    }
+
     pub fn split_at_cursor(&self) -> (&str, &str) {
         let byte_pos = self.byte_index_of_char(self.cursor_chars);
         self.text.split_at(byte_pos)
@@ -318,5 +384,33 @@ mod tests {
         }
         let _ = renku_text_control(&t, &filled, "", 12.0, true, None);
         let _ = renku_text_control(&t, &empty, "Hint", 12.0, false, None);
+    }
+
+    #[test]
+    fn supports_word_line_deletes_and_single_line_sanitized_paste() {
+        let mut s = TextInputState::new("alpha beta   gamma");
+        assert!(s.delete_prev_word());
+        assert_eq!(s.text(), "alpha beta   ");
+        assert!(s.delete_prev_word());
+        assert_eq!(s.text(), "alpha ");
+
+        s.insert_str("delta epsilon");
+        // Cursor at end; move left over "epsilon" (7 chars)
+        for _ in 0..7 {
+            s.move_left();
+        }
+        assert!(s.delete_to_end());
+        assert_eq!(s.text(), "alpha delta ");
+        assert!(!s.delete_to_end());
+
+        s.move_left();
+        assert!(s.delete_to_start());
+        assert_eq!(s.text(), " ");
+        assert!(!s.delete_to_start());
+
+        s.clear();
+        assert!(s.insert_sanitized_single_line("line1\r\nline2\t#336698\x07"));
+        assert_eq!(s.text(), "line1 line2 #336698");
+        assert!(!s.insert_sanitized_single_line("\r\n\x00"));
     }
 }

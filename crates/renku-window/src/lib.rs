@@ -75,6 +75,7 @@ pub enum Event {
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
     AppearanceChanged,
     DisplayBoundaryChanged,
+    Activated { active: bool },
 }
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
@@ -124,6 +125,9 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
         }
         9 => Some(Event::AppearanceChanged),
         10 => Some(Event::DisplayBoundaryChanged),
+        11 => Some(Event::Activated {
+            active: raw.buttons != 0,
+        }),
         _ => None,
     }
 }
@@ -664,6 +668,22 @@ mod tests {
         assert_eq!(
             decode_raw_event(&RawEvent { kind: 10, ..Default::default() }),
             Some(Event::DisplayBoundaryChanged)
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent {
+                kind: 11,
+                buttons: 1,
+                ..Default::default()
+            }),
+            Some(Event::Activated { active: true })
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent {
+                kind: 11,
+                buttons: 0,
+                ..Default::default()
+            }),
+            Some(Event::Activated { active: false })
         );
         assert_eq!(decode_raw_event(&RawEvent { kind: 99, ..Default::default() }), None);
     }

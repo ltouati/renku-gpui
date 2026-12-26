@@ -31,6 +31,7 @@ enum RenkuEventKind {
 	RENKU_EVENT_KEY_UP           = 8,
 	RENKU_EVENT_COLORS_UPDATED   = 9,
 	RENKU_EVENT_DISPLAY_BOUNDARY = 10,
+	RENKU_EVENT_ACTIVATED        = 11,
 };
 
 typedef struct RenkuEvent {

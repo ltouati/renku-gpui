@@ -231,6 +231,17 @@ public:
 			RenkuEvent ev = {};
 			ev.kind = RENKU_EVENT_COLORS_UPDATED;
 			_PushEvent(ev);
+		} else if (message->what == B_PASTE || message->what == B_COPY
+			|| message->what == B_CUT || message->what == B_SELECT_ALL) {
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_KEY_DOWN;
+			ev.modifiers = static_cast<uint32_t>(B_COMMAND_KEY);
+			ev.utf8[0] = (message->what == B_PASTE) ? 'v'
+				: (message->what == B_COPY) ? 'c'
+				: (message->what == B_CUT) ? 'x'
+				: 'a';
+			_PushEvent(ev);
+			return;
 		}
 		BView::MessageReceived(message);
 	}
@@ -433,6 +444,12 @@ public:
 		BWindow::WindowActivated(active);
 		if (active && fView != nullptr)
 			fView->MakeFocus(true);
+		if (fQueue != nullptr) {
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_ACTIVATED;
+			ev.buttons = active ? 1U : 0U;
+			fQueue->Push(ev);
+		}
 	}
 
 	void DispatchMessage(BMessage* message, BHandler* handler) override
@@ -442,15 +459,9 @@ public:
 			const char* bytes = nullptr;
 			message->FindInt32("key", &key);
 			message->FindString("bytes", &bytes);
-			if (key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE)) {
-				if (fFullscreen) {
-					SetFullscreen(false);
-					return;
-				}
-				RenkuEvent ev = {};
-				ev.kind = RENKU_EVENT_QUIT;
-				if (fQueue != nullptr)
-					fQueue->Push(ev);
+			if ((key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE))
+				&& fFullscreen) {
+				SetFullscreen(false);
 				return;
 			}
 		}

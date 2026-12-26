@@ -349,20 +349,15 @@ impl RenkuWindow {
                     modifiers,
                     utf8,
                 } => {
-                    if is_escape_key(&utf8, key_code) {
-                        if self.is_fullscreen() {
-                            self.toggle_fullscreen();
-                            continue;
-                        }
-                        self.close_native();
-                        if let Some(cb) = self.callbacks.borrow_mut().close.take() {
-                            cb();
-                        }
-                        return false;
+                    let is_esc = is_escape_key(&utf8, key_code);
+                    if is_esc && self.is_fullscreen() {
+                        self.toggle_fullscreen();
+                        continue;
                     }
                     let mods = decode_haiku_modifiers(modifiers);
                     self.state.lock().modifiers = mods;
-                    let keystroke = translate_haiku_keystroke(&utf8, mods);
+                    let norm_utf8 = if is_esc { "\x1b" } else { utf8.as_str() };
+                    let keystroke = translate_haiku_keystroke(norm_utf8, mods);
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke,
@@ -381,6 +376,19 @@ impl RenkuWindow {
                 RenkuEvent::DisplayBoundaryChanged => {
                     self.state.lock().present.arm_promotion_probe();
                     self.reconcile_underlay();
+                }
+                RenkuEvent::Activated { active } => {
+                    let changed = {
+                        let mut st = self.state.lock();
+                        let prev = st.active;
+                        st.active = active;
+                        prev != active
+                    };
+                    if changed
+                        && let Some(cb) = self.callbacks.borrow_mut().active_status_change.as_mut()
+                    {
+                        cb(active);
+                    }
                 }
             }
         }
@@ -867,6 +875,14 @@ pub fn translate_haiku_keystroke(utf8: &str, modifiers: Modifiers) -> Keystroke 
         "\x1b" => ("escape".to_string(), None),
         " " => ("space".to_string(), Some(" ".to_string())),
         "" => (String::new(), None),
+        s if modifiers.control && s.len() == 1 && (1..=26).contains(&s.as_bytes()[0]) => {
+            let letter = (b'a' + (s.as_bytes()[0] - 1)) as char;
+            (letter.to_string(), None)
+        }
+        "\x01" => ("home".to_string(), None),
+        "\x04" => ("end".to_string(), None),
+        "\x0b" => ("pageup".to_string(), None),
+        "\x0c" => ("pagedown".to_string(), None),
         other => (other.to_string(), Some(other.to_string())),
     };
     Keystroke {
@@ -1036,5 +1052,52 @@ mod tests {
         let forced = forced_request_frame_options();
         assert!(forced.force_render);
         assert!(forced.require_presentation);
+    }
+
+    #[test]
+    fn translates_haiku_navigation_and_ctrl_chords_cleanly() {
+        let plain = Modifiers::default();
+        assert_eq!(translate_haiku_keystroke("\x01", plain).key, "home");
+        assert_eq!(translate_haiku_keystroke("\x04", plain).key, "end");
+        assert_eq!(translate_haiku_keystroke("\x0b", plain).key, "pageup");
+        assert_eq!(translate_haiku_keystroke("\x0c", plain).key, "pagedown");
+
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        for (byte, expected) in [
+            ("\x01", "a"),
+            ("\x03", "c"),
+            ("\x05", "e"),
+            ("\x0b", "k"),
+            ("\x15", "u"),
+            ("\x16", "v"),
+            ("\x17", "w"),
+        ] {
+            let ks = translate_haiku_keystroke(byte, ctrl);
+            assert_eq!(ks.key, expected, "Ctrl chord mismatch for {byte:?}");
+            assert_eq!(ks.key_char, None);
+        }
+        // Control+Backspace / Tab / Enter / Escape retain their control key names.
+        assert_eq!(translate_haiku_keystroke("\x08", ctrl).key, "backspace");
+        assert_eq!(translate_haiku_keystroke("\x09", ctrl).key, "tab");
+        assert_eq!(translate_haiku_keystroke("\x0a", ctrl).key, "enter");
+        assert_eq!(translate_haiku_keystroke("\x1b", ctrl).key, "escape");
+    }
+
+    #[test]
+    fn coalesce_preserves_activation_transitions_in_order() {
+        let out = coalesce_window_events(vec![
+            RenkuEvent::Activated { active: true },
+            RenkuEvent::Activated { active: false },
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                RenkuEvent::Activated { active: true },
+                RenkuEvent::Activated { active: false },
+            ]
+        );
     }
 }
