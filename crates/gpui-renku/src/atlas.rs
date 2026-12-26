@@ -308,6 +308,19 @@ impl RenkuAtlas {
     pub fn upload_polychrome_if_dirty<F: FnOnce(&[u8])>(&self, upload: F) {
         self.upload_polychrome_dirty_region(|_, pixels| upload(pixels));
     }
+
+    /// Borrows the CPU monochrome R8 glyph atlas (`ATLAS_DIM × ATLAS_DIM`) directly
+    /// without staging copies (used by `RenkuSoftwareRenderer`).
+    pub fn with_mono_pixels<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let st = self.mono.lock();
+        f(&st.pixels)
+    }
+
+    /// Borrows a CPU polychrome BGRA8 atlas page directly without staging copies.
+    pub fn with_poly_page_pixels<R>(&self, page: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let pages = self.poly.lock();
+        pages.get(page).map(|st| f(&st.pixels))
+    }
 }
 
 impl PlatformAtlas for RenkuAtlas {

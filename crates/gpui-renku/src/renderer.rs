@@ -13,9 +13,9 @@ use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
 use std::simd::{StdFloat, prelude::*};
 use std::sync::Arc;
 
-const MAX_QUADS: usize = 2048;
-const MAX_SPRITES: usize = 4096;
-const MAX_POLY_SPRITES: usize = 512;
+pub(crate) const MAX_QUADS: usize = 2048;
+pub(crate) const MAX_SPRITES: usize = 4096;
+pub(crate) const MAX_POLY_SPRITES: usize = 512;
 
 const POLYCHROME_WGSL: &str = r#"
 struct Viewport {
@@ -328,21 +328,21 @@ struct Viewport {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct GpuQuad {
-    bounds: [f32; 4],
-    clip: [f32; 4],
-    bg_rgba: [f32; 4],
-    border_rgba: [f32; 4],
-    radii: [f32; 4],
-    borders: [f32; 4],
+    pub(crate) bounds: [f32; 4],
+    pub(crate) clip: [f32; 4],
+    pub(crate) bg_rgba: [f32; 4],
+    pub(crate) border_rgba: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) borders: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct GpuSprite {
-    bounds: [f32; 4],
-    clip: [f32; 4],
-    uv_bounds: [f32; 4],
-    color_rgba: [f32; 4],
+    pub(crate) bounds: [f32; 4],
+    pub(crate) clip: [f32; 4],
+    pub(crate) uv_bounds: [f32; 4],
+    pub(crate) color_rgba: [f32; 4],
 }
 
 struct QuadShaderData {
@@ -585,7 +585,7 @@ fn sp_f32(v: gpui::ScaledPixels) -> f32 {
     v.0
 }
 
-fn clamp_render_dim(dim: u32) -> u32 {
+pub(crate) fn clamp_render_dim(dim: u32) -> u32 {
     dim.clamp(1, MAX_RENDER_DIM)
 }
 
@@ -876,7 +876,7 @@ pub struct RenkuBladeRenderer {
 /// Returns `true` when `quad` is an opaque, borderless, unrounded rectangle
 /// whose bounds and clip fully cover `[0..width, 0..height]`, allowing the
 /// render pass to skip `InitOp::Clear` and draw it without alpha blending.
-fn is_opaque_fullscreen_backdrop(quad: &GpuQuad, width: u32, height: u32) -> bool {
+pub(crate) fn is_opaque_fullscreen_backdrop(quad: &GpuQuad, width: u32, height: u32) -> bool {
     if quad.bg_rgba[3] < 0.999 {
         return false;
     }
@@ -895,7 +895,7 @@ fn is_opaque_fullscreen_backdrop(quad: &GpuQuad, width: u32, height: u32) -> boo
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrawBatch {
+pub(crate) enum DrawBatch {
     Quads { start: u32, count: u32 },
     Poly { page: usize, start: u32, count: u32 },
     Sprites { start: u32, count: u32 },
@@ -904,7 +904,7 @@ enum DrawBatch {
 /// 3-way merge of sorted primitive orders into contiguous z-ordered draw batches
 /// so modals (`BAlert`) and popups (`BPopUpMenu`) properly occlude underlying text,
 /// splitting polychrome batches cleanly whenever the atlas texture page changes.
-fn build_draw_batches(
+pub(crate) fn build_draw_batches(
     quad_orders: &[u32],
     poly_orders: &[(u32, usize)],
     sprite_orders: &[u32],
@@ -1812,6 +1812,117 @@ impl RenkuBladeRenderer {
         }
 
         (exported_scanout, do_readback)
+    }
+}
+
+/// Strategy wrapper allowing `RenkuWindow` to render via either GPU
+/// (`RenkuBladeRenderer`) or zero-GPU CPU (`RenkuSoftwareRenderer`).
+pub enum WindowRenderer {
+    Blade(Box<RenkuBladeRenderer>),
+    Software(Box<crate::software_renderer::RenkuSoftwareRenderer>),
+}
+
+impl WindowRenderer {
+    pub fn shared_context(&self) -> Option<Arc<gpu::Context>> {
+        match self {
+            Self::Blade(r) => Some(r.shared_context()),
+            Self::Software(_) => None,
+        }
+    }
+
+    pub fn device_name(&self) -> String {
+        match self {
+            Self::Blade(r) => r.device_name(),
+            Self::Software(r) => r.device_name(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Blade(r) => r.width(),
+            Self::Software(r) => r.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Blade(r) => r.height(),
+            Self::Software(r) => r.height(),
+        }
+    }
+
+    pub fn bytes_per_row(&self) -> u32 {
+        match self {
+            Self::Blade(r) => r.bytes_per_row(),
+            Self::Software(r) => r.bytes_per_row(),
+        }
+    }
+
+    pub fn set_text_config(&mut self, config: TextRenderConfig) {
+        match self {
+            Self::Blade(r) => r.set_text_config(config),
+            Self::Software(r) => r.set_text_config(config),
+        }
+    }
+
+    pub fn text_config(&self) -> TextRenderConfig {
+        match self {
+            Self::Blade(r) => r.text_config(),
+            Self::Software(r) => r.text_config(),
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        match self {
+            Self::Blade(r) => r.resize(width, height),
+            Self::Software(r) => r.resize(width, height),
+        }
+    }
+
+    pub fn next_scanout_token(&self) -> Option<u32> {
+        match self {
+            Self::Blade(r) => r.next_scanout_token(),
+            Self::Software(_) => None,
+        }
+    }
+
+    pub fn mark_scanout_presented(&mut self) {
+        if let Self::Blade(r) = self {
+            r.mark_scanout_presented();
+        }
+    }
+
+    pub fn draw_scene(&mut self, scene: &Scene, atlas: &RenkuAtlas) -> &[u8] {
+        match self {
+            Self::Blade(r) => r.draw_scene(scene, atlas),
+            Self::Software(r) => r.draw_scene(scene, atlas),
+        }
+    }
+
+    pub fn draw_scene_for_present(
+        &mut self,
+        scene: &Scene,
+        atlas: &RenkuAtlas,
+        skip_readback: bool,
+    ) -> (Option<u32>, bool) {
+        match self {
+            Self::Blade(r) => r.draw_scene_for_present(scene, atlas, skip_readback),
+            Self::Software(r) => r.draw_scene_for_present(scene, atlas, skip_readback),
+        }
+    }
+
+    pub fn cached_readback_bytes(&self) -> &[u8] {
+        match self {
+            Self::Blade(r) => r.cached_readback_bytes(),
+            Self::Software(r) => r.cached_readback_bytes(),
+        }
+    }
+
+    pub fn readback_target(&mut self) -> &[u8] {
+        match self {
+            Self::Blade(r) => r.readback_target(),
+            Self::Software(r) => r.cached_readback_bytes(),
+        }
     }
 }
 

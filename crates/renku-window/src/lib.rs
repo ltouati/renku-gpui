@@ -232,6 +232,12 @@ mod sys {
             handle: *mut RenkuWindowHandle,
             out_event: *mut RawEvent,
         ) -> i32;
+        pub fn renku_window_query_mouse_screen(
+            handle: *mut RenkuWindowHandle,
+            out_x: *mut f32,
+            out_y: *mut f32,
+            out_buttons: *mut u32,
+        ) -> i32;
         pub fn renku_window_query_system_font(
             kind: i32,
             out_family: *mut c_char,
@@ -794,6 +800,22 @@ impl Window {
             let got = unsafe { sys::renku_window_poll_event(self.raw, &mut raw) };
             if got != 0 {
                 return decode_raw_event(&raw);
+            }
+        }
+        None
+    }
+
+    /// Queries the live global cursor position (physical screen pixels) and
+    /// mouse button bitmask directly from `app_server` without requiring focus.
+    pub fn query_mouse_screen(&self) -> Option<(f32, f32, u32)> {
+        #[cfg(target_os = "haiku")]
+        {
+            let (mut x, mut y, mut buttons) = (0.0f32, 0.0f32, 0u32);
+            let rc = unsafe {
+                sys::renku_window_query_mouse_screen(self.raw, &mut x, &mut y, &mut buttons)
+            };
+            if rc == 0 {
+                return Some((x, y, buttons));
             }
         }
         None

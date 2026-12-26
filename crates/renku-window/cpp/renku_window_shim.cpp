@@ -1056,6 +1056,33 @@ renku_window_poll_event(RenkuWindowHandle* handle, RenkuEvent* out_event)
 }
 
 int32_t
+renku_window_query_mouse_screen(RenkuWindowHandle* handle,
+	float* out_x, float* out_y, uint32_t* out_buttons)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return -1;
+	if (!handle->window->Lock())
+		return -2;
+	RenkuSurfaceView* view = handle->window->SurfaceView();
+	if (view == nullptr) {
+		handle->window->Unlock();
+		return -3;
+	}
+	BPoint where(0.0f, 0.0f);
+	uint32 buttons = 0;
+	view->GetMouse(&where, &buttons, false);
+	BPoint screenPt = view->ConvertToScreen(where);
+	handle->window->Unlock();
+	if (out_x != nullptr)
+		*out_x = screenPt.x;
+	if (out_y != nullptr)
+		*out_y = screenPt.y;
+	if (out_buttons != nullptr)
+		*out_buttons = static_cast<uint32_t>(buttons);
+	return 0;
+}
+
+int32_t
 renku_window_query_system_font(int32_t kind,
 	char* out_family, uint32_t family_cap,
 	char* out_style, uint32_t style_cap)

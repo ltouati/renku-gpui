@@ -47,6 +47,7 @@ pub struct RenkuPlatform {
     shared_gpu_context: RefCell<Option<Arc<blade_graphics::Context>>>,
     native_app: Option<RenkuApp>,
     headless_frames: Option<u32>,
+    use_software_renderer: bool,
     clipboard: Mutex<Option<ClipboardItem>>,
     next_window_flags: Cell<u32>,
     quit_requested: Cell<bool>,
@@ -55,14 +56,30 @@ pub struct RenkuPlatform {
 impl RenkuPlatform {
     pub fn new(signature: &str) -> Result<Rc<Self>> {
         let native_app = RenkuApp::init(signature).map_err(anyhow::Error::msg)?;
-        Ok(Self::build(Some(native_app), None))
+        Ok(Self::build(Some(native_app), None, false))
+    }
+
+    /// Initializes a native Haiku/RenkuOS platform backed by the zero-GPU CPU
+    /// `RenkuSoftwareRenderer` (sub-millisecond frames, zero Venus/microVM
+    /// wakeups, ideal for resident shell panels such as `RenkuDeskbar`).
+    pub fn new_software(signature: &str) -> Result<Rc<Self>> {
+        let native_app = RenkuApp::init(signature).map_err(anyhow::Error::msg)?;
+        Ok(Self::build(Some(native_app), None, true))
     }
 
     pub fn new_headless(frames: u32) -> Rc<Self> {
-        Self::build(None, Some(frames.max(1)))
+        Self::build(None, Some(frames.max(1)), false)
     }
 
-    fn build(native_app: Option<RenkuApp>, headless_frames: Option<u32>) -> Rc<Self> {
+    pub fn new_headless_software(frames: u32) -> Rc<Self> {
+        Self::build(None, Some(frames.max(1)), true)
+    }
+
+    fn build(
+        native_app: Option<RenkuApp>,
+        headless_frames: Option<u32>,
+        use_software_renderer: bool,
+    ) -> Rc<Self> {
         let dispatcher = Arc::new(RenkuDispatcher::new());
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
@@ -74,6 +91,7 @@ impl RenkuPlatform {
             display: Rc::new(RenkuDisplay::primary()),
             native_app,
             headless_frames,
+            use_software_renderer,
             windows: RefCell::new(Vec::new()),
             shared_gpu_context: RefCell::new(None),
             clipboard: Mutex::new(None),
@@ -98,6 +116,18 @@ impl RenkuPlatform {
             .iter()
             .find(|w| w.state.lock().handle == handle)
             .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_window_for_test(&self, handle: AnyWindowHandle) -> Option<Rc<RenkuWindow>> {
+        self.find_window(handle)
+    }
+
+    /// Queries the live global cursor coordinates (logical pixels) and mouse
+    /// button bitmask from `app_server` via the given window without requiring focus.
+    pub fn query_mouse_screen(&self, handle: AnyWindowHandle) -> Option<(f32, f32, u32)> {
+        self.find_window(handle)
+            .and_then(|win| win.query_mouse_screen())
     }
 
     pub fn set_window_frame(&self, handle: AnyWindowHandle, x: f32, y: f32, w: u32, h: u32) {
@@ -218,8 +248,16 @@ impl Platform for RenkuPlatform {
                     }
                     break;
                 }
-            } else if let Some(rem) = Duration::from_millis(16).checked_sub(tick_start.elapsed()) {
-                std::thread::sleep(rem);
+            } else if let Some(mut rem) =
+                Duration::from_millis(16).checked_sub(tick_start.elapsed())
+            {
+                if let Some(deadline) = self.dispatcher.next_timer_deadline() {
+                    let until = deadline.saturating_duration_since(Instant::now());
+                    rem = rem.min(until);
+                }
+                if !rem.is_zero() {
+                    std::thread::sleep(rem);
+                }
             }
         }
 
@@ -271,9 +309,11 @@ impl Platform for RenkuPlatform {
             self.display.clone(),
             extra,
             existing_ctx,
+            self.use_software_renderer,
         )?);
-        if self.shared_gpu_context.borrow().is_none() {
-            let ctx = win.state.lock().renderer.shared_context();
+        if self.shared_gpu_context.borrow().is_none()
+            && let Some(ctx) = win.state.lock().renderer.shared_context()
+        {
             *self.shared_gpu_context.borrow_mut() = Some(ctx);
         }
         self.windows.borrow_mut().push(win.clone());
@@ -602,6 +642,43 @@ mod tests {
             }
         }
 
+        // Always verify multi-window lifecycle via the zero-GPU software renderer
+        // so headless CI runners without a Vulkan ICD still execute full coverage.
+        {
+            let sw_plat = RenkuPlatform::new_headless_software(1);
+            let sw_check = sw_plat.clone();
+            let sw_verified = Rc::new(Cell::new(false));
+            let sw_cb = sw_verified.clone();
+            Application::with_platform(sw_plat).run(move |cx| {
+                let mk_opts = || WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(160.0), px(90.0)),
+                    ))),
+                    ..Default::default()
+                };
+                let t0 = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+                let t1 = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+                let plat_inner = sw_check.clone();
+                let flag = sw_cb.clone();
+                cx.spawn(async move |_| {
+                    let _ = t0.await;
+                    let _ = t1.await;
+                    let wins = plat_inner.windows.borrow();
+                    assert_eq!(wins.len(), 2);
+                    assert!(wins[0].state.lock().renderer.shared_context().is_none());
+                    assert!(wins[1].state.lock().renderer.shared_context().is_none());
+                    flag.set(true);
+                })
+                .detach();
+            });
+            assert!(sw_verified.get());
+        }
+
+        // Verify Blade GPU context sharing when a Vulkan ICD is available on the host.
+        if crate::renderer::RenkuBladeRenderer::init_shared_context().is_err() {
+            return;
+        }
         let plat = RenkuPlatform::new_headless(1);
         let plat_check = plat.clone();
         let shared_verified = Rc::new(Cell::new(false));
@@ -623,8 +700,8 @@ mod tests {
                 let _ = t1.await;
                 let wins = plat_inner.windows.borrow();
                 assert_eq!(wins.len(), 2);
-                let c0 = wins[0].state.lock().renderer.shared_context();
-                let c1 = wins[1].state.lock().renderer.shared_context();
+                let c0 = wins[0].state.lock().renderer.shared_context().expect("blade ctx 0");
+                let c1 = wins[1].state.lock().renderer.shared_context().expect("blade ctx 1");
                 assert!(Arc::ptr_eq(&c0, &c1));
                 flag.set(true);
             })

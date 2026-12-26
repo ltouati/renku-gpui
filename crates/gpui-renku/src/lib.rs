@@ -8,6 +8,7 @@ pub mod dispatcher;
 pub mod platform;
 pub mod present;
 pub mod renderer;
+pub mod software_renderer;
 pub mod text_system;
 pub mod window;
 

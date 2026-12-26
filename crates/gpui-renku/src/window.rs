@@ -3,7 +3,8 @@
 
 use crate::atlas::RenkuAtlas;
 use crate::present::{PresentController, PresentPath, UnderlaySink};
-use crate::renderer::RenkuBladeRenderer;
+use crate::renderer::{RenkuBladeRenderer, WindowRenderer};
+use crate::software_renderer::RenkuSoftwareRenderer;
 use futures::channel::oneshot;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, DispatchEventResult, DisplayId, KeyDownEvent, Keystroke,
@@ -114,7 +115,7 @@ pub struct RenkuWindowState {
     pub native: Option<NativeWindow>,
     pub present: PresentController,
     pub last_present_path: PresentPath,
-    pub renderer: RenkuBladeRenderer,
+    pub renderer: WindowRenderer,
     pub atlas: Arc<RenkuAtlas>,
     pub last_quad_count: usize,
     pub last_sprite_count: usize,
@@ -148,6 +149,7 @@ impl RenkuWindow {
         display: Rc<RenkuDisplay>,
         extra_flags: WindowFlags,
         shared_gpu_context: Option<Arc<blade_graphics::Context>>,
+        use_software: bool,
     ) -> anyhow::Result<Self> {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
@@ -163,15 +165,22 @@ impl RenkuWindow {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "RenkuOS GPUI".to_string());
 
-        let reused_ctx = shared_gpu_context.is_some();
-        let renderer = match shared_gpu_context {
-            Some(ctx) => RenkuBladeRenderer::new_with_context(ctx, width, height)
-                .map_err(anyhow::Error::msg)?,
-            None => RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?,
+        let env_software = std::env::var("RENKU_RENDERER")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("software") || v.eq_ignore_ascii_case("cpu"));
+        let renderer = if use_software || env_software {
+            WindowRenderer::Software(Box::new(RenkuSoftwareRenderer::new(width, height)))
+        } else {
+            let reused_ctx = shared_gpu_context.is_some();
+            let blade = match shared_gpu_context {
+                Some(ctx) => RenkuBladeRenderer::new_with_context(ctx, width, height)
+                    .map_err(anyhow::Error::msg)?,
+                None => RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?,
+            };
+            if !reused_ctx {
+                println!("  [gpui-renku] Blade GPU initialized: {}", blade.device_name());
+            }
+            WindowRenderer::Blade(Box::new(blade))
         };
-        if !reused_ctx {
-            println!("  [gpui-renku] Blade GPU initialized: {}", renderer.device_name());
-        }
 
         let native = if let Some(app) = native_app {
             let mut flag_bits = if params.titlebar.is_none() {
@@ -293,31 +302,42 @@ impl RenkuWindow {
         if width == 0 || height == 0 {
             return;
         }
-        let (logical, scale) = {
+        let (logical, scale, size_changed) = {
             let mut st = self.state.lock();
             let s = st.scale_factor;
             let phys_w = (width as f32 * s).round().max(1.0) as u32;
             let phys_h = (height as f32 * s).round().max(1.0) as u32;
             let logical = size(px(width as f32), px(height as f32));
-            st.bounds = Bounds {
+            let next_bounds = Bounds {
                 origin: point(px(x), px(y)),
                 size: logical,
             };
-            // Resize the native BWindow BEFORE reallocating Vulkan/DMA-BUF
-            // scanout targets so app_server immediately updates bounds and
-            // hardware-scales the live 3D underlay smoothly (zero shrunk corner
-            // on expand and zero out-of-bounds underlay demotion on shrink).
+            let pos_changed = (f32::from(st.bounds.origin.x) - x).abs() >= 0.5
+                || (f32::from(st.bounds.origin.y) - y).abs() >= 0.5;
+            let size_changed = phys_w != st.renderer.width()
+                || phys_h != st.renderer.height()
+                || st.bounds.size != logical;
+            if !pos_changed && !size_changed {
+                return;
+            }
+            st.bounds = next_bounds;
+            // Resize the native BWindow BEFORE reallocating scanout targets so
+            // app_server immediately updates bounds smoothly.
             if let Some(native) = st.native.as_mut() {
                 native.set_frame(x * s, y * s, phys_w, phys_h);
             }
-            st.renderer.resize(phys_w, phys_h);
-            (logical, s)
+            if size_changed {
+                st.renderer.resize(phys_w, phys_h);
+            }
+            (logical, s, size_changed)
         };
-        invoke_callback(
-            &self.callbacks,
-            |c| &mut c.resize,
-            |cb| cb(logical, scale),
-        );
+        if size_changed {
+            invoke_callback(
+                &self.callbacks,
+                |c| &mut c.resize,
+                |cb| cb(logical, scale),
+            );
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -330,6 +350,8 @@ impl RenkuWindow {
             return;
         }
         st.pending_reveal = false;
+        st.hovered = false;
+        st.mouse_position = OFF_WINDOW_MOUSE_POS;
         let RenkuWindowState {
             native,
             present,
@@ -348,6 +370,15 @@ impl RenkuWindow {
             present.clear_underlay(&mut sink);
             *last_present_path = PresentPath::DirectBitmapFallback;
         }
+    }
+
+    pub fn query_mouse_screen(&self) -> Option<(f32, f32, u32)> {
+        let st = self.state.lock();
+        let s = st.scale_factor.max(0.5);
+        st.native
+            .as_ref()?
+            .query_mouse_screen()
+            .map(|(x, y, buttons)| (x / s, y / s, buttons))
     }
 
     pub fn set_always_on_top(&self, on_top: bool) {
@@ -453,6 +484,7 @@ impl RenkuWindow {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let p = Point::new(px(x / s), px(y / s));
+                        st.mouse_position = OFF_WINDOW_MOUSE_POS;
                         let prev = st.hovered;
                         st.hovered = false;
                         (p, st.modifiers, st.pressed_button, prev)
@@ -464,17 +496,9 @@ impl RenkuWindow {
                             |cb| cb(false),
                         );
                     }
-                    invoke_callback(
-                        &self.callbacks,
-                        |c| &mut c.input,
-                        |cb| {
-                            cb(PlatformInput::MouseExited(MouseExitEvent {
-                                position: pos,
-                                pressed_button,
-                                modifiers: mods,
-                            }))
-                        },
-                    );
+                    for input in mouse_exit_inputs(pos, pressed_button, mods) {
+                        invoke_callback(&self.callbacks, |c| &mut c.input, |cb| cb(input));
+                    }
                 }
                 RenkuEvent::MouseDown {
                     x,
@@ -983,6 +1007,31 @@ fn record_sample_pixels(
     }
 }
 
+/// Sentinel off-window pointer coordinate dispatched on `MouseExited` so
+/// GPUI's cached `window.mouse_position` leaves every element hitbox cleanly
+/// (GPUI 0.3.0 does not update `mouse_position` on `PlatformInput::MouseExited`,
+/// which otherwise causes subsequent renders to re-fire `.on_hover(true)`).
+const OFF_WINDOW_MOUSE_POS: Point<Pixels> = point(px(-10_000.0), px(-10_000.0));
+
+fn mouse_exit_inputs(
+    exit_pos: Point<Pixels>,
+    pressed_button: Option<MouseButton>,
+    modifiers: Modifiers,
+) -> [PlatformInput; 2] {
+    [
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: OFF_WINDOW_MOUSE_POS,
+            pressed_button,
+            modifiers,
+        }),
+        PlatformInput::MouseExited(MouseExitEvent {
+            position: exit_pos,
+            pressed_button,
+            modifiers,
+        }),
+    ]
+}
+
 fn decode_haiku_mouse_button(buttons: u32) -> MouseButton {
     if (buttons & 2) != 0 {
         MouseButton::Right
@@ -1373,7 +1422,7 @@ mod tests {
             }
         }
 
-        let plat = crate::RenkuPlatform::new_headless(3);
+        let plat = crate::RenkuPlatform::new_headless_software(3);
         let plat_run = plat.clone();
         let opened = Rc::new(Cell::new(false));
         let opened_cb = opened.clone();
@@ -1455,5 +1504,76 @@ mod tests {
             }))
         });
         assert!(replaced_ran.get());
+    }
+
+    #[test]
+    fn mouse_exit_emits_off_window_move_before_exited_to_clear_gpui_hover() {
+        let inputs = mouse_exit_inputs(
+            point(px(218.0), px(-5.0)),
+            None,
+            Modifiers::default(),
+        );
+        match &inputs[0] {
+            PlatformInput::MouseMove(mv) => {
+                assert!(f32::from(mv.position.x) < -1000.0);
+                assert!(f32::from(mv.position.y) < -1000.0);
+            }
+            other => panic!("expected synthetic off-window MouseMove first, got {other:?}"),
+        }
+        match &inputs[1] {
+            PlatformInput::MouseExited(ex) => {
+                assert_eq!(ex.position, point(px(218.0), px(-5.0)));
+            }
+            other => panic!("expected MouseExited second, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_frame_skips_resize_callback_when_dimensions_are_unchanged() {
+        use gpui::{AppContext, Application, Context, IntoElement, Render, Window, WindowBounds, WindowOptions, div};
+        use std::cell::Cell;
+
+        struct SizeProbeView;
+        impl Render for SizeProbeView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let plat = crate::RenkuPlatform::new_headless_software(2);
+        let plat_run = plat.clone();
+        let resize_calls = Rc::new(Cell::new(0u32));
+        let resize_calls_cb = resize_calls.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(10.0), px(20.0)),
+                    size(px(240.0), px(220.0)),
+                ))),
+                ..Default::default()
+            };
+            let plat_inner = plat_run.clone();
+            let calls_inner = resize_calls_cb.clone();
+            let task = cx.open_window(opts, move |_w, cx| cx.new(|_| SizeProbeView));
+            cx.spawn(async move |_| {
+                if let Ok(handle) = task.await {
+                    let any: AnyWindowHandle = handle.into();
+                    let win = plat_inner.find_window_for_test(any).unwrap();
+                    let _ = win.callbacks.borrow_mut().resize.take();
+                    let counter = calls_inner.clone();
+                    win.callbacks.borrow_mut().resize = Some(Box::new(move |_sz, _scale| {
+                        counter.set(counter.get() + 1);
+                    }));
+                    // Move only (same 240x220 size) -> must NOT invoke resize callback!
+                    plat_inner.set_window_frame(any, 300.0, 400.0, 240, 220);
+                    assert_eq!(calls_inner.get(), 0, "move-only set_frame must not trigger resize");
+                    // Change size (324x430) -> MUST invoke resize callback once!
+                    plat_inner.set_window_frame(any, 300.0, 400.0, 324, 430);
+                    assert_eq!(calls_inner.get(), 1, "size-changing set_frame must trigger resize");
+                }
+            })
+            .detach();
+        });
+        assert_eq!(resize_calls.get(), 1);
     }
 }
