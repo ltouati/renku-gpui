@@ -14,7 +14,7 @@ use gpui::{
     ThermalState, WindowAppearance, WindowParams,
 };
 use parking_lot::Mutex;
-use renku_window::App as RenkuApp;
+use renku_window::{App as RenkuApp, WindowFlags};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ pub struct RenkuPlatform {
     native_app: Option<RenkuApp>,
     headless_frames: Option<u32>,
     clipboard: Mutex<Option<ClipboardItem>>,
+    next_window_flags: Cell<u32>,
     quit_requested: Cell<bool>,
 }
 
@@ -73,12 +74,51 @@ impl RenkuPlatform {
             headless_frames,
             windows: RefCell::new(Vec::new()),
             clipboard: Mutex::new(None),
+            next_window_flags: Cell::new(0),
             quit_requested: Cell::new(false),
         })
     }
 
     pub fn primary_window_state(&self) -> Option<Arc<Mutex<RenkuWindowState>>> {
         self.windows.borrow().first().map(|w| w.state.clone())
+    }
+
+    /// Supplies extra native `WindowFlags` (e.g. `DESKBAR`, `ALL_WORKSPACES`,
+    /// `AVOID_FOCUS`) consumed once by the next `open_window()` call.
+    pub fn set_next_window_flags(&self, flags: WindowFlags) {
+        self.next_window_flags.set(flags.0);
+    }
+
+    fn find_window(&self, handle: AnyWindowHandle) -> Option<Rc<RenkuWindow>> {
+        self.windows
+            .borrow()
+            .iter()
+            .find(|w| w.state.lock().handle == handle)
+            .cloned()
+    }
+
+    pub fn set_window_frame(&self, handle: AnyWindowHandle, x: f32, y: f32, w: u32, h: u32) {
+        if let Some(win) = self.find_window(handle) {
+            win.set_frame(x, y, w, h);
+        }
+    }
+
+    pub fn set_window_visible(&self, handle: AnyWindowHandle, visible: bool) {
+        if let Some(win) = self.find_window(handle) {
+            win.set_visible(visible);
+        }
+    }
+
+    pub fn set_window_always_on_top(&self, handle: AnyWindowHandle, on_top: bool) {
+        if let Some(win) = self.find_window(handle) {
+            win.set_always_on_top(on_top);
+        }
+    }
+
+    pub fn poll_dropped_paths(&self, handle: AnyWindowHandle) -> Vec<String> {
+        self.find_window(handle)
+            .map(|win| win.poll_dropped_paths())
+            .unwrap_or_default()
     }
 }
 
@@ -125,13 +165,16 @@ impl Platform for RenkuPlatform {
             for w in &windows {
                 if w.poll_and_dispatch_events() {
                     any_alive = true;
-                    if force_headless {
-                        w.request_frame_forced();
-                    } else {
-                        w.request_frame();
+                    if !w.is_hidden() {
+                        if force_headless {
+                            w.request_frame_forced();
+                        } else {
+                            w.request_frame();
+                        }
                     }
                 }
             }
+            self.windows.borrow_mut().retain(|w| !w.is_closed());
             if !any_alive {
                 self.quit_requested.set(true);
                 break;
@@ -204,11 +247,13 @@ impl Platform for RenkuPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        let extra = WindowFlags(self.next_window_flags.replace(0));
         let win = Rc::new(RenkuWindow::new(
             handle,
             options,
             self.native_app.as_ref(),
             self.display.clone(),
+            extra,
         )?);
         self.windows.borrow_mut().push(win.clone());
         Ok(Box::new(WindowProxy(win)))

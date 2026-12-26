@@ -7,11 +7,11 @@ use crate::renderer::RenkuBladeRenderer;
 use futures::channel::oneshot;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, DispatchEventResult, DisplayId, KeyDownEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, ScrollDelta, ScrollEvent, ScrollSource, Size,
-    TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowParams, WindowVisibility, point, px, size,
+    Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, ScrollDelta, ScrollEvent, ScrollSource,
+    Size, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowParams, WindowVisibility, point, px, size,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
@@ -102,6 +102,8 @@ pub struct RenkuWindowState {
     pub last_corner_bgra: [u8; 4],
     pub last_center_bgra: [u8; 4],
     pub frames_drawn: u32,
+    pub hidden: bool,
+    pub pending_reveal: bool,
     pub closed: bool,
 }
 
@@ -125,6 +127,7 @@ impl RenkuWindow {
         params: WindowParams,
         native_app: Option<&RenkuApp>,
         display: Rc<RenkuDisplay>,
+        extra_flags: WindowFlags,
     ) -> anyhow::Result<Self> {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
@@ -151,6 +154,15 @@ impl RenkuWindow {
             };
             if matches!(params.kind, gpui::WindowKind::PopUp) {
                 flag_bits |= WindowFlags::FLOATING.0;
+            }
+            flag_bits |= extra_flags.0;
+            let positioned = matches!(params.kind, gpui::WindowKind::PopUp)
+                || (flag_bits
+                    & (WindowFlags::DESKBAR.0
+                        | WindowFlags::ALL_WORKSPACES.0
+                        | WindowFlags::AVOID_FOCUS.0))
+                    != 0;
+            if positioned {
                 let x = f32::from(params.bounds.origin.x) * scale_factor;
                 let y = f32::from(params.bounds.origin.y) * scale_factor;
                 Some(
@@ -191,6 +203,8 @@ impl RenkuWindow {
             last_corner_bgra: [0; 4],
             last_center_bgra: [0; 4],
             frames_drawn: 0,
+            hidden: false,
+            pending_reveal: false,
             closed: false,
         };
 
@@ -234,6 +248,81 @@ impl RenkuWindow {
         }
     }
 
+    pub fn set_frame(&self, x: f32, y: f32, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (logical, scale) = {
+            let mut st = self.state.lock();
+            let s = st.scale_factor;
+            let phys_w = (width as f32 * s).round().max(1.0) as u32;
+            let phys_h = (height as f32 * s).round().max(1.0) as u32;
+            let logical = size(px(width as f32), px(height as f32));
+            st.bounds = Bounds {
+                origin: point(px(x), px(y)),
+                size: logical,
+            };
+            st.renderer.resize(phys_w, phys_h);
+            if let Some(native) = st.native.as_mut() {
+                native.set_frame(x * s, y * s, phys_w, phys_h);
+            }
+            (logical, s)
+        };
+        if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
+            cb(logical, scale);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let mut st = self.state.lock();
+        st.hidden = !visible;
+        if visible {
+            // Defer native Show() until draw() presents fresh pixels for the
+            // new bounds/content so reusable popovers never flash stale frames.
+            st.pending_reveal = true;
+            return;
+        }
+        st.pending_reveal = false;
+        let RenkuWindowState {
+            native,
+            present,
+            last_present_path,
+            ..
+        } = &mut *st;
+        if let Some(native_win) = native.as_mut() {
+            let mut sink = NativeSink(native_win);
+            present.clear_underlay(&mut sink);
+            *last_present_path = PresentPath::DirectBitmapFallback;
+            native_win.set_visible(false);
+        }
+    }
+
+    pub fn set_always_on_top(&self, on_top: bool) {
+        let mut st = self.state.lock();
+        if let Some(native) = st.native.as_mut() {
+            native.set_always_on_top(on_top);
+        }
+    }
+
+    pub fn poll_dropped_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut st = self.state.lock();
+        if let Some(native) = st.native.as_mut() {
+            while let Some(path) = native.poll_dropped_path() {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.state.lock().hidden
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     pub fn poll_and_dispatch_events(&self) -> bool {
         let mut events = Vec::new();
         {
@@ -275,15 +364,44 @@ impl RenkuWindow {
                     }
                 }
                 RenkuEvent::MouseMoved { x, y } => {
-                    let (pos, mods, pressed_button) = {
+                    let (pos, mods, pressed_button, was_hovered) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let p = Point::new(px(x / s), px(y / s));
                         st.mouse_position = p;
-                        (p, st.modifiers, st.pressed_button)
+                        let prev = st.hovered;
+                        st.hovered = true;
+                        (p, st.modifiers, st.pressed_button, prev)
                     };
+                    if !was_hovered
+                        && let Some(cb) = self.callbacks.borrow_mut().hover_status_change.as_mut()
+                    {
+                        cb(true);
+                    }
                     if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
                         cb(PlatformInput::MouseMove(MouseMoveEvent {
+                            position: pos,
+                            pressed_button,
+                            modifiers: mods,
+                        }));
+                    }
+                }
+                RenkuEvent::MouseExited { x, y } => {
+                    let (pos, mods, pressed_button, was_hovered) = {
+                        let mut st = self.state.lock();
+                        let s = st.scale_factor;
+                        let p = Point::new(px(x / s), px(y / s));
+                        let prev = st.hovered;
+                        st.hovered = false;
+                        (p, st.modifiers, st.pressed_button, prev)
+                    };
+                    if was_hovered
+                        && let Some(cb) = self.callbacks.borrow_mut().hover_status_change.as_mut()
+                    {
+                        cb(false);
+                    }
+                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
+                        cb(PlatformInput::MouseExited(MouseExitEvent {
                             position: pos,
                             pressed_button,
                             modifiers: mods,
@@ -643,6 +761,9 @@ impl PlatformWindow for RenkuWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut st = self.state.lock();
+        if st.hidden {
+            return;
+        }
         st.last_quad_count = scene.quads.len();
         st.last_sprite_count = scene.monochrome_sprites.len();
         let w = st.renderer.width();
@@ -658,6 +779,7 @@ impl PlatformWindow for RenkuWindow {
             last_corner_bgra,
             last_center_bgra,
             frames_drawn,
+            pending_reveal,
             ..
         } = &mut *st;
         *frames_drawn += 1;
@@ -701,6 +823,10 @@ impl PlatformWindow for RenkuWindow {
                     renderer.mark_scanout_presented();
                 }
                 *last_present_path = path;
+            }
+            if *pending_reveal {
+                *pending_reveal = false;
+                native_win.set_visible(true);
             }
         } else {
             let pixels = renderer.draw_scene(scene, atlas);

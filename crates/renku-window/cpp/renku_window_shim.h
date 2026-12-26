@@ -14,24 +14,28 @@ extern "C" {
 typedef struct RenkuWindowHandle RenkuWindowHandle;
 
 enum RenkuWindowFlags {
-	RENKU_WINDOW_FLAG_TITLED     = 0,
-	RENKU_WINDOW_FLAG_BORDERLESS = 1 << 0,
-	RENKU_WINDOW_FLAG_FLOATING   = 1 << 1,
+	RENKU_WINDOW_FLAG_TITLED         = 0,
+	RENKU_WINDOW_FLAG_BORDERLESS     = 1 << 0,
+	RENKU_WINDOW_FLAG_FLOATING       = 1 << 1,
+	RENKU_WINDOW_FLAG_DESKBAR        = 1 << 2,
+	RENKU_WINDOW_FLAG_ALL_WORKSPACES = 1 << 3,
+	RENKU_WINDOW_FLAG_AVOID_FOCUS    = 1 << 4,
 };
 
 enum RenkuEventKind {
-	RENKU_EVENT_NONE        = 0,
-	RENKU_EVENT_QUIT        = 1,
-	RENKU_EVENT_RESIZED     = 2,
-	RENKU_EVENT_MOUSE_MOVED = 3,
-	RENKU_EVENT_MOUSE_DOWN  = 4,
-	RENKU_EVENT_MOUSE_UP    = 5,
-	RENKU_EVENT_MOUSE_WHEEL = 6,
+	RENKU_EVENT_NONE             = 0,
+	RENKU_EVENT_QUIT             = 1,
+	RENKU_EVENT_RESIZED          = 2,
+	RENKU_EVENT_MOUSE_MOVED      = 3,
+	RENKU_EVENT_MOUSE_DOWN       = 4,
+	RENKU_EVENT_MOUSE_UP         = 5,
+	RENKU_EVENT_MOUSE_WHEEL      = 6,
 	RENKU_EVENT_KEY_DOWN         = 7,
 	RENKU_EVENT_KEY_UP           = 8,
 	RENKU_EVENT_COLORS_UPDATED   = 9,
 	RENKU_EVENT_DISPLAY_BOUNDARY = 10,
 	RENKU_EVENT_ACTIVATED        = 11,
+	RENKU_EVENT_MOUSE_EXITED     = 12,
 };
 
 typedef struct RenkuEvent {
@@ -56,6 +60,12 @@ RenkuWindowHandle* renku_window_create_at(const char* title, float x, float y,
 void    renku_window_destroy(RenkuWindowHandle* handle);
 void    renku_window_set_title(RenkuWindowHandle* handle, const char* title);
 void    renku_window_set_position(RenkuWindowHandle* handle, float x, float y);
+void    renku_window_set_frame(RenkuWindowHandle* handle, float x, float y,
+	uint32_t width, uint32_t height);
+void    renku_window_set_visible(RenkuWindowHandle* handle, int32_t visible);
+void    renku_window_set_always_on_top(RenkuWindowHandle* handle, int32_t on_top);
+int32_t renku_window_poll_dropped_path(RenkuWindowHandle* handle,
+	char* out_path, uint32_t out_cap);
 int32_t renku_window_set_fullscreen(RenkuWindowHandle* handle, int32_t fullscreen);
 int32_t renku_window_is_fullscreen(RenkuWindowHandle* handle);
 

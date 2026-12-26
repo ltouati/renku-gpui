@@ -13,3 +13,4 @@ pub mod window;
 
 pub use gpui;
 pub use platform::RenkuPlatform;
+pub use renku_window::WindowFlags;

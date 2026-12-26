@@ -7,10 +7,12 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Entry.h>
 #include <Font.h>
 #include <Locker.h>
 #include <Message.h>
 #include <OS.h>
+#include <Path.h>
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
@@ -22,6 +24,7 @@
 #include <dlfcn.h>
 #include <memory>
 #include <new>
+#include <string>
 
 
 namespace {
@@ -38,7 +41,35 @@ static char sAppSignature[128] = "application/x-vnd.RenkuOS-GPUI";
 
 struct RenkuEventQueue {
 	std::deque<RenkuEvent> events;
+	std::deque<std::string> droppedPaths;
 	BLocker lock;
+
+	void PushDroppedPath(const char* path)
+	{
+		if (path == nullptr || path[0] == '\0')
+			return;
+		if (lock.Lock()) {
+			if (droppedPaths.size() < 64)
+				droppedPaths.emplace_back(path);
+			lock.Unlock();
+		}
+	}
+
+	bool PopDroppedPath(char* out, uint32_t cap)
+	{
+		if (out == nullptr || cap == 0)
+			return false;
+		bool got = false;
+		if (lock.Lock()) {
+			if (!droppedPaths.empty()) {
+				strlcpy(out, droppedPaths.front().c_str(), cap);
+				droppedPaths.pop_front();
+				got = true;
+			}
+			lock.Unlock();
+		}
+		return got;
+	}
 
 	void Push(const RenkuEvent& ev)
 	{
@@ -89,7 +120,7 @@ app_looper_entry(void* /*arg*/)
 
 class RenkuSurfaceView : public BView {
 public:
-	RenkuSurfaceView(BRect frame, bool borderless,
+	RenkuSurfaceView(BRect frame, bool borderless, bool allowBorderlessDrag,
 		std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
@@ -99,6 +130,7 @@ public:
 		fHasEverPresented(false),
 		fQueue(std::move(queue)),
 		fBorderless(borderless),
+		fAllowBorderlessDrag(allowBorderlessDrag),
 		fDragMode(0)
 	{
 		// Keep view background transparent so app_server never pre-fills a
@@ -232,6 +264,18 @@ public:
 			_PushEvent(ev);
 			return;
 		}
+		if (message->what == B_SIMPLE_DATA || message->what == B_REFS_RECEIVED) {
+			entry_ref ref;
+			for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; ++i) {
+				BEntry entry(&ref, true);
+				BPath path;
+				if (entry.InitCheck() == B_OK && entry.GetPath(&path) == B_OK
+					&& fQueue != nullptr) {
+					fQueue->PushDroppedPath(path.Path());
+				}
+			}
+			return;
+		}
 		if (message->what == B_COLORS_UPDATED) {
 			RenkuEvent ev = {};
 			ev.kind = RENKU_EVENT_COLORS_UPDATED;
@@ -251,7 +295,7 @@ public:
 		BView::MessageReceived(message);
 	}
 
-	void MouseMoved(BPoint where, uint32 /*code*/, const BMessage* /*drag*/) override
+	void MouseMoved(BPoint where, uint32 code, const BMessage* /*drag*/) override
 	{
 		if (fDragMode != 0 && Window() != nullptr) {
 			BPoint screenPt = ConvertToScreen(where);
@@ -267,6 +311,14 @@ public:
 			}
 			return;
 		}
+		if (code == B_EXITED_VIEW) {
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_MOUSE_EXITED;
+			ev.x = where.x;
+			ev.y = where.y;
+			_PushEvent(ev);
+			return;
+		}
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_MOVED;
 		ev.x = where.x;
@@ -276,7 +328,8 @@ public:
 
 	void MouseDown(BPoint where) override
 	{
-		MakeFocus(true);
+		if (Window() == nullptr || (Window()->Flags() & B_AVOID_FOCUS) == 0)
+			MakeFocus(true);
 		int32 buttons = 0;
 		int32 clicks = 1;
 		int32 mods = 0;
@@ -286,7 +339,8 @@ public:
 			Window()->CurrentMessage()->FindInt32("modifiers", &mods);
 		}
 
-		if (fBorderless && (buttons & B_PRIMARY_MOUSE_BUTTON) != 0
+		if (fBorderless && fAllowBorderlessDrag
+			&& (buttons & B_PRIMARY_MOUSE_BUTTON) != 0
 			&& Window() != nullptr) {
 			BRect b = Bounds();
 			bool inResizeGrip = where.x >= b.right - 16.0f
@@ -371,6 +425,7 @@ private:
 	std::atomic<bool> fHasEverPresented;
 	std::shared_ptr<RenkuEventQueue> fQueue;
 	bool fBorderless;
+	bool fAllowBorderlessDrag;
 	int fDragMode;
 	BPoint fDragStartScreen;
 	BRect fDragStartFrame;
@@ -379,14 +434,17 @@ private:
 class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
-		window_feel feel, std::shared_ptr<RenkuEventQueue> queue)
+		window_feel feel, uint32 winFlags, uint32 workspaces,
+		bool allowBorderlessDrag, bool avoidFocus,
+		std::shared_ptr<RenkuEventQueue> queue)
 		:
-		BWindow(frame, title, look, feel, B_ASYNCHRONOUS_CONTROLS),
+		BWindow(frame, title, look, feel, winFlags, workspaces),
 		fQueue(std::move(queue)),
 		fScreenFrame(0, 0, -1, -1),
 		fWasFullyOnScreen(true),
 		fFullscreen(false),
 		fHasBeenShown(false),
+		fAvoidFocus(avoidFocus),
 		fSavedFrame(frame),
 		fSavedLook(look)
 	{
@@ -396,10 +454,12 @@ public:
 			fWasFullyOnScreen = fScreenFrame.Contains(frame);
 		}
 		bool borderless = (look == B_NO_BORDER_WINDOW_LOOK);
-		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless, fQueue);
+		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless,
+			allowBorderlessDrag, fQueue);
 		if (fView != nullptr) {
 			AddChild(fView);
-			fView->MakeFocus(true);
+			if (!fAvoidFocus)
+				fView->MakeFocus(true);
 		}
 	}
 
@@ -419,9 +479,31 @@ public:
 			return;
 		fHasBeenShown.store(true, std::memory_order_release);
 		Show();
-		Activate(true);
-		if (fView != nullptr)
-			fView->MakeFocus(true);
+		if (!fAvoidFocus) {
+			Activate(true);
+			if (fView != nullptr)
+				fView->MakeFocus(true);
+		}
+	}
+
+	void SetVisible(bool visible)
+	{
+		if (visible) {
+			if (!fHasBeenShown.load(std::memory_order_acquire)) {
+				EnsureShown();
+			} else {
+				while (IsHidden())
+					Show();
+				if (!fAvoidFocus) {
+					Activate(true);
+					if (fView != nullptr)
+						fView->MakeFocus(true);
+				}
+			}
+		} else {
+			if (fHasBeenShown.load(std::memory_order_acquire) && !IsHidden())
+				Hide();
+		}
 	}
 
 	void SetFullscreen(bool enable)
@@ -534,6 +616,7 @@ private:
 	bool fWasFullyOnScreen;
 	bool fFullscreen;
 	std::atomic<bool> fHasBeenShown;
+	bool fAvoidFocus;
 	BRect fSavedFrame;
 	window_look fSavedLook;
 };
@@ -623,6 +706,19 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	window_feel feel = (flags & RENKU_WINDOW_FLAG_FLOATING)
 		? B_FLOATING_ALL_WINDOW_FEEL
 		: B_NORMAL_WINDOW_FEEL;
+	bool isDeskbar = (flags & RENKU_WINDOW_FLAG_DESKBAR) != 0;
+	bool allWorkspaces = isDeskbar
+		|| (flags & RENKU_WINDOW_FLAG_ALL_WORKSPACES) != 0;
+	bool avoidFocus = (flags & RENKU_WINDOW_FLAG_AVOID_FOCUS) != 0;
+	uint32 winFlags = B_ASYNCHRONOUS_CONTROLS;
+	if (isDeskbar) {
+		winFlags |= B_WILL_ACCEPT_FIRST_CLICK | B_NOT_ZOOMABLE
+			| B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_MOVABLE;
+	}
+	if (avoidFocus)
+		winFlags |= B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK;
+	uint32 workspaces = allWorkspaces ? B_ALL_WORKSPACES : B_CURRENT_WORKSPACE;
+	bool allowBorderlessDrag = !isDeskbar && !allWorkspaces && !avoidFocus;
 
 	float left = 120.0f;
 	float top = 100.0f;
@@ -650,7 +746,8 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	BRect frame(left, top, left + static_cast<float>(width) - 1.0f,
 		top + static_cast<float>(height) - 1.0f);
 	handle->window = new (std::nothrow) RenkuHostWindow(frame,
-		title != nullptr ? title : "RenkuOS GPUI", look, feel, queue);
+		title != nullptr ? title : "RenkuOS GPUI", look, feel, winFlags,
+		workspaces, allowBorderlessDrag, avoidFocus, queue);
 	if (handle->window == nullptr || handle->window->SurfaceView() == nullptr) {
 		if (handle->window != nullptr && handle->window->Lock())
 			handle->window->Quit();
@@ -697,6 +794,64 @@ renku_window_set_position(RenkuWindowHandle* handle, float x, float y)
 		handle->window->MoveTo(x, y);
 		handle->window->Unlock();
 	}
+}
+
+void
+renku_window_set_frame(RenkuWindowHandle* handle, float x, float y,
+	uint32_t width, uint32_t height)
+{
+	if (handle == nullptr || handle->window == nullptr
+		|| width == 0 || height == 0
+		|| width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+		return;
+	}
+	if (handle->window->Lock()) {
+		BScreen screen(B_MAIN_SCREEN_ID);
+		if (screen.IsValid()) {
+			BRect sf = screen.Frame();
+			float max_x = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
+			float max_y = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
+			x = std::max(sf.left, std::min(x, max_x));
+			y = std::max(sf.top, std::min(y, max_y));
+		}
+		handle->window->MoveTo(x, y);
+		handle->window->ResizeTo(static_cast<float>(width) - 1.0f,
+			static_cast<float>(height) - 1.0f);
+		handle->window->Unlock();
+	}
+}
+
+void
+renku_window_set_visible(RenkuWindowHandle* handle, int32_t visible)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return;
+	if (handle->window->Lock()) {
+		handle->window->SetVisible(visible != 0);
+		handle->window->Unlock();
+	}
+}
+
+void
+renku_window_set_always_on_top(RenkuWindowHandle* handle, int32_t on_top)
+{
+	if (handle == nullptr || handle->window == nullptr)
+		return;
+	if (handle->window->Lock()) {
+		handle->window->SetFeel(on_top != 0
+			? B_FLOATING_ALL_WINDOW_FEEL
+			: B_NORMAL_WINDOW_FEEL);
+		handle->window->Unlock();
+	}
+}
+
+int32_t
+renku_window_poll_dropped_path(RenkuWindowHandle* handle,
+	char* out_path, uint32_t out_cap)
+{
+	if (handle == nullptr || handle->queue == nullptr)
+		return 0;
+	return handle->queue->PopDroppedPath(out_path, out_cap) ? 1 : 0;
 }
 
 void

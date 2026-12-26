@@ -77,6 +77,9 @@ impl WindowFlags {
     pub const TITLED: Self = Self(0);
     pub const BORDERLESS: Self = Self(1 << 0);
     pub const FLOATING: Self = Self(1 << 1);
+    pub const DESKBAR: Self = Self(1 << 2);
+    pub const ALL_WORKSPACES: Self = Self(1 << 3);
+    pub const AVOID_FOCUS: Self = Self(1 << 4);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +94,7 @@ pub enum Event {
     AppearanceChanged,
     DisplayBoundaryChanged,
     Activated { active: bool },
+    MouseExited { x: f32, y: f32 },
 }
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
@@ -143,6 +147,7 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
         11 => Some(Event::Activated {
             active: raw.buttons != 0,
         }),
+        12 => Some(Event::MouseExited { x: raw.x, y: raw.y }),
         _ => None,
     }
 }
@@ -176,6 +181,20 @@ mod sys {
         pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
         pub fn renku_window_set_title(handle: *mut RenkuWindowHandle, title: *const c_char);
         pub fn renku_window_set_position(handle: *mut RenkuWindowHandle, x: f32, y: f32);
+        pub fn renku_window_set_frame(
+            handle: *mut RenkuWindowHandle,
+            x: f32,
+            y: f32,
+            width: u32,
+            height: u32,
+        );
+        pub fn renku_window_set_visible(handle: *mut RenkuWindowHandle, visible: i32);
+        pub fn renku_window_set_always_on_top(handle: *mut RenkuWindowHandle, on_top: i32);
+        pub fn renku_window_poll_dropped_path(
+            handle: *mut RenkuWindowHandle,
+            out_path: *mut c_char,
+            out_cap: u32,
+        ) -> i32;
         pub fn renku_window_set_fullscreen(
             handle: *mut RenkuWindowHandle,
             fullscreen: i32,
@@ -582,6 +601,64 @@ impl Window {
         }
     }
 
+    pub fn set_frame(&mut self, x: f32, y: f32, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_window_set_frame(self.raw, x, y, width, height);
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (x, y, width, height);
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_window_set_visible(self.raw, i32::from(visible));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = visible;
+        }
+    }
+
+    pub fn set_always_on_top(&mut self, on_top: bool) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_window_set_always_on_top(self.raw, i32::from(on_top));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = on_top;
+        }
+    }
+
+    pub fn poll_dropped_path(&mut self) -> Option<String> {
+        #[cfg(target_os = "haiku")]
+        {
+            let mut buf = [0u8; 1024];
+            let got = unsafe {
+                sys::renku_window_poll_dropped_path(
+                    self.raw,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as u32,
+                )
+            };
+            if got != 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let path = String::from_utf8_lossy(&buf[..end]).into_owned();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
     pub fn present_bgra(
         &mut self,
         pixels: &[u8],
@@ -825,6 +902,15 @@ mod tests {
                 ..Default::default()
             }),
             Some(Event::Activated { active: false })
+        );
+        assert_eq!(
+            decode_raw_event(&RawEvent {
+                kind: 12,
+                x: 40.0,
+                y: 8.0,
+                ..Default::default()
+            }),
+            Some(Event::MouseExited { x: 40.0, y: 8.0 })
         );
         assert_eq!(decode_raw_event(&RawEvent { kind: 99, ..Default::default() }), None);
     }
