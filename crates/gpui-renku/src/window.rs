@@ -147,6 +147,7 @@ impl RenkuWindow {
         native_app: Option<&RenkuApp>,
         display: Rc<RenkuDisplay>,
         extra_flags: WindowFlags,
+        shared_gpu_context: Option<Arc<blade_graphics::Context>>,
     ) -> anyhow::Result<Self> {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
@@ -162,8 +163,15 @@ impl RenkuWindow {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "RenkuOS GPUI".to_string());
 
-        let renderer = RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?;
-        println!("  [gpui-renku] Blade GPU initialized: {}", renderer.device_name());
+        let reused_ctx = shared_gpu_context.is_some();
+        let renderer = match shared_gpu_context {
+            Some(ctx) => RenkuBladeRenderer::new_with_context(ctx, width, height)
+                .map_err(anyhow::Error::msg)?,
+            None => RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?,
+        };
+        if !reused_ctx {
+            println!("  [gpui-renku] Blade GPU initialized: {}", renderer.device_name());
+        }
 
         let native = if let Some(app) = native_app {
             let mut flag_bits = if params.titlebar.is_none() {

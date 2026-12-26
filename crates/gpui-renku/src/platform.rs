@@ -40,9 +40,11 @@ pub struct RenkuPlatform {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     display: Rc<RenkuDisplay>,
-    // IMPORTANT: `windows` MUST be declared before `native_app` so all
-    // BWindows are destroyed before BApplication shuts down.
+    // IMPORTANT: `windows` MUST be declared before `shared_gpu_context` and
+    // `native_app` so all window GPU resources and BWindows are destroyed
+    // before the shared Vulkan context and BApplication shut down.
     windows: RefCell<Vec<Rc<RenkuWindow>>>,
+    shared_gpu_context: RefCell<Option<Arc<blade_graphics::Context>>>,
     native_app: Option<RenkuApp>,
     headless_frames: Option<u32>,
     clipboard: Mutex<Option<ClipboardItem>>,
@@ -73,6 +75,7 @@ impl RenkuPlatform {
             native_app,
             headless_frames,
             windows: RefCell::new(Vec::new()),
+            shared_gpu_context: RefCell::new(None),
             clipboard: Mutex::new(None),
             next_window_flags: Cell::new(0),
             quit_requested: Cell::new(false),
@@ -157,7 +160,13 @@ impl Platform for RenkuPlatform {
         loop {
             let tick_start = Instant::now();
             self.dispatcher.drain_main_thread();
-            if self.quit_requested.get() {
+            if self.quit_requested.get()
+                || self
+                    .native_app
+                    .as_ref()
+                    .is_some_and(|app| app.quit_requested())
+            {
+                self.quit_requested.set(true);
                 break;
             }
 
@@ -254,13 +263,19 @@ impl Platform for RenkuPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         let extra = WindowFlags(self.next_window_flags.replace(0));
+        let existing_ctx = self.shared_gpu_context.borrow().clone();
         let win = Rc::new(RenkuWindow::new(
             handle,
             options,
             self.native_app.as_ref(),
             self.display.clone(),
             extra,
+            existing_ctx,
         )?);
+        if self.shared_gpu_context.borrow().is_none() {
+            let ctx = win.state.lock().renderer.shared_context();
+            *self.shared_gpu_context.borrow_mut() = Some(ctx);
+        }
         self.windows.borrow_mut().push(win.clone());
         Ok(Box::new(WindowProxy(win)))
     }
@@ -574,5 +589,47 @@ mod tests {
 
         plat.quit();
         assert!(plat.quit_requested.get());
+    }
+
+    #[test]
+    fn multiple_windows_share_a_single_blade_gpu_context() {
+        use gpui::{AppContext, Application, Context, IntoElement, Render, Window, WindowBounds, WindowOptions, div, point, px, size};
+
+        struct DummyView;
+        impl Render for DummyView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let plat = RenkuPlatform::new_headless(1);
+        let plat_check = plat.clone();
+        let shared_verified = Rc::new(Cell::new(false));
+        let verified_cb = shared_verified.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let mk_opts = || WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(160.0), px(90.0)),
+                ))),
+                ..Default::default()
+            };
+            let t0 = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+            let t1 = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+            let plat_inner = plat_check.clone();
+            let flag = verified_cb.clone();
+            cx.spawn(async move |_| {
+                let _ = t0.await;
+                let _ = t1.await;
+                let wins = plat_inner.windows.borrow();
+                assert_eq!(wins.len(), 2);
+                let c0 = wins[0].state.lock().renderer.shared_context();
+                let c1 = wins[1].state.lock().renderer.shared_context();
+                assert!(Arc::ptr_eq(&c0, &c1));
+                flag.set(true);
+            })
+            .detach();
+        });
+        assert!(shared_verified.get());
     }
 }

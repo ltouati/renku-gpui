@@ -175,6 +175,7 @@ mod sys {
 
     unsafe extern "C" {
         pub fn renku_app_init(signature: *const c_char) -> i32;
+        pub fn renku_app_quit_requested() -> i32;
         pub fn renku_app_shutdown();
         pub fn renku_window_create(
             title: *const c_char,
@@ -525,6 +526,17 @@ impl App {
         {
             let _ = signature;
             Ok(Self { _private: () })
+        }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        #[cfg(target_os = "haiku")]
+        {
+            unsafe { sys::renku_app_quit_requested() != 0 }
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            false
         }
     }
 }

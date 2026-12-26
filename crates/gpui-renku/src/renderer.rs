@@ -11,6 +11,7 @@ use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
 use gpui::{MonochromeSprite, PolychromeSprite, Quad, Rgba, Scene};
 use std::simd::{StdFloat, prelude::*};
+use std::sync::Arc;
 
 const MAX_QUADS: usize = 2048;
 const MAX_SPRITES: usize = 4096;
@@ -839,7 +840,7 @@ struct PolyAtlasGpuPage {
 }
 
 pub struct RenkuBladeRenderer {
-    context: gpu::Context,
+    context: Arc<gpu::Context>,
     quad_pipeline: gpu::RenderPipeline,
     quad_opaque_pipeline: gpu::RenderPipeline,
     sprite_pipeline: gpu::RenderPipeline,
@@ -958,7 +959,7 @@ fn build_draw_batches(
 }
 
 impl RenkuBladeRenderer {
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+    pub fn init_shared_context() -> Result<Arc<gpu::Context>, String> {
         let context = unsafe {
             gpu::Context::init(gpu::ContextDesc {
                 presentation: false,
@@ -970,6 +971,23 @@ impl RenkuBladeRenderer {
             })
         }
         .map_err(|e| format!("blade Context::init failed: {e:?}"))?;
+        Ok(Arc::new(context))
+    }
+
+    pub fn shared_context(&self) -> Arc<gpu::Context> {
+        self.context.clone()
+    }
+
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let context = Self::init_shared_context()?;
+        Self::new_with_context(context, width, height)
+    }
+
+    pub fn new_with_context(
+        context: Arc<gpu::Context>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
 
         let quad_shader = context.create_shader(gpu::ShaderDesc { source: QUAD_WGSL });
         let quad_layout = <QuadShaderData as gpu::ShaderData>::layout();
@@ -1764,9 +1782,16 @@ impl RenkuBladeRenderer {
         let t_sub0 = std::time::Instant::now();
         let sp = self.context.submit(&mut self.encoder);
         let t_wait0 = std::time::Instant::now();
-        let ok = self.context.wait_for(&sp, 5000);
+        let mut ok = self.context.wait_for(&sp, 5000);
+        if !ok {
+            eprintln!("  [gpui-renku] warning: Blade frame wait exceeded 5s; waiting 5s more...");
+            ok = self.context.wait_for(&sp, 5000);
+        }
         let t_done = std::time::Instant::now();
-        assert!(ok, "GPUI Blade frame wait timed out");
+        if !ok {
+            eprintln!("  [gpui-renku] error: Blade frame wait timed out after 10s; skipping frame");
+            return (None, false);
+        }
         if self.trace_gpu {
             eprintln!(
                 "  [gpu-trace] {}x{} q={} s={} p={} batches={} fast_bg={} skip_rb={} did_rb={} enc={:.1}ms sub={:.1}ms wait={:.1}ms tot={:.1}ms",

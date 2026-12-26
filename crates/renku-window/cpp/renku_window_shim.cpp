@@ -37,7 +37,28 @@ static std::atomic<BApplication*> sApp{nullptr};
 static thread_id sAppThread = -1;
 static sem_id sAppReadySem = -1;
 static std::atomic<bool> sAppQuitting{false};
+static std::atomic<bool> sAppQuitRequested{false};
 static char sAppSignature[128] = "application/x-vnd.RenkuOS-GPUI";
+
+class RenkuApplication : public BApplication {
+public:
+	explicit RenkuApplication(const char* signature)
+		:
+		BApplication(signature)
+	{
+	}
+
+	bool QuitRequested() override
+	{
+		if (sAppQuitting.load(std::memory_order_acquire))
+			return true;
+		// Signal the Rust GPUI event loop to tear down ALL windows cleanly
+		// (avoiding Haiku's default _QuitAllWindows stopping at Window 0 when
+		// RenkuHostWindow::QuitRequested defers destruction to Rust).
+		sAppQuitRequested.store(true, std::memory_order_release);
+		return false;
+	}
+};
 
 struct RenkuEventQueue {
 	std::deque<RenkuEvent> events;
@@ -107,7 +128,7 @@ struct RenkuEventQueue {
 static int32
 app_looper_entry(void* /*arg*/)
 {
-	BApplication* app = new (std::nothrow) BApplication(sAppSignature);
+	BApplication* app = new (std::nothrow) RenkuApplication(sAppSignature);
 	if (app == nullptr || app->InitCheck() != B_OK) {
 		delete app;
 		sApp.store(nullptr, std::memory_order_release);
@@ -668,6 +689,7 @@ renku_app_init(const char* signature)
 	if (signature != nullptr && signature[0] != '\0') {
 		strlcpy(sAppSignature, signature, sizeof(sAppSignature));
 	}
+	sAppQuitRequested.store(false, std::memory_order_release);
 	sAppReadySem = create_sem(0, "renku_gpui_app_ready");
 	if (sAppReadySem < B_OK) {
 		sAppInitLock.Unlock();
@@ -695,12 +717,19 @@ renku_app_init(const char* signature)
 	return rc;
 }
 
+int32_t
+renku_app_quit_requested(void)
+{
+	return sAppQuitRequested.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 void
 renku_app_shutdown(void)
 {
 	if (!sAppInitLock.Lock())
 		return;
 	if (sAppThread < 0) {
+		sAppQuitRequested.store(false, std::memory_order_release);
 		sAppInitLock.Unlock();
 		return;
 	}
@@ -712,6 +741,7 @@ renku_app_shutdown(void)
 	wait_for_thread(sAppThread, &exitCode);
 	sAppThread = -1;
 	sAppQuitting.store(false, std::memory_order_release);
+	sAppQuitRequested.store(false, std::memory_order_release);
 	sAppInitLock.Unlock();
 }
 
