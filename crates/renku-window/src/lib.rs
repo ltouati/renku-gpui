@@ -185,6 +185,10 @@ mod sys {
         ) -> i32;
         pub fn renku_kit_query_theme(out: *mut SystemThemeRaw) -> i32;
         pub fn renku_kit_is_dark() -> i32;
+        pub fn renku_kit_get_appearance_mode() -> i32;
+        pub fn renku_kit_set_appearance_mode(mode: i32) -> i32;
+        pub fn renku_kit_get_accent_color(out_rgb: *mut u32) -> i32;
+        pub fn renku_kit_set_accent_color(rgb: u32) -> i32;
         pub fn renku_kit_apply_theme(theme: *const SystemThemeRaw, is_dark: i32) -> i32;
         pub fn renku_kit_load_icon_bgra(
             path: *const c_char,
@@ -269,6 +273,64 @@ pub fn is_system_dark() -> bool {
     }
     #[cfg(not(target_os = "haiku"))]
     {
+        false
+    }
+}
+
+/// Queries the semantic RenkuOS appearance mode (`0 = Light`, `1 = Dark`, `2 = Auto`).
+/// Falls back to `is_system_dark()` on older Haiku builds without `ui_appearance_mode()`.
+pub fn query_system_appearance_mode() -> i32 {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_kit_get_appearance_mode() }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        0
+    }
+}
+
+/// Sets the semantic RenkuOS appearance mode (`0 = Light`, `1 = Dark`, `2 = Auto`)
+/// via `set_ui_appearance_mode()`. Returns `false` if unavailable on older builds
+/// (callers should fall back to `apply_system_theme()`).
+pub fn set_system_appearance_mode(mode: i32) -> bool {
+    if !(0..=2).contains(&mode) {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_kit_set_appearance_mode(mode) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Queries the active RenkuOS accent color (`0xRRGGBB`), falling back to
+/// `B_CONTROL_HIGHLIGHT_COLOR` on older builds.
+pub fn query_system_accent_color() -> Option<u32> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut rgb = 0u32;
+        if unsafe { sys::renku_kit_get_accent_color(&mut rgb) == 0 } {
+            return Some(rgb & 0x00ff_ffff);
+        }
+    }
+    None
+}
+
+/// Sets the semantic RenkuOS accent color (`0xRRGGBB`) via `set_ui_accent_color()`.
+/// Returns `false` if unavailable on older builds.
+pub fn set_system_accent_color(rgb: u32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_kit_set_accent_color(rgb & 0x00ff_ffff) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = rgb;
         false
     }
 }

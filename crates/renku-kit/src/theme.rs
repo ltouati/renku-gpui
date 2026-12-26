@@ -233,6 +233,34 @@ impl AppearanceMode {
             _ => None,
         }
     }
+
+    pub fn to_raw(self) -> i32 {
+        match self {
+            Self::Light => 0,
+            Self::Dark => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    pub fn from_raw(raw: i32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Light),
+            1 => Some(Self::Dark),
+            2 => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// Queries the active RenkuOS semantic appearance mode (`ui_appearance_mode()`).
+    pub fn from_system() -> Self {
+        Self::from_raw(renku_window::query_system_appearance_mode()).unwrap_or(Self::Light)
+    }
+
+    /// Applies this semantic mode via `set_ui_appearance_mode()`. Returns `false`
+    /// on older builds so callers can fall back to `HaikuTheme::apply_to_system()`.
+    pub fn apply_to_system(self) -> bool {
+        renku_window::set_system_appearance_mode(self.to_raw())
+    }
 }
 
 /// Curated RenkuOS accent colors verified to maintain WCAG AA (>= 4.5:1)
@@ -356,14 +384,22 @@ pub fn resolve_appearance_theme(
     }
 }
 
-/// Resolves and applies the system-wide RenkuOS palette via `set_ui_colors()`,
-/// broadcasting `B_COLORS_UPDATED` to all running legacy and GPUI applications.
+/// Resolves and applies the system-wide RenkuOS appearance.
+/// Prefers native `set_ui_appearance_mode()` / `set_ui_accent_color()` so
+/// `app_server` persists semantic mode & accent and syncs `Appearance`, falling
+/// back seamlessly to `set_ui_colors()` on older builds.
 pub fn apply_system_appearance(
     mode: AppearanceMode,
     local_hour: u8,
     schedule: AutoSchedule,
     accent: Option<u32>,
 ) -> HaikuTheme {
+    if let Some(rgb) = accent {
+        let _ = renku_window::set_system_accent_color(rgb);
+    }
+    if mode.apply_to_system() {
+        return HaikuTheme::from_system();
+    }
     let theme = resolve_appearance_theme(mode, local_hour, schedule, accent);
     theme.apply_to_system();
     theme
@@ -375,26 +411,49 @@ impl HaikuTheme {
         Self::default()
     }
 
-    /// Canonical RenkuOS curated Dark palette (WCAG AA verified).
+    /// Canonical RenkuOS curated Dark palette (WCAG AA verified, matches
+    /// `BPrivate::AppearanceTheme::kCuratedDarkColors` in `libbe.so`).
     pub fn dark() -> Self {
         Self {
             panel_bg: 0x2b2b2b,
-            panel_text: 0xf0f0f0,
-            doc_bg: 0x1c1c1e,
-            doc_text: 0xededed,
-            control_bg: 0x363638,
+            panel_text: 0xececec,
+            doc_bg: 0x1e1e1e,
+            doc_text: 0xececec,
+            control_bg: 0x3c3c3c,
             control_text: 0xf0f0f0,
-            control_border: 0x5a5a5e,
+            control_border: 0x5a5a5a,
             control_highlight: 0x336698,
-            control_mark: 0x5da0e6,
-            navigation_base: 0x5da0e6,
-            list_bg: 0x1e1e20,
+            control_mark: 0x336698,
+            navigation_base: 0x336698,
+            list_bg: 0x1e1e1e,
             list_selected_bg: 0x336698,
-            list_text: 0xf0f0f0,
+            list_text: 0xececec,
             list_selected_text: 0xffffff,
-            scrollbar_thumb: 0x454548,
+            scrollbar_thumb: 0x4e4e4e,
             ..Self::default()
         }
+    }
+
+    /// Toggles system-wide Light <-> Dark appearance, preferring native
+    /// `set_ui_appearance_mode()` (preserving the user's chosen accent preset
+    /// and keeping `Appearance` in sync) with automatic `set_ui_colors()`
+    /// fallback on older builds.
+    pub fn toggle_system_light_dark(current_is_dark: bool) -> Self {
+        let target_mode = if current_is_dark {
+            AppearanceMode::Light
+        } else {
+            AppearanceMode::Dark
+        };
+        if target_mode.apply_to_system() {
+            return HaikuTheme::from_system();
+        }
+        let next = if current_is_dark {
+            Self::light()
+        } else {
+            Self::dark()
+        };
+        next.apply_to_system();
+        next
     }
 
     /// Returns a copy of this theme with the accent color applied to highlight,
@@ -806,5 +865,19 @@ mod tests {
         let resolved = resolve_appearance_theme(AppearanceMode::Auto, 23, sched, Some(accent));
         assert!(resolved.is_dark());
         assert_eq!(resolved.control_highlight, accent);
+
+        assert_eq!(AppearanceMode::from_raw(AppearanceMode::Light.to_raw()), Some(AppearanceMode::Light));
+        assert_eq!(AppearanceMode::from_raw(AppearanceMode::Dark.to_raw()), Some(AppearanceMode::Dark));
+        assert_eq!(AppearanceMode::from_raw(AppearanceMode::Auto.to_raw()), Some(AppearanceMode::Auto));
+        assert_eq!(AppearanceMode::from_raw(99), None);
+
+        // On non-Haiku host, toggle falls back cleanly to curated Dark/Light palettes.
+        let dark = HaikuTheme::toggle_system_light_dark(false);
+        assert!(dark.is_dark());
+        assert_eq!(dark.panel_bg, 0x2b2b2b);
+        assert_eq!(dark.doc_bg, 0x1e1e1e);
+        assert_eq!(dark.panel_text, 0xececec);
+        let light = HaikuTheme::toggle_system_light_dark(true);
+        assert!(!light.is_dark());
     }
 }

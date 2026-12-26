@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
 
 struct RenkuKitThemeRaw {
 	uint32_t panel_bg;
@@ -75,6 +76,68 @@ renku_kit_is_dark(void)
 	rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
 	rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
 	return (text.Brightness() > bg.Brightness()) ? 1 : 0;
+}
+
+extern "C" int32_t
+renku_kit_get_appearance_mode(void)
+{
+	if (be_app == nullptr)
+		return 0;
+
+	typedef int32 (*UiAppearanceModeFn)(void);
+	static UiAppearanceModeFn fn = reinterpret_cast<UiAppearanceModeFn>(
+		dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
+	if (fn != nullptr) {
+		int32 mode = fn();
+		if (mode >= 0 && mode <= 2)
+			return mode;
+	}
+	return renku_kit_is_dark();
+}
+
+extern "C" int32_t
+renku_kit_set_appearance_mode(int32_t mode)
+{
+	if (be_app == nullptr || mode < 0 || mode > 2)
+		return -1;
+
+	typedef status_t (*SetUiAppearanceModeFn)(int32);
+	static SetUiAppearanceModeFn fn = reinterpret_cast<SetUiAppearanceModeFn>(
+		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
+	if (fn == nullptr)
+		return -1;
+	return (fn(mode) == B_OK) ? 0 : -1;
+}
+
+extern "C" int32_t
+renku_kit_get_accent_color(uint32_t* out_rgb)
+{
+	if (out_rgb == nullptr || be_app == nullptr)
+		return -1;
+
+	typedef rgb_color (*UiAccentColorFn)(void);
+	static UiAccentColorFn fn = reinterpret_cast<UiAccentColorFn>(
+		dlsym(RTLD_DEFAULT, "_Z15ui_accent_colorv"));
+	if (fn != nullptr) {
+		*out_rgb = rgb_to_u32(fn());
+		return 0;
+	}
+	*out_rgb = rgb_to_u32(ui_color(B_CONTROL_HIGHLIGHT_COLOR));
+	return 0;
+}
+
+extern "C" int32_t
+renku_kit_set_accent_color(uint32_t rgb)
+{
+	if (be_app == nullptr)
+		return -1;
+
+	typedef status_t (*SetUiAccentColorFn)(rgb_color);
+	static SetUiAccentColorFn fn = reinterpret_cast<SetUiAccentColorFn>(
+		dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
+	if (fn == nullptr)
+		return -1;
+	return (fn(u32_to_rgb(rgb)) == B_OK) ? 0 : -1;
 }
 
 extern "C" int32_t
