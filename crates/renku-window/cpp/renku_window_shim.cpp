@@ -96,11 +96,15 @@ public:
 			B_WILL_DRAW | B_FRAME_EVENTS),
 		fBitmap(nullptr),
 		fHasBitmap(false),
+		fHasEverPresented(false),
 		fQueue(std::move(queue)),
 		fBorderless(borderless),
 		fDragMode(0)
 	{
-		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		// Keep view background transparent so app_server never pre-fills a
+		// bright grey (#D8D8D8) frame before GPUI presents Frame 1 or during
+		// the 2D-to-3D hardware underlay promotion transition.
+		SetViewColor(B_TRANSPARENT_COLOR);
 	}
 
 	~RenkuSurfaceView() override
@@ -119,7 +123,9 @@ public:
 			delete fBitmap;
 			fBitmap = nullptr;
 			fHasBitmap.store(false, std::memory_order_release);
-			SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+			// Keep B_TRANSPARENT_COLOR so promoting the 3D underlay never
+			// flashes B_PANEL_BACKGROUND_COLOR over the active scanout surface.
+			SetViewColor(B_TRANSPARENT_COLOR);
 		}
 	}
 
@@ -137,8 +143,7 @@ public:
 		if (fBitmap == nullptr
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerWidth() + 1) != width
 			|| static_cast<uint32_t>(fBitmap->Bounds().IntegerHeight() + 1) != height) {
-			if (fBitmap == nullptr)
-				SetViewColor(B_TRANSPARENT_COLOR);
+			SetViewColor(B_TRANSPARENT_COLOR);
 			delete fBitmap;
 			fBitmap = new (std::nothrow) BBitmap(
 				BRect(0, 0, static_cast<float>(width - 1),
@@ -148,7 +153,6 @@ public:
 				delete fBitmap;
 				fBitmap = nullptr;
 				fHasBitmap.store(false, std::memory_order_release);
-				SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 				return B_NO_MEMORY;
 			}
 			fHasBitmap.store(true, std::memory_order_release);
@@ -172,6 +176,7 @@ public:
 				copyBytes);
 		}
 
+		fHasEverPresented.store(true, std::memory_order_release);
 		Invalidate();
 		return B_OK;
 	}
@@ -197,7 +202,7 @@ public:
 						updateRect.bottom));
 				}
 			}
-		} else {
+		} else if (!fHasEverPresented.load(std::memory_order_acquire)) {
 			SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 			FillRect(updateRect);
 		}
@@ -363,6 +368,7 @@ private:
 
 	BBitmap* fBitmap;
 	std::atomic<bool> fHasBitmap;
+	std::atomic<bool> fHasEverPresented;
 	std::shared_ptr<RenkuEventQueue> fQueue;
 	bool fBorderless;
 	int fDragMode;
@@ -380,6 +386,7 @@ public:
 		fScreenFrame(0, 0, -1, -1),
 		fWasFullyOnScreen(true),
 		fFullscreen(false),
+		fHasBeenShown(false),
 		fSavedFrame(frame),
 		fSavedLook(look)
 	{
@@ -398,6 +405,24 @@ public:
 
 	RenkuSurfaceView* SurfaceView() const { return fView; }
 	bool IsFullscreen() const { return fFullscreen; }
+	bool HasBeenShown() const
+	{
+		return fHasBeenShown.load(std::memory_order_acquire);
+	}
+
+	// Reveal the window atomically after Frame 1 has been rendered so users
+	// never see an uninitialized grey window flash before GPUI draws.
+	// Caller must hold this BWindow's lock; Run() must already have started.
+	void EnsureShown()
+	{
+		if (fHasBeenShown.load(std::memory_order_acquire))
+			return;
+		fHasBeenShown.store(true, std::memory_order_release);
+		Show();
+		Activate(true);
+		if (fView != nullptr)
+			fView->MakeFocus(true);
+	}
 
 	void SetFullscreen(bool enable)
 	{
@@ -414,13 +439,15 @@ public:
 			SetLook(B_NO_BORDER_WINDOW_LOOK);
 			MoveTo(sf.left, sf.top);
 			ResizeTo(sf.Width(), sf.Height());
-			Activate(true);
+			if (HasBeenShown())
+				Activate(true);
 		} else {
 			fFullscreen = false;
 			SetLook(fSavedLook);
 			MoveTo(fSavedFrame.left, fSavedFrame.top);
 			ResizeTo(fSavedFrame.Width(), fSavedFrame.Height());
-			Activate(true);
+			if (HasBeenShown())
+				Activate(true);
 		}
 		if (fView != nullptr)
 			fView->MakeFocus(true);
@@ -506,6 +533,7 @@ private:
 	BRect fScreenFrame;
 	bool fWasFullyOnScreen;
 	bool fFullscreen;
+	std::atomic<bool> fHasBeenShown;
 	BRect fSavedFrame;
 	window_look fSavedLook;
 };
@@ -629,12 +657,9 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		delete handle;
 		return nullptr;
 	}
-	handle->window->Show();
-	if (handle->window->Lock()) {
-		handle->window->Activate(true);
-		handle->window->SurfaceView()->MakeFocus(true);
-		handle->window->Unlock();
-	}
+	// Start the window looper while keeping the window hidden until Frame 1
+	// is presented via PresentBGRA / Set3DOverlay (eliminates activation flash).
+	handle->window->Run();
 	return handle;
 }
 
@@ -734,6 +759,8 @@ renku_window_present_bgra(RenkuWindowHandle* handle, const uint8_t* pixels,
 	status_t st = (view != nullptr)
 		? view->PresentBGRA(pixels, width, height, row_stride_bytes)
 		: B_ERROR;
+	if (st == B_OK)
+		handle->window->EnsureShown();
 	handle->window->Unlock();
 	return st == B_OK ? 0 : -1;
 }
@@ -777,9 +804,13 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 		return -1;
 	if (active) {
 		RenkuSurfaceView* view = handle->window->SurfaceView();
-		if (view != nullptr && view->HasFallbackBitmap()
-			&& handle->window->Lock()) {
-			view->ReleaseFallbackBitmap();
+		bool needShow = !handle->window->HasBeenShown();
+		bool needRelease = (view != nullptr && view->HasFallbackBitmap());
+		if ((needShow || needRelease) && handle->window->Lock()) {
+			if (needShow)
+				handle->window->EnsureShown();
+			if (needRelease && view != nullptr)
+				view->ReleaseFallbackBitmap();
 			handle->window->Unlock();
 		}
 	}

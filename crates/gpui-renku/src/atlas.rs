@@ -92,7 +92,7 @@ impl AtlasStorage {
             cursor_x: TILE_PAD,
             cursor_y: TILE_PAD,
             shelf_h: 0,
-            dirty_rect: Some(DirtyRect::full()),
+            dirty_rect: None,
         }
     }
 
@@ -589,7 +589,7 @@ mod tests {
         atlas.upload_if_dirty(|_| uploads += 1);
         assert_eq!(uploads, 1);
 
-        // Polychrome texture reports 4 BPP and uploads independently
+        // Polychrome texture reports 4 BPP and uploads only after a tile is inserted
         let poly_id = AtlasTextureId {
             index: 1,
             kind: AtlasTextureKind::Polychrome,
@@ -599,12 +599,40 @@ mod tests {
             (ATLAS_DIM * ATLAS_DIM * 4) as usize
         );
         let mut poly_uploads = 0usize;
-        atlas.upload_polychrome_if_dirty(|buf| {
+        atlas.upload_polychrome_if_dirty(|_| poly_uploads += 1);
+        assert_eq!(
+            poly_uploads, 0,
+            "fresh polychrome atlas must not upload 16 MiB before any image is inserted"
+        );
+        let poly_key = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(7),
+            frame_index: 0,
+        });
+        let _ = atlas
+            .get_or_insert_with(poly_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(16),
+                        height: DevicePixels(16),
+                    },
+                    Cow::Owned(vec![0xff; 16 * 16 * 4]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let mut dirty_rect_seen = None;
+        atlas.upload_polychrome_dirty_region(|rect, buf| {
             poly_uploads += 1;
+            dirty_rect_seen = Some(rect);
             assert_eq!(buf.len(), (ATLAS_DIM * ATLAS_DIM * 4) as usize);
         });
         atlas.upload_polychrome_if_dirty(|_| poly_uploads += 1);
         assert_eq!(poly_uploads, 1);
+        let r = dirty_rect_seen.expect("expected tight dirty sub-rect");
+        assert!(
+            r.width <= 20 && r.height <= 20,
+            "Frame-1 upload must cover only the inserted tile+gutter, not 2048x2048: {r:?}"
+        );
 
         // Removal sets glyphs_invalidated once
         assert!(!atlas.take_glyphs_invalidated());
@@ -734,25 +762,13 @@ mod tests {
     fn dirty_subrect_tracks_exact_modified_region_and_resets_after_upload() {
         let atlas = RenkuAtlas::new();
 
-        // Initial upload covers full atlas so GPU texture starts zero-initialized
+        // Fresh empty atlas performs zero uploads (avoids uploading 20 MiB of zeros on Frame 1;
+        // blit() explicitly clears 1px padding gutters around every inserted tile).
         let mut init_rect = None;
         atlas.upload_polychrome_dirty_region(|rect, _pixels| {
             init_rect = Some(rect);
         });
-        assert_eq!(
-            init_rect,
-            Some(DirtyRect {
-                x: 0,
-                y: 0,
-                width: ATLAS_DIM,
-                height: ATLAS_DIM,
-            })
-        );
-
-        // Clean atlas performs zero uploads
-        let mut clean_calls = 0usize;
-        atlas.upload_polychrome_dirty_region(|_, _| clean_calls += 1);
-        assert_eq!(clean_calls, 0);
+        assert_eq!(init_rect, None);
 
         // Insert a single 24x24 icon -> dirty sub-rect must be tiny (not full 2048x2048!)
         let icon_key = AtlasKey::Image(gpui::RenderImageParams {
@@ -784,10 +800,15 @@ mod tests {
         assert!(icon_rect.width >= 24 && icon_rect.width <= 26);
         assert!(icon_rect.height >= 24 && icon_rect.height <= 26);
 
-        // Subsequent insert of two glyphs coalesces into one tight bounding rect
+        // Clean atlas after upload performs zero uploads
+        let mut clean_calls = 0usize;
+        atlas.upload_polychrome_dirty_region(|_, _| clean_calls += 1);
+        assert_eq!(clean_calls, 0);
+
+        // Fresh monochrome atlas starts clean until glyphs are rasterized
         let mut mono_init = None;
         atlas.upload_dirty_region(|r, _| mono_init = Some(r));
-        assert!(mono_init.is_some());
+        assert_eq!(mono_init, None);
 
         let make_glyph = |g: u32| {
             AtlasKey::Glyph(RenderGlyphParams {

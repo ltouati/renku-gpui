@@ -40,8 +40,7 @@ var atlas_samp: sampler;
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) screen_px: vec2<f32>,
-    @location(2) @interpolate(flat) instance_id: u32,
+    @location(1) @interpolate(flat) alpha: f32,
 }
 
 @vertex
@@ -50,6 +49,16 @@ fn vs_main(
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let s = sprites[ii];
+    let min_p = max(s.bounds.xy, s.clip.xy);
+    let max_p = min(s.bounds.xy + s.bounds.zw, s.clip.xy + s.clip.zw);
+    var out: VsOut;
+    if (min_p.x >= max_p.x || min_p.y >= max_p.y) {
+        out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0, 0.0);
+        out.alpha = 0.0;
+        return out;
+    }
+
     var corner = vec2<f32>(0.0, 0.0);
     switch vi {
         case 0u: { corner = vec2<f32>(0.0, 0.0); }
@@ -60,30 +69,24 @@ fn vs_main(
         default: { corner = vec2<f32>(0.0, 1.0); }
     }
 
-    let px = s.bounds.xy + corner * s.bounds.zw;
+    let px = mix(min_p, max_p, corner);
+    let frac = (px - s.bounds.xy) / max(s.bounds.zw, vec2<f32>(1e-5, 1e-5));
     let ndc = vec2<f32>(
         (px.x / viewport.size.x) * 2.0 - 1.0,
         1.0 - (px.y / viewport.size.y) * 2.0,
     );
-    let uv = (s.uv_bounds.xy + corner * s.uv_bounds.zw) / viewport.atlas_size;
+    let uv = (s.uv_bounds.xy + frac * s.uv_bounds.zw) / viewport.atlas_size;
 
-    var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = uv;
-    out.screen_px = px;
-    out.instance_id = ii;
+    out.alpha = s.color_rgba.a;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let s = sprites[in.instance_id];
-    if (in.screen_px.x < s.clip.x || in.screen_px.y < s.clip.y ||
-        in.screen_px.x > s.clip.x + s.clip.z || in.screen_px.y > s.clip.y + s.clip.w) {
-        discard;
-    }
     let sample = textureSample(atlas_tex, atlas_samp, in.uv);
-    let alpha = sample.a * s.color_rgba.a;
+    let alpha = sample.a * in.alpha;
     if (alpha <= 0.002) {
         discard;
     }
@@ -115,8 +118,9 @@ var<storage, read> quads: array<GpuQuad>;
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_px: vec2<f32>,
-    @location(1) screen_px: vec2<f32>,
+    @location(1) @interpolate(flat) bg_rgba: vec4<f32>,
     @location(2) @interpolate(flat) instance_id: u32,
+    @location(3) @interpolate(flat) flags: u32,
 }
 
 @vertex
@@ -125,6 +129,18 @@ fn vs_main(
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let q = quads[ii];
+    let min_p = max(q.bounds.xy, q.clip.xy);
+    let max_p = min(q.bounds.xy + q.bounds.zw, q.clip.xy + q.clip.zw);
+    var out: VsOut;
+    if (min_p.x >= max_p.x || min_p.y >= max_p.y) {
+        out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.local_px = vec2<f32>(0.0, 0.0);
+        out.bg_rgba = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        out.instance_id = ii;
+        out.flags = 0u;
+        return out;
+    }
+
     var corner = vec2<f32>(0.0, 0.0);
     switch vi {
         case 0u: { corner = vec2<f32>(0.0, 0.0); }
@@ -135,17 +151,20 @@ fn vs_main(
         default: { corner = vec2<f32>(0.0, 1.0); }
     }
 
-    let px = q.bounds.xy + corner * q.bounds.zw;
+    let px = mix(min_p, max_p, corner);
     let ndc = vec2<f32>(
         (px.x / viewport.size.x) * 2.0 - 1.0,
         1.0 - (px.y / viewport.size.y) * 2.0,
     );
+    let max_r = max(max(q.radii.x, q.radii.y), max(q.radii.z, q.radii.w));
+    let max_b = max(max(q.borders.x, q.borders.y), max(q.borders.z, q.borders.w));
+    let has_sdf = (max_r > 0.0) || (max_b > 0.0 && q.border_rgba.a > 0.0);
 
-    var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.local_px = corner * q.bounds.zw;
-    out.screen_px = px;
+    out.local_px = px - q.bounds.xy;
+    out.bg_rgba = q.bg_rgba;
     out.instance_id = ii;
+    out.flags = select(0u, 1u, has_sdf);
     return out;
 }
 
@@ -156,13 +175,11 @@ fn sdf_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let q = quads[in.instance_id];
-
-    if (in.screen_px.x < q.clip.x || in.screen_px.y < q.clip.y ||
-        in.screen_px.x > q.clip.x + q.clip.z || in.screen_px.y > q.clip.y + q.clip.w) {
-        discard;
+    if (in.flags == 0u) {
+        return in.bg_rgba;
     }
 
+    let q = quads[in.instance_id];
     let half_size = q.bounds.zw * 0.5;
     let p = in.local_px - half_size;
 
@@ -178,7 +195,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    var color = q.bg_rgba;
+    var color = in.bg_rgba;
 
     let max_b = max(max(q.borders.x, q.borders.y), max(q.borders.z, q.borders.w));
     if (max_b > 0.0 && q.border_rgba.a > 0.0) {
@@ -216,8 +233,8 @@ var atlas_samp: sampler;
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) screen_px: vec2<f32>,
-    @location(2) @interpolate(flat) instance_id: u32,
+    @location(1) @interpolate(flat) color_rgba: vec4<f32>,
+    @location(2) @interpolate(flat) gamma: f32,
 }
 
 @vertex
@@ -226,6 +243,17 @@ fn vs_main(
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let s = sprites[ii];
+    let min_p = max(s.bounds.xy, s.clip.xy);
+    let max_p = min(s.bounds.xy + s.bounds.zw, s.clip.xy + s.clip.zw);
+    var out: VsOut;
+    if (min_p.x >= max_p.x || min_p.y >= max_p.y) {
+        out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0, 0.0);
+        out.color_rgba = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        out.gamma = 1.0;
+        return out;
+    }
+
     var corner = vec2<f32>(0.0, 0.0);
     switch vi {
         case 0u: { corner = vec2<f32>(0.0, 0.0); }
@@ -236,38 +264,33 @@ fn vs_main(
         default: { corner = vec2<f32>(0.0, 1.0); }
     }
 
-    let px = s.bounds.xy + corner * s.bounds.zw;
+    let px = mix(min_p, max_p, corner);
+    let frac = (px - s.bounds.xy) / max(s.bounds.zw, vec2<f32>(1e-5, 1e-5));
     let ndc = vec2<f32>(
         (px.x / viewport.size.x) * 2.0 - 1.0,
         1.0 - (px.y / viewport.size.y) * 2.0,
     );
-    let uv = (s.uv_bounds.xy + corner * s.uv_bounds.zw) / viewport.atlas_size;
+    let uv = (s.uv_bounds.xy + frac * s.uv_bounds.zw) / viewport.atlas_size;
+    // Perceptual stem darkening: slightly strengthen dark-on-light glyphs
+    // and keep light-on-dark glyphs clean without bloating.
+    let lum = dot(s.color_rgba.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let gamma = mix(viewport.gamma_dark, viewport.gamma_light, lum);
 
-    var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = uv;
-    out.screen_px = px;
-    out.instance_id = ii;
+    out.color_rgba = s.color_rgba;
+    out.gamma = gamma;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let s = sprites[in.instance_id];
-    if (in.screen_px.x < s.clip.x || in.screen_px.y < s.clip.y ||
-        in.screen_px.x > s.clip.x + s.clip.z || in.screen_px.y > s.clip.y + s.clip.w) {
-        discard;
-    }
     let cov = textureSample(atlas_tex, atlas_samp, in.uv).r;
     if (cov <= 0.001) {
         discard;
     }
-    // Perceptual stem darkening: slightly strengthen dark-on-light glyphs
-    // and keep light-on-dark glyphs clean without bloating.
-    let lum = dot(s.color_rgba.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let gamma = mix(viewport.gamma_dark, viewport.gamma_light, lum);
-    let alpha = pow(cov, gamma);
-    return vec4<f32>(s.color_rgba.rgb, s.color_rgba.a * alpha);
+    let alpha = pow(cov, in.gamma);
+    return vec4<f32>(in.color_rgba.rgb, in.color_rgba.a * alpha);
 }
 "#;
 
@@ -818,6 +841,7 @@ struct PolyAtlasGpuPage {
 pub struct RenkuBladeRenderer {
     context: gpu::Context,
     quad_pipeline: gpu::RenderPipeline,
+    quad_opaque_pipeline: gpu::RenderPipeline,
     sprite_pipeline: gpu::RenderPipeline,
     poly_pipeline: gpu::RenderPipeline,
     encoder: gpu::CommandEncoder,
@@ -831,6 +855,7 @@ pub struct RenkuBladeRenderer {
     poly_pages: Vec<PolyAtlasGpuPage>,
     poly_sampler: gpu::Sampler,
     atlas_initialized: bool,
+    target_initialized: bool,
     target: gpu::Texture,
     target_view: gpu::TextureView,
     readback: gpu::Buffer,
@@ -840,10 +865,32 @@ pub struct RenkuBladeRenderer {
     scanout_slots_presented: bool,
     retired_scanout_slots: ScanoutRetirementQueue<[ScanoutSlot; 2]>,
     disable_overlay: bool,
+    trace_gpu: bool,
     width: u32,
     height: u32,
     bytes_per_row: u32,
     text_config: TextRenderConfig,
+}
+
+/// Returns `true` when `quad` is an opaque, borderless, unrounded rectangle
+/// whose bounds and clip fully cover `[0..width, 0..height]`, allowing the
+/// render pass to skip `InitOp::Clear` and draw it without alpha blending.
+fn is_opaque_fullscreen_backdrop(quad: &GpuQuad, width: u32, height: u32) -> bool {
+    if quad.bg_rgba[3] < 0.999 {
+        return false;
+    }
+    if quad.radii.iter().any(|&r| r > 0.0) {
+        return false;
+    }
+    if quad.border_rgba[3] > 0.0 && quad.borders.iter().any(|&b| b > 0.0) {
+        return false;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let covers = |rect: [f32; 4]| {
+        rect[0] <= 0.0 && rect[1] <= 0.0 && rect[0] + rect[2] >= w && rect[1] + rect[3] >= h
+    };
+    covers(quad.bounds) && covers(quad.clip)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,6 +987,25 @@ impl RenkuBladeRenderer {
             color_targets: &[gpu::ColorTargetState {
                 format: gpu::TextureFormat::Bgra8Unorm,
                 blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+
+        let quad_opaque_pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "gpui-renku-quads-opaque",
+            data_layouts: &[&quad_layout],
+            vertex: quad_shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            fragment: Some(quad_shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: gpu::TextureFormat::Bgra8Unorm,
+                blend: None,
                 write_mask: gpu::ColorWrites::ALL,
             }],
             multisample_state: gpu::MultisampleState::default(),
@@ -1065,12 +1131,14 @@ impl RenkuBladeRenderer {
         let h = clamp_render_dim(height);
         let disable_overlay = std::env::var("RENKU_DISABLE_3D_OVERLAY")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let trace_gpu = std::env::var_os("RENKU_GPU_TRACE").is_some();
         let (target, target_view, readback, bytes_per_row, readback_capacity, scanout_slots) =
             Self::alloc_targets(&context, w, h, disable_overlay);
 
         Ok(Self {
             context,
             quad_pipeline,
+            quad_opaque_pipeline,
             sprite_pipeline,
             poly_pipeline,
             encoder,
@@ -1084,6 +1152,7 @@ impl RenkuBladeRenderer {
             poly_pages,
             poly_sampler,
             atlas_initialized: false,
+            target_initialized: false,
             target,
             target_view,
             readback,
@@ -1093,6 +1162,7 @@ impl RenkuBladeRenderer {
             scanout_slots_presented: false,
             retired_scanout_slots: ScanoutRetirementQueue::new(2),
             disable_overlay,
+            trace_gpu,
             width: w,
             height: h,
             bytes_per_row,
@@ -1330,6 +1400,7 @@ impl RenkuBladeRenderer {
             Self::alloc_targets(&self.context, w, h, self.disable_overlay);
         self.target = target;
         self.target_view = target_view;
+        self.target_initialized = false;
         self.readback = readback;
         self.readback_capacity = readback_capacity;
         self.scanout_slots = scanout_slots;
@@ -1395,6 +1466,7 @@ impl RenkuBladeRenderer {
         atlas: &RenkuAtlas,
         skip_readback: bool,
     ) -> (Option<u32>, bool) {
+        let t_enc0 = std::time::Instant::now();
         let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
             .quads
             .iter()
@@ -1495,7 +1567,10 @@ impl RenkuBladeRenderer {
         });
 
         self.encoder.start();
-        self.encoder.init_texture(self.target);
+        if !self.target_initialized {
+            self.encoder.init_texture(self.target);
+            self.target_initialized = true;
+        }
         if !self.atlas_initialized {
             self.encoder.init_texture(self.atlas_texture);
             self.atlas_initialized = true;
@@ -1552,21 +1627,49 @@ impl RenkuBladeRenderer {
             _pad: [0.0, 0.0],
         };
 
+        let batch_count = draw_batches.len();
+        let fast_opaque_backdrop = matches!(
+            draw_batches.first(),
+            Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
+        ) && quads
+            .first()
+            .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
+
         {
             let mut pass = self.encoder.render(
                 "gpui-renku-pass",
                 gpu::RenderTargetSet {
                     colors: &[gpu::RenderTarget {
                         view: self.target_view,
-                        init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
+                        init_op: if fast_opaque_backdrop {
+                            gpu::InitOp::DontCare
+                        } else {
+                            gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack)
+                        },
                         finish_op: gpu::FinishOp::Store,
                     }],
                     depth_stencil: None,
                 },
             );
-            for batch in draw_batches {
+            for (batch_idx, batch) in draw_batches.into_iter().enumerate() {
                 match batch {
-                    DrawBatch::Quads { start, count } => {
+                    DrawBatch::Quads { mut start, mut count } => {
+                        if batch_idx == 0 && fast_opaque_backdrop {
+                            let mut rc = pass.with(&self.quad_opaque_pipeline);
+                            rc.bind(
+                                0,
+                                &QuadShaderData {
+                                    viewport: vp,
+                                    quads: self.quad_buffer.at(0),
+                                },
+                            );
+                            rc.draw(0, 6, 0, 1);
+                            start = 1;
+                            count -= 1;
+                            if count == 0 {
+                                continue;
+                            }
+                        }
                         let mut rc = pass.with(&self.quad_pipeline);
                         rc.bind(
                             0,
@@ -1658,9 +1761,30 @@ impl RenkuBladeRenderer {
                 },
             );
         }
+        let t_sub0 = std::time::Instant::now();
         let sp = self.context.submit(&mut self.encoder);
+        let t_wait0 = std::time::Instant::now();
         let ok = self.context.wait_for(&sp, 5000);
+        let t_done = std::time::Instant::now();
         assert!(ok, "GPUI Blade frame wait timed out");
+        if self.trace_gpu {
+            eprintln!(
+                "  [gpu-trace] {}x{} q={} s={} p={} batches={} fast_bg={} skip_rb={} did_rb={} enc={:.1}ms sub={:.1}ms wait={:.1}ms tot={:.1}ms",
+                self.width,
+                self.height,
+                quads.len(),
+                sprites.len(),
+                poly_sprites.len(),
+                batch_count,
+                fast_opaque_backdrop,
+                skip_readback,
+                do_readback,
+                (t_sub0 - t_enc0).as_secs_f64() * 1000.0,
+                (t_wait0 - t_sub0).as_secs_f64() * 1000.0,
+                (t_done - t_wait0).as_secs_f64() * 1000.0,
+                (t_done - t_enc0).as_secs_f64() * 1000.0,
+            );
+        }
 
         (exported_scanout, do_readback)
     }
@@ -1688,6 +1812,7 @@ impl Drop for RenkuBladeRenderer {
         self.context.destroy_command_encoder(&mut self.encoder);
         self.context.destroy_render_pipeline(&mut self.poly_pipeline);
         self.context.destroy_render_pipeline(&mut self.sprite_pipeline);
+        self.context.destroy_render_pipeline(&mut self.quad_opaque_pipeline);
         self.context.destroy_render_pipeline(&mut self.quad_pipeline);
     }
 }
@@ -2015,5 +2140,45 @@ mod tests {
                 DrawBatch::Sprites { start: 0, count: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn opaque_fullscreen_backdrop_detection_matches_only_full_viewport_opaque_plain_quads() {
+        let full = GpuQuad {
+            bounds: [0.0, 0.0, 2048.0, 1280.0],
+            clip: [0.0, 0.0, 2048.0, 1280.0],
+            bg_rgba: [0.2, 0.4, 0.6, 1.0],
+            border_rgba: [0.0, 0.0, 0.0, 0.0],
+            radii: [0.0; 4],
+            borders: [0.0; 4],
+        };
+        assert!(is_opaque_fullscreen_backdrop(&full, 2048, 1280));
+
+        // Translucent backdrop cannot skip clear/blending
+        let mut semi = full;
+        semi.bg_rgba[3] = 0.85;
+        assert!(!is_opaque_fullscreen_backdrop(&semi, 2048, 1280));
+
+        // Rounded corners need alpha-blended SDF edges
+        let mut rounded = full;
+        rounded.radii = [8.0, 8.0, 8.0, 8.0];
+        assert!(!is_opaque_fullscreen_backdrop(&rounded, 2048, 1280));
+
+        // Visible border needs SDF border blend; invisible border (alpha == 0) is fine
+        let mut bordered = full;
+        bordered.borders = [1.0; 4];
+        bordered.border_rgba = [1.0, 1.0, 1.0, 1.0];
+        assert!(!is_opaque_fullscreen_backdrop(&bordered, 2048, 1280));
+        bordered.border_rgba[3] = 0.0;
+        assert!(is_opaque_fullscreen_backdrop(&bordered, 2048, 1280));
+
+        // Smaller bounds or smaller clip cannot skip clear
+        let mut partial = full;
+        partial.bounds[2] = 2047.0;
+        assert!(!is_opaque_fullscreen_backdrop(&partial, 2048, 1280));
+
+        let mut clipped = full;
+        clipped.clip = [10.0, 0.0, 2038.0, 1280.0];
+        assert!(!is_opaque_fullscreen_backdrop(&clipped, 2048, 1280));
     }
 }
