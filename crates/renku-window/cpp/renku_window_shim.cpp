@@ -108,13 +108,17 @@ static int32
 app_looper_entry(void* /*arg*/)
 {
 	BApplication* app = new (std::nothrow) BApplication(sAppSignature);
+	if (app == nullptr || app->InitCheck() != B_OK) {
+		delete app;
+		sApp.store(nullptr, std::memory_order_release);
+		release_sem(sAppReadySem);
+		return -1;
+	}
 	sApp.store(app, std::memory_order_release);
 	release_sem(sAppReadySem);
-	if (app != nullptr) {
-		app->Run();
-		sApp.store(nullptr, std::memory_order_release);
-		delete app;
-	}
+	app->Run();
+	sApp.store(nullptr, std::memory_order_release);
+	delete app;
 	return 0;
 }
 
@@ -333,7 +337,9 @@ public:
 
 	void MouseDown(BPoint where) override
 	{
-		if (Window() == nullptr || (Window()->Flags() & B_AVOID_FOCUS) == 0)
+		bool avoidFocus = (Window() != nullptr
+			&& (Window()->Flags() & B_AVOID_FOCUS) != 0);
+		if (!avoidFocus)
 			MakeFocus(true);
 		int32 buttons = 0;
 		int32 clicks = 1;
@@ -370,9 +376,13 @@ public:
 
 		// Capture pointer events until MouseUp so dragging sliders, scrollbars,
 		// and selections continues smoothly even if the cursor leaves the view.
+		// Never lock window focus on B_AVOID_FOCUS surfaces (Deskbar/popovers)
+		// so launching overlays like Mission Control immediately acquires focus.
 		if (buttons != 0) {
-			SetMouseEventMask(B_POINTER_EVENTS,
-				B_LOCK_WINDOW_FOCUS | B_NO_POINTER_HISTORY);
+			uint32 maskOptions = B_NO_POINTER_HISTORY;
+			if (!avoidFocus)
+				maskOptions |= B_LOCK_WINDOW_FOCUS;
+			SetMouseEventMask(B_POINTER_EVENTS, maskOptions);
 		}
 
 		RenkuEvent ev = {};
@@ -676,6 +686,11 @@ renku_app_init(const char* signature)
 	delete_sem(sAppReadySem);
 	sAppReadySem = -1;
 	int32_t rc = (sApp.load(std::memory_order_acquire) != nullptr) ? 0 : -1;
+	if (rc != 0 && sAppThread >= 0) {
+		status_t exitCode = 0;
+		wait_for_thread(sAppThread, &exitCode);
+		sAppThread = -1;
+	}
 	sAppInitLock.Unlock();
 	return rc;
 }
@@ -731,7 +746,8 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	uint32 winFlags = B_ASYNCHRONOUS_CONTROLS;
 	if (isDeskbar) {
 		winFlags |= B_WILL_ACCEPT_FIRST_CLICK | B_NOT_ZOOMABLE
-			| B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_MOVABLE;
+			| B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_MOVABLE
+			| B_NOT_RESIZABLE;
 	}
 	if (avoidFocus)
 		winFlags |= B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK;

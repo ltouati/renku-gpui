@@ -78,6 +78,25 @@ pub(crate) struct WindowCallbacks {
     pub hit_test_window_control: Option<HitTestWindowControlCallback>,
 }
 
+/// Invokes a registered window callback without holding the `RefCell` borrow
+/// across user/GPUI execution so re-entrant calls (e.g. `set_frame()` from
+/// inside an input or frame callback on the same window) never panic with
+/// `RefCell already borrowed`.
+fn invoke_callback<F, R>(
+    callbacks: &RefCell<WindowCallbacks>,
+    slot: impl Fn(&mut WindowCallbacks) -> &mut Option<F>,
+    invoke: impl FnOnce(&mut F) -> R,
+) -> Option<R> {
+    let mut cb = slot(&mut callbacks.borrow_mut()).take()?;
+    let result = invoke(&mut cb);
+    let mut guard = callbacks.borrow_mut();
+    let target = slot(&mut guard);
+    if target.is_none() {
+        *target = Some(cb);
+    }
+    Some(result)
+}
+
 pub struct RenkuWindowState {
     pub handle: AnyWindowHandle,
     pub bounds: Bounds<Pixels>,
@@ -235,8 +254,12 @@ impl RenkuWindow {
             st.renderer.resize(phys_w, phys_h);
             (st.bounds.size, true)
         };
-        if changed && let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
-            cb(logical, clamped);
+        if changed {
+            invoke_callback(
+                &self.callbacks,
+                |c| &mut c.resize,
+                |cb| cb(logical, clamped),
+            );
         }
     }
 
@@ -282,9 +305,11 @@ impl RenkuWindow {
             st.renderer.resize(phys_w, phys_h);
             (logical, s)
         };
-        if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
-            cb(logical, scale);
-        }
+        invoke_callback(
+            &self.callbacks,
+            |c| &mut c.resize,
+            |cb| cb(logical, scale),
+        );
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -362,7 +387,8 @@ impl RenkuWindow {
             match ev {
                 RenkuEvent::Quit => {
                     self.close_native();
-                    if let Some(cb) = self.callbacks.borrow_mut().close.take() {
+                    let close_cb = self.callbacks.borrow_mut().close.take();
+                    if let Some(cb) = close_cb {
                         cb();
                     }
                     return false;
@@ -379,9 +405,11 @@ impl RenkuWindow {
                         st.renderer.resize(width, height);
                         (logical, s)
                     };
-                    if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {
-                        cb(new_size, scale);
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.resize,
+                        |cb| cb(new_size, scale),
+                    );
                 }
                 RenkuEvent::MouseMoved { x, y } => {
                     let (pos, mods, pressed_button, was_hovered) = {
@@ -393,18 +421,24 @@ impl RenkuWindow {
                         st.hovered = true;
                         (p, st.modifiers, st.pressed_button, prev)
                     };
-                    if !was_hovered
-                        && let Some(cb) = self.callbacks.borrow_mut().hover_status_change.as_mut()
-                    {
-                        cb(true);
+                    if !was_hovered {
+                        invoke_callback(
+                            &self.callbacks,
+                            |c| &mut c.hover_status_change,
+                            |cb| cb(true),
+                        );
                     }
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::MouseMove(MouseMoveEvent {
-                            position: pos,
-                            pressed_button,
-                            modifiers: mods,
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::MouseMove(MouseMoveEvent {
+                                position: pos,
+                                pressed_button,
+                                modifiers: mods,
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::MouseExited { x, y } => {
                     let (pos, mods, pressed_button, was_hovered) = {
@@ -415,18 +449,24 @@ impl RenkuWindow {
                         st.hovered = false;
                         (p, st.modifiers, st.pressed_button, prev)
                     };
-                    if was_hovered
-                        && let Some(cb) = self.callbacks.borrow_mut().hover_status_change.as_mut()
-                    {
-                        cb(false);
+                    if was_hovered {
+                        invoke_callback(
+                            &self.callbacks,
+                            |c| &mut c.hover_status_change,
+                            |cb| cb(false),
+                        );
                     }
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::MouseExited(MouseExitEvent {
-                            position: pos,
-                            pressed_button,
-                            modifiers: mods,
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::MouseExited(MouseExitEvent {
+                                position: pos,
+                                pressed_button,
+                                modifiers: mods,
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::MouseDown {
                     x,
@@ -443,15 +483,19 @@ impl RenkuWindow {
                         st.pressed_button = Some(button);
                         (p, st.modifiers)
                     };
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::MouseDown(MouseDownEvent {
-                            button,
-                            position: pos,
-                            modifiers: mods,
-                            click_count: click_count as usize,
-                            first_mouse: false,
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::MouseDown(MouseDownEvent {
+                                button,
+                                position: pos,
+                                modifiers: mods,
+                                click_count: click_count as usize,
+                                first_mouse: false,
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::MouseUp { x, y } => {
                     let (pos, mods, button) = {
@@ -460,14 +504,18 @@ impl RenkuWindow {
                         let btn = st.pressed_button.take().unwrap_or(MouseButton::Left);
                         (Point::new(px(x / s), px(y / s)), st.modifiers, btn)
                     };
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::MouseUp(MouseUpEvent {
-                            button,
-                            position: pos,
-                            modifiers: mods,
-                            click_count: 1,
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::MouseUp(MouseUpEvent {
+                                button,
+                                position: pos,
+                                modifiers: mods,
+                                click_count: 1,
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::MouseWheel {
                     delta_x,
@@ -480,15 +528,19 @@ impl RenkuWindow {
                         st.modifiers = mods;
                         st.mouse_position
                     };
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::Scroll(ScrollEvent {
-                            position: pos,
-                            delta: ScrollDelta::Lines(point(-delta_x, -delta_y)),
-                            modifiers: mods,
-                            touch_phase: TouchPhase::Moved,
-                            source: ScrollSource::default(),
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::Scroll(ScrollEvent {
+                                position: pos,
+                                delta: ScrollDelta::Lines(point(-delta_x, -delta_y)),
+                                modifiers: mods,
+                                touch_phase: TouchPhase::Moved,
+                                source: ScrollSource::default(),
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::KeyDown {
                     key_code,
@@ -504,20 +556,26 @@ impl RenkuWindow {
                     self.state.lock().modifiers = mods;
                     let norm_utf8 = if is_esc { "\x1b" } else { utf8.as_str() };
                     let keystroke = translate_haiku_keystroke(norm_utf8, mods);
-                    if let Some(cb) = self.callbacks.borrow_mut().input.as_mut() {
-                        cb(PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke,
-                            is_held: false,
-                            prefer_character_input: false,
-                        }));
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.input,
+                        |cb| {
+                            cb(PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke,
+                                is_held: false,
+                                prefer_character_input: false,
+                            }))
+                        },
+                    );
                 }
                 RenkuEvent::AppearanceChanged => {
                     let next = appearance_from_dark_flag(renku_window::is_system_dark());
                     self.state.lock().appearance = next;
-                    if let Some(cb) = self.callbacks.borrow_mut().appearance_changed.as_mut() {
-                        cb();
-                    }
+                    invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.appearance_changed,
+                        |cb| cb(),
+                    );
                 }
                 RenkuEvent::DisplayBoundaryChanged => {
                     self.state.lock().present.arm_promotion_probe();
@@ -533,10 +591,12 @@ impl RenkuWindow {
                         }
                         prev != active
                     };
-                    if changed
-                        && let Some(cb) = self.callbacks.borrow_mut().active_status_change.as_mut()
-                    {
-                        cb(active);
+                    if changed {
+                        invoke_callback(
+                            &self.callbacks,
+                            |c| &mut c.active_status_change,
+                            |cb| cb(active),
+                        );
                     }
                 }
             }
@@ -587,15 +647,19 @@ impl RenkuWindow {
     }
 
     pub fn request_frame(&self) {
-        if let Some(cb) = self.callbacks.borrow_mut().request_frame.as_mut() {
-            cb(interactive_request_frame_options());
-        }
+        invoke_callback(
+            &self.callbacks,
+            |c| &mut c.request_frame,
+            |cb| cb(interactive_request_frame_options()),
+        );
     }
 
     pub fn request_frame_forced(&self) {
-        if let Some(cb) = self.callbacks.borrow_mut().request_frame.as_mut() {
-            cb(forced_request_frame_options());
-        }
+        invoke_callback(
+            &self.callbacks,
+            |c| &mut c.request_frame,
+            |cb| cb(forced_request_frame_options()),
+        );
     }
 }
 
@@ -1274,5 +1338,114 @@ mod tests {
         assert_eq!(decode_haiku_mouse_button(2), MouseButton::Right);
         assert_eq!(decode_haiku_mouse_button(4), MouseButton::Middle);
         assert_eq!(decode_haiku_mouse_button(0), MouseButton::Left);
+    }
+
+    #[test]
+    fn reentrant_set_frame_from_window_callback_does_not_panic() {
+        use gpui::{AppContext, Application, Context, IntoElement, Render, Window, WindowBounds, WindowOptions, div};
+        use std::cell::Cell;
+
+        struct ReentrantView {
+            platform: Rc<crate::RenkuPlatform>,
+            renders: Cell<u32>,
+        }
+
+        impl Render for ReentrantView {
+            fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let n = self.renders.get() + 1;
+                self.renders.set(n);
+                if n == 2 {
+                    // Frame 2 executes inside RenkuWindow::request_frame() while
+                    // self.callbacks is borrowed, reproducing the exact live
+                    // RefCell panic seen in RenkuDeskbar PopoverView.
+                    self.platform
+                        .set_window_frame(Window::window_handle(window), 10.0, 20.0, 240, 220);
+                }
+                div()
+            }
+        }
+
+        let plat = crate::RenkuPlatform::new_headless(3);
+        let plat_run = plat.clone();
+        let opened = Rc::new(Cell::new(false));
+        let opened_cb = opened.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(120.0), px(80.0)),
+                ))),
+                ..Default::default()
+            };
+            let plat_view = plat_run.clone();
+            let opened_inner = opened_cb.clone();
+            let task = cx.open_window(opts, move |_window, cx| {
+                opened_inner.set(true);
+                cx.new(|_| ReentrantView {
+                    platform: plat_view,
+                    renders: Cell::new(0),
+                })
+            });
+            cx.spawn(async move |_| {
+                let _ = task.await;
+            })
+            .detach();
+        });
+        assert!(opened.get());
+    }
+
+    #[test]
+    fn invoke_callback_allows_reentrant_slots_and_preserves_replacements() {
+        use std::cell::Cell;
+
+        let callbacks = Rc::new(RefCell::new(WindowCallbacks::default()));
+        let resized = Rc::new(Cell::new(false));
+        let replaced_ran = Rc::new(Cell::new(false));
+
+        {
+            let resized_cb = resized.clone();
+            callbacks.borrow_mut().resize = Some(Box::new(move |_sz, _scale| {
+                resized_cb.set(true);
+            }));
+        }
+        {
+            let cbs = callbacks.clone();
+            let replaced_flag = replaced_ran.clone();
+            callbacks.borrow_mut().input = Some(Box::new(move |_ev| {
+                // Re-entrantly invoke resize while input callback is running
+                invoke_callback(&cbs, |c| &mut c.resize, |cb| {
+                    cb(size(px(240.0), px(220.0)), 1.0);
+                });
+                // Replace the input callback mid-flight; restoration must not clobber it
+                let flag = replaced_flag.clone();
+                cbs.borrow_mut().input = Some(Box::new(move |_| {
+                    flag.set(true);
+                    DispatchEventResult::default()
+                }));
+                DispatchEventResult::default()
+            }));
+        }
+
+        invoke_callback(&callbacks, |c| &mut c.input, |cb| {
+            cb(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(1.0), px(1.0)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }))
+        });
+        assert!(resized.get());
+        assert!(!replaced_ran.get());
+
+        // Second dispatch must hit the newly installed callback
+        invoke_callback(&callbacks, |c| &mut c.input, |cb| {
+            cb(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(1.0), px(1.0)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }))
+        });
+        assert!(replaced_ran.get());
     }
 }

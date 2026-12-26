@@ -103,6 +103,12 @@ impl RenkuPlatform {
         }
     }
 
+    pub fn set_window_title(&self, handle: AnyWindowHandle, title: &str) {
+        if let Some(win) = self.find_window(handle) {
+            win.set_window_title_native(title);
+        }
+    }
+
     pub fn set_window_visible(&self, handle: AnyWindowHandle, visible: bool) {
         if let Some(win) = self.find_window(handle) {
             win.set_visible(visible);
