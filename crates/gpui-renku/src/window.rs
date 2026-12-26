@@ -160,7 +160,8 @@ impl RenkuWindow {
                 || (flag_bits
                     & (WindowFlags::DESKBAR.0
                         | WindowFlags::ALL_WORKSPACES.0
-                        | WindowFlags::AVOID_FOCUS.0))
+                        | WindowFlags::AVOID_FOCUS.0
+                        | WindowFlags::MATCH_SCREEN.0))
                     != 0;
             if positioned {
                 let x = f32::from(params.bounds.origin.x) * scale_factor;
@@ -265,10 +266,14 @@ impl RenkuWindow {
                 origin: point(px(x), px(y)),
                 size: logical,
             };
-            st.renderer.resize(phys_w, phys_h);
+            // Resize the native BWindow BEFORE reallocating Vulkan/DMA-BUF
+            // scanout targets so app_server immediately updates bounds and
+            // hardware-scales the live 3D underlay smoothly (zero shrunk corner
+            // on expand and zero out-of-bounds underlay demotion on shrink).
             if let Some(native) = st.native.as_mut() {
                 native.set_frame(x * s, y * s, phys_w, phys_h);
             }
+            st.renderer.resize(phys_w, phys_h);
             (logical, s)
         };
         if let Some(cb) = self.callbacks.borrow_mut().resize.as_mut() {

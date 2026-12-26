@@ -440,7 +440,7 @@ class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
 		window_feel feel, uint32 winFlags, uint32 workspaces,
-		bool allowBorderlessDrag, bool avoidFocus,
+		bool allowBorderlessDrag, bool avoidFocus, bool matchScreen,
 		std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BWindow(frame, title, look, feel, winFlags, workspaces),
@@ -448,6 +448,7 @@ public:
 		fScreenFrame(0, 0, -1, -1),
 		fWasFullyOnScreen(true),
 		fFullscreen(false),
+		fMatchScreen(matchScreen),
 		fHasBeenShown(false),
 		fAvoidFocus(avoidFocus),
 		fSavedFrame(frame),
@@ -544,6 +545,13 @@ public:
 	{
 		BWindow::ScreenChanged(screenSize, depth);
 		fScreenFrame = screenSize;
+		if ((fFullscreen || fMatchScreen) && screenSize.IsValid()
+			&& screenSize.Width() > 0 && screenSize.Height() > 0) {
+			if (Frame() != screenSize) {
+				MoveTo(screenSize.left, screenSize.top);
+				ResizeTo(screenSize.Width(), screenSize.Height());
+			}
+		}
 		_CheckScreenBoundary();
 	}
 
@@ -620,6 +628,7 @@ private:
 	BRect fScreenFrame;
 	bool fWasFullyOnScreen;
 	bool fFullscreen;
+	bool fMatchScreen;
 	std::atomic<bool> fHasBeenShown;
 	bool fAvoidFocus;
 	BRect fSavedFrame;
@@ -715,6 +724,7 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	bool allWorkspaces = isDeskbar
 		|| (flags & RENKU_WINDOW_FLAG_ALL_WORKSPACES) != 0;
 	bool avoidFocus = (flags & RENKU_WINDOW_FLAG_AVOID_FOCUS) != 0;
+	bool matchScreen = (flags & RENKU_WINDOW_FLAG_MATCH_SCREEN) != 0;
 	uint32 winFlags = B_ASYNCHRONOUS_CONTROLS;
 	if (isDeskbar) {
 		winFlags |= B_WILL_ACCEPT_FIRST_CLICK | B_NOT_ZOOMABLE
@@ -723,7 +733,7 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	if (avoidFocus)
 		winFlags |= B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK;
 	uint32 workspaces = allWorkspaces ? B_ALL_WORKSPACES : B_CURRENT_WORKSPACE;
-	bool allowBorderlessDrag = !isDeskbar && !allWorkspaces && !avoidFocus;
+	bool allowBorderlessDrag = !isDeskbar && !allWorkspaces && !avoidFocus && !matchScreen;
 
 	float left = 120.0f;
 	float top = 100.0f;
@@ -752,7 +762,7 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		top + static_cast<float>(height) - 1.0f);
 	handle->window = new (std::nothrow) RenkuHostWindow(frame,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel, winFlags,
-		workspaces, allowBorderlessDrag, avoidFocus, queue);
+		workspaces, allowBorderlessDrag, avoidFocus, matchScreen, queue);
 	if (handle->window == nullptr || handle->window->SurfaceView() == nullptr) {
 		if (handle->window != nullptr && handle->window->Lock())
 			handle->window->Quit();
@@ -819,9 +829,13 @@ renku_window_set_frame(RenkuWindowHandle* handle, float x, float y,
 			x = std::max(sf.left, std::min(x, max_x));
 			y = std::max(sf.top, std::min(y, max_y));
 		}
-		handle->window->MoveTo(x, y);
-		handle->window->ResizeTo(static_cast<float>(width) - 1.0f,
-			static_cast<float>(height) - 1.0f);
+		BRect desired(x, y, x + static_cast<float>(width) - 1.0f,
+			y + static_cast<float>(height) - 1.0f);
+		if (handle->window->Frame() != desired) {
+			handle->window->MoveTo(x, y);
+			handle->window->ResizeTo(static_cast<float>(width) - 1.0f,
+				static_cast<float>(height) - 1.0f);
+		}
 		handle->window->Unlock();
 	}
 }

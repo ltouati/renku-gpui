@@ -80,6 +80,7 @@ impl WindowFlags {
     pub const DESKBAR: Self = Self(1 << 2);
     pub const ALL_WORKSPACES: Self = Self(1 << 3);
     pub const AVOID_FOCUS: Self = Self(1 << 4);
+    pub const MATCH_SCREEN: Self = Self(1 << 5);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -946,5 +947,14 @@ mod tests {
         assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE), Some(512 * 512 * 4));
         assert_eq!(validated_icon_buf_len(MAX_ICON_SIZE + 1), None);
         assert_eq!(validated_icon_buf_len(32_768), None);
+
+        // Verify MATCH_SCREEN has a distinct flag bit from all other flags.
+        let others = WindowFlags::BORDERLESS.0
+            | WindowFlags::FLOATING.0
+            | WindowFlags::DESKBAR.0
+            | WindowFlags::ALL_WORKSPACES.0
+            | WindowFlags::AVOID_FOCUS.0;
+        assert_eq!(WindowFlags::MATCH_SCREEN.0 & others, 0);
+        assert_eq!(WindowFlags::MATCH_SCREEN.0, 1 << 5);
     }
 }
