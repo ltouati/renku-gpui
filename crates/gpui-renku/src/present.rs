@@ -77,6 +77,10 @@ impl PresentController {
         }
     }
 
+    pub fn is_underlay_active(&self) -> bool {
+        self.underlay_promoted && self.active_token.is_some()
+    }
+
     pub fn active_path(&self) -> PresentPath {
         match (self.underlay_promoted, self.active_token) {
             (true, Some(token)) => PresentPath::ZeroCopyUnderlay {
@@ -309,7 +313,9 @@ mod tests {
             .unwrap();
         assert_eq!(sink.underlay_calls, vec![(7, 640, 400), (7, 800, 600)]);
 
+        assert!(ctrl.is_underlay_active());
         ctrl.clear_underlay(&mut sink);
+        assert!(!ctrl.is_underlay_active());
         assert_eq!(
             sink.underlay_calls,
             vec![(7, 640, 400), (7, 800, 600), (0, 0, 0)]

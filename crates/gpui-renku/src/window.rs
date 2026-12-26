@@ -243,10 +243,16 @@ impl RenkuWindow {
     pub fn close_native(&self) {
         let mut st = self.state.lock();
         st.closed = true;
+        let had_underlay = st.present.is_underlay_active();
         if let Some(mut native) = st.native.take() {
-            // Hide the window BEFORE clearing the 3D underlay so app_server
-            // never composites a 1-frame empty WindowBuffer flash during close.
+            // Hide + Sync the window and allow app_server's Compositor two 60 Hz
+            // VSync intervals to repaint the 2D DrawingBuffer over the punched
+            // underlay hole BEFORE clearing the 3D overlay and destroying the
+            // Vulkan DMA-BUF scanout images (zero black flash on close).
             native.set_visible(false);
+            if had_underlay {
+                std::thread::sleep(std::time::Duration::from_millis(34));
+            }
             let mut sink = NativeSink(&mut native);
             st.present.clear_underlay(&mut sink);
         }
@@ -298,9 +304,13 @@ impl RenkuWindow {
             ..
         } = &mut *st;
         if let Some(native_win) = native.as_mut() {
-            // Hide BEFORE clearing the 3D underlay so app_server never flashes
-            // an empty 2D fallback WindowBuffer for one frame on hide.
+            // Hide + Sync BEFORE clearing the 3D underlay so app_server repaints
+            // the 2D desktop behind the punched underlay hole first.
+            let had_underlay = present.is_underlay_active();
             native_win.set_visible(false);
+            if had_underlay {
+                std::thread::sleep(std::time::Duration::from_millis(34));
+            }
             let mut sink = NativeSink(native_win);
             present.clear_underlay(&mut sink);
             *last_present_path = PresentPath::DirectBitmapFallback;

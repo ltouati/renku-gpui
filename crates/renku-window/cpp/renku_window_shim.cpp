@@ -507,8 +507,10 @@ public:
 				}
 			}
 		} else {
-			if (fHasBeenShown.load(std::memory_order_acquire) && !IsHidden())
+			if (fHasBeenShown.load(std::memory_order_acquire) && !IsHidden()) {
 				Hide();
+				Sync();
+			}
 		}
 	}
 
