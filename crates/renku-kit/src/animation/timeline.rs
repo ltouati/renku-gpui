@@ -514,7 +514,7 @@ pub enum Edge {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TransitionEffect {
-    Opacity,
+    Opacity { min_alpha: f32 },
     MoveEdge { edge: Edge, distance: f32 },
     Offset { x: f32, y: f32 },
     CollapseHeight { expanded_height: f32 },
@@ -525,7 +525,12 @@ impl TransitionEffect {
     fn apply<E: Styled>(self, el: E, progress: f32, is_settled: bool) -> E {
         let hidden_factor = 1.0 - progress;
         match self {
-            Self::Opacity => apply_opacity_factor(el, progress),
+            Self::Opacity { min_alpha } => {
+                let floor = sanitize_finite(min_alpha, 0.0).clamp(0.0, 1.0);
+                let p = sanitize_finite(progress, 1.0).clamp(0.0, 1.0);
+                let alpha = floor + (1.0 - floor) * p;
+                apply_opacity_factor(el, alpha)
+            }
             Self::MoveEdge { edge, distance } => {
                 let d = sanitize_finite(distance, 0.0).clamp(-10_000.0, 10_000.0) * hidden_factor;
                 let (dx, dy) = match edge {
@@ -591,7 +596,18 @@ impl Transition {
 
     /// Fades opacity between `0.0` (hidden) and `1.0` (presented).
     pub fn opacity() -> Self {
-        Self::single(TransitionEffect::Opacity)
+        Self::opacity_from(0.0)
+    }
+
+    /// Fades opacity between `min_alpha` (`0.0..=1.0`, clamped) and `1.0` so
+    /// subpage or content swaps stay legible on Frame 0 instead of flashing blank.
+    ///
+    /// Symmetric across insertion and removal (`min_alpha <-> 1.0`); wrap with
+    /// [`Transition::asymmetric`] if removal should fade all the way to `0.0`.
+    pub fn opacity_from(min_alpha: f32) -> Self {
+        Self::single(TransitionEffect::Opacity {
+            min_alpha: sanitize_finite(min_alpha, 0.0).clamp(0.0, 1.0),
+        })
     }
 
     /// Translates in from or out toward `edge` by `distance` logical pixels.
@@ -917,5 +933,46 @@ mod tests {
         assert!(t.insertion.len() <= MAX_TRANSITION_EFFECTS);
         assert!(t.removal.len() <= MAX_TRANSITION_EFFECTS);
         let _ = t.apply(div(), 0.5, true);
+    }
+
+    #[test]
+    fn transition_opacity_from_starts_at_floor_and_reaches_full_opacity() {
+        let tx = Transition::opacity_from(0.55);
+        let mut at_start = tx.apply(div(), 0.0, true);
+        let mut at_mid = tx.apply(div(), 0.5, true);
+        let mut at_end = tx.apply(div(), 1.0, true);
+        assert!((at_start.style().opacity.unwrap() - 0.55).abs() < 1e-4);
+        assert!((at_mid.style().opacity.unwrap() - 0.775).abs() < 1e-4);
+        assert!((at_end.style().opacity.unwrap() - 1.0).abs() < 1e-4);
+
+        // NaN, negative, and > 1.0 floors clamp cleanly into [0.0, 1.0]
+        assert_eq!(
+            Transition::opacity_from(f32::NAN).apply(div(), 0.0, true).style().opacity,
+            Some(0.0)
+        );
+        assert_eq!(
+            Transition::opacity_from(-0.5).apply(div(), 0.0, true).style().opacity,
+            Some(0.0)
+        );
+        assert_eq!(
+            Transition::opacity_from(1.8).apply(div(), 0.0, true).style().opacity,
+            Some(1.0)
+        );
+        // Spring overshoot/undershoot and infinities clamp cleanly into [min_alpha, 1.0]
+        assert!((tx.apply(div(), -0.2, true).style().opacity.unwrap() - 0.55).abs() < 1e-4);
+        assert!((tx.apply(div(), 1.2, true).style().opacity.unwrap() - 1.0).abs() < 1e-4);
+        assert_eq!(
+            Transition::opacity_from(f32::INFINITY).apply(div(), 0.0, true).style().opacity,
+            Some(0.0)
+        );
+        assert_eq!(
+            Transition::opacity_from(f32::NEG_INFINITY).apply(div(), 0.0, true).style().opacity,
+            Some(0.0)
+        );
+        // Existing Transition::opacity() remains 0.0 -> 1.0
+        assert_eq!(
+            Transition::opacity().apply(div(), 0.0, true).style().opacity,
+            Some(0.0)
+        );
     }
 }

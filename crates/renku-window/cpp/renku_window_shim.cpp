@@ -310,8 +310,19 @@ public:
 		}
 
 		fHasEverPresented.store(true, std::memory_order_release);
-		Invalidate();
+		if (Window() != nullptr && !Window()->IsHidden())
+			Invalidate();
 		return B_OK;
+	}
+
+	// Synchronously blit the prepared fallback BBitmap immediately after Show()
+	// on the same BWindow app_server link so WindowBuffer is populated before
+	// RedrawDirtyRegion() marks fBufferReady = true (prevents half-black reveals).
+	void BlitBitmapNow()
+	{
+		if (fBitmap == nullptr || Window() == nullptr || Window()->IsHidden())
+			return;
+		Draw(Bounds());
 	}
 
 	void Draw(BRect updateRect) override
@@ -627,6 +638,10 @@ public:
 			return;
 		fHasBeenShown.store(true, std::memory_order_release);
 		Show();
+		if (!IsHidden() && fView != nullptr && fView->HasFallbackBitmap()) {
+			fView->BlitBitmapNow();
+			Sync();
+		}
 		if (!fAvoidFocus) {
 			Activate(true);
 			if (fView != nullptr)
@@ -640,8 +655,13 @@ public:
 			if (!fHasBeenShown.load(std::memory_order_acquire)) {
 				EnsureShown();
 			} else {
+				bool wasHidden = IsHidden();
 				while (IsHidden())
 					Show();
+				if (wasHidden && fView != nullptr && fView->HasFallbackBitmap()) {
+					fView->BlitBitmapNow();
+					Sync();
+				}
 				if (!fAvoidFocus) {
 					Activate(true);
 					if (fView != nullptr)
@@ -1221,12 +1241,13 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 		LockedWindow lw(handle);
 		if (lw) {
 			RenkuSurfaceView* view = lw.Get()->SurfaceView();
-			if (view != nullptr)
+			if (view != nullptr) {
 				view->MarkUnderlayPresented();
+				if (view->HasFallbackBitmap())
+					view->ReleaseFallbackBitmap();
+			}
 			if (!lw.Get()->HasBeenShown())
 				lw.Get()->EnsureShown();
-			if (view != nullptr && view->HasFallbackBitmap())
-				view->ReleaseFallbackBitmap();
 		}
 	}
 	if (out_active != nullptr)
