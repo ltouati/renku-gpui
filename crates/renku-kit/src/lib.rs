@@ -14,6 +14,7 @@
 pub mod aa;
 pub mod about_window;
 pub mod alert;
+pub mod animation;
 pub mod button;
 pub mod card_view;
 pub mod channel_slider;
@@ -46,6 +47,11 @@ pub use aa::{
 };
 pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
+pub use animation::{
+    AnimColor, AnimRect, Animatable, Animated, AnimatedElement, AnimationTx, Curve, Edge,
+    KeyframeSegment, KeyframeTimeline, Motion, MotionKind, PhaseSequence, RenkuAnimateExt,
+    RepeatMode, Spring, Transition, with_animation,
+};
 pub use button::{
     ButtonStyle, renku_button, renku_button_with_popup, renku_button_with_state,
     renku_picture_button,
