@@ -101,6 +101,7 @@ fn invoke_callback<F, R>(
 pub struct RenkuWindowState {
     pub handle: AnyWindowHandle,
     pub bounds: Bounds<Pixels>,
+    pub extra_flags: WindowFlags,
     pub scale_factor: f32,
     pub title: String,
     pub mouse_position: Point<Pixels>,
@@ -220,6 +221,7 @@ impl RenkuWindow {
         let state = RenkuWindowState {
             handle,
             bounds: params.bounds,
+            extra_flags,
             scale_factor,
             title,
             mouse_position: Point::default(),

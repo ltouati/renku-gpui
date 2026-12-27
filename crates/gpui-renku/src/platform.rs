@@ -54,6 +54,23 @@ pub struct RenkuPlatform {
     quit_requested: Cell<bool>,
 }
 
+const WINDOW_FLAGS_APP_ID_PREFIX: &str = "\x1frenku-window-flags:";
+
+fn encode_window_flags_in_app_id(flags: WindowFlags, orig: Option<String>) -> String {
+    match orig {
+        Some(orig) if !orig.is_empty() => {
+            format!("{WINDOW_FLAGS_APP_ID_PREFIX}{:08x}\x1f{orig}", flags.0)
+        }
+        _ => format!("{WINDOW_FLAGS_APP_ID_PREFIX}{:08x}", flags.0),
+    }
+}
+
+fn decode_window_flags_from_app_id(app_id: Option<&str>) -> Option<WindowFlags> {
+    let rest = app_id?.strip_prefix(WINDOW_FLAGS_APP_ID_PREFIX)?;
+    let hex = rest.split('\x1f').next()?;
+    u32::from_str_radix(hex, 16).ok().map(WindowFlags)
+}
+
 impl RenkuPlatform {
     pub fn new(signature: &str) -> Result<Rc<Self>> {
         let native_app = RenkuApp::init(signature).map_err(anyhow::Error::msg)?;
@@ -112,19 +129,18 @@ impl RenkuPlatform {
         self.next_window_flags.set(flags.0);
     }
 
-    /// Opens a GPUI window with explicit native `WindowFlags` scoped strictly
-    /// to this open call (prefer over ambient `set_next_window_flags`).
+    /// Opens a GPUI window with explicit native `WindowFlags` bound directly to
+    /// this window open request (safe across GPUI's async `open_window` task
+    /// queue and interleaved concurrent window opens).
     pub fn open_window_with_flags<V: 'static + gpui::Render>(
         &self,
         flags: WindowFlags,
-        options: gpui::WindowOptions,
+        mut options: gpui::WindowOptions,
         cx: &mut gpui::App,
         build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
     ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<V>>> {
-        let prev = self.next_window_flags.replace(flags.0);
-        let res = cx.open_window(options, build);
-        self.next_window_flags.set(prev);
-        res
+        options.app_id = Some(encode_window_flags_in_app_id(flags, options.app_id.take()));
+        cx.open_window(options, build)
     }
 
     fn find_window(&self, handle: AnyWindowHandle) -> Option<Rc<RenkuWindow>> {
@@ -340,7 +356,8 @@ impl Platform for RenkuPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let extra = WindowFlags(self.next_window_flags.replace(0));
+        let extra = decode_window_flags_from_app_id(options.app_id.as_deref())
+            .unwrap_or_else(|| WindowFlags(self.next_window_flags.replace(0)));
         let existing_ctx = self.shared_gpu_context.borrow().clone();
         let win = Rc::new(RenkuWindow::new(
             handle,
@@ -670,6 +687,98 @@ mod tests {
 
         plat.quit();
         assert!(plat.quit_requested.get());
+    }
+
+    #[test]
+    fn open_window_with_flags_propagates_flags_asynchronously_without_crosstalk() {
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div, point, px, size,
+        };
+
+        struct DummyView;
+        impl Render for DummyView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let plat = RenkuPlatform::new_headless_software(1);
+        let plat_for_run = plat.clone();
+        let verified = Rc::new(Cell::new(false));
+        let verified_cb = verified.clone();
+
+        let deskbar_flags = WindowFlags(
+            WindowFlags::BORDERLESS.0
+                | WindowFlags::DESKBAR.0
+                | WindowFlags::AVOID_FOCUS.0
+                | WindowFlags::SHADOW.0,
+        );
+        let popup_flags = WindowFlags(
+            WindowFlags::BORDERLESS.0
+                | WindowFlags::FLOATING.0
+                | WindowFlags::ALL_WORKSPACES.0,
+        );
+
+        Application::with_platform(plat).run(move |cx| {
+            let mk_opts = || WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::new(
+                    point(px(0.0), px(1236.0)),
+                    size(px(2048.0), px(44.0)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+
+            // Queue an interleaved plain window + two flagged windows BEFORE awaiting any.
+            let t_plain = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+            let t_deskbar = plat_for_run.open_window_with_flags(
+                deskbar_flags,
+                mk_opts(),
+                cx,
+                |_, cx| cx.new(|_| DummyView),
+            );
+            let t_popup = plat_for_run.open_window_with_flags(
+                popup_flags,
+                mk_opts(),
+                cx,
+                |_, cx| cx.new(|_| DummyView),
+            );
+
+            let plat_check = plat_for_run.clone();
+            let done = verified_cb.clone();
+            cx.spawn(async move |_| {
+                let h_plain = t_plain.await.expect("plain window");
+                let h_deskbar = t_deskbar.await.expect("deskbar window");
+                let h_popup = t_popup.await.expect("popup window");
+
+                let f_plain = plat_check
+                    .find_window_for_test(h_plain.into())
+                    .expect("plain")
+                    .state
+                    .lock()
+                    .extra_flags;
+                let f_deskbar = plat_check
+                    .find_window_for_test(h_deskbar.into())
+                    .expect("deskbar")
+                    .state
+                    .lock()
+                    .extra_flags;
+                let f_popup = plat_check
+                    .find_window_for_test(h_popup.into())
+                    .expect("popup")
+                    .state
+                    .lock()
+                    .extra_flags;
+
+                assert_eq!(f_plain.0, 0);
+                assert_eq!(f_deskbar.0, deskbar_flags.0);
+                assert_eq!(f_popup.0, popup_flags.0);
+                done.set(true);
+            })
+            .detach();
+        });
+        assert!(verified.get());
     }
 
     #[test]
