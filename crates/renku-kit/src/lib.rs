@@ -46,7 +46,7 @@ pub use aa::{
     drain_evicted_aa_images,
 };
 pub use about_window::{AboutInfo, renku_about_window};
-pub use alert::{AlertState, AlertType, renku_alert_modal};
+pub use alert::{AlertState, AlertType, renku_alert_modal, renku_alert_modal_animated};
 pub use animation::{
     AnimColor, AnimRect, Animatable, Animated, AnimatedElement, AnimationTx, Curve, Edge,
     KeyframeSegment, KeyframeTimeline, Motion, MotionKind, PhaseSequence, RenkuAnimateExt,
@@ -81,7 +81,7 @@ pub use layout::{
 pub use list_view::{ListItem, ListSelectionMode, ListViewState, StringItem, renku_list_view};
 pub use menu::{
     MenuFieldState, MenuItem, renku_menu_field, renku_menu_field_with_state, renku_popup_menu,
-    renku_popup_menu_items,
+    renku_popup_menu_animated, renku_popup_menu_items, renku_popup_menu_items_animated,
 };
 pub use menu_bar::{MenuBarState, TopMenu, renku_menu_bar};
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
@@ -94,8 +94,12 @@ pub use scroll_view::{BorderStyle, renku_scroll_view};
 pub use scrollbar::{ScrollBarState, renku_horizontal_scrollbar, renku_vertical_scrollbar};
 pub use spinner::{SpinnerState, renku_spinner};
 pub use split_view::{Orientation, SplitViewState, renku_split_view, renku_splitter};
-pub use status_bar::{B_STATUS_BAR_COLOR, StatusBarState, renku_status_bar};
-pub use tab_view::{TabViewState, renku_tab, renku_tab_bar, renku_tab_view};
+pub use status_bar::{
+    B_STATUS_BAR_COLOR, StatusBarState, renku_status_bar, renku_status_bar_animated,
+};
+pub use tab_view::{
+    TabViewState, renku_tab, renku_tab_bar, renku_tab_view, renku_tab_view_animated,
+};
 pub use text_control::{TextInputState, renku_text_control, renku_text_control_with_state};
 pub use text_view::{TextViewState, renku_text_view};
 pub use theme::{

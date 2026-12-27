@@ -5,9 +5,10 @@
 //! `HaikuControlLook::DrawStatusBar` (`_FillGlossyGradient(0.55, 0.68, 0.76, 0.90)`
 //! and `_FillGradient(0.25, 0.06)`).
 
+use crate::animation::{Motion, RenkuAnimateExt};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::theme::{HaikuTheme, tint_color};
-use gpui::{Div, ParentElement, Styled, div, px, rgb};
+use gpui::{Div, ElementId, ParentElement, Styled, div, px, rgb};
 
 /// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(50, 150, 255)`).
 pub const B_STATUS_BAR_COLOR: u32 = 0x3296ff;
@@ -68,6 +69,34 @@ impl StatusBarState {
     }
 }
 
+const MAX_STATUS_BAR_WIDTH_PX: f32 = 100_000.0;
+
+#[inline]
+fn sanitize_width_px(width_px: f32) -> f32 {
+    if width_px.is_finite() {
+        width_px.clamp(0.0, MAX_STATUS_BAR_WIDTH_PX)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn status_bar_fill_flags(filled_w: f32, width_px: f32) -> (bool, bool) {
+    let inner_w = (width_px - 2.0).max(0.0);
+    (filled_w >= 2.0, filled_w < inner_w)
+}
+
+#[inline]
+fn compute_filled_width(frac: f32, width_px: f32) -> f32 {
+    if frac <= 0.0 {
+        0.0
+    } else if frac >= 1.0 {
+        (width_px - 1.0).max(0.0)
+    } else {
+        (((width_px - 1.0).max(0.0) * frac).floor() - 1.0).max(0.0)
+    }
+}
+
 /// Renders an authentic Haiku `BStatusBar` matching `HaikuControlLook::DrawStatusBar`
 /// pixel-for-pixel: 4-stop glossy blue gradient, 4-sided tinted bar border,
 /// recessed white track gradient, and 1px shadow edge next to the filled bar.
@@ -77,30 +106,71 @@ pub fn renku_status_bar(
     width_px: f32,
     bar_color: Option<u32>,
 ) -> Div {
+    let width_px = sanitize_width_px(width_px);
     let m = theme.metrics();
     let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
     let frac = state.fraction();
-    let inner_w = (width_px - 2.0).max(0.0);
-    let filled_w = if frac <= 0.0 {
-        0.0
-    } else if frac >= 1.0 {
-        width_px - 1.0
-    } else {
-        ((width_px - 1.0).max(0.0) * frac).floor() - 1.0
-    };
+    let filled_w = compute_filled_width(frac, width_px);
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
+    let container = build_status_bar_header(theme, state, width_px);
+    let bar = build_status_bar_box(
+        theme,
+        width_px,
+        bar_h,
+        fill_col,
+        frac > 0.0,
+        frac < 1.0,
+        filled_w,
+        false,
+    );
+    container.child(bar)
+}
 
-    // Exact HaikuControlLook::DrawStatusBar border colors:
-    let outer_tl = tint_color(theme.panel_bg, 1.005);
-    let outer_br = tint_color(theme.panel_bg, 0.38);
-    let track_tl = tint_color(theme.panel_bg, 1.30);
-    let track_br = tint_color(theme.panel_bg, 1.20);
-    let filled_tl_border = tint_color(fill_col, 1.20);
-    let filled_br_border = tint_color(fill_col, 1.45);
-    let track_top = tint_color(theme.panel_bg, 0.25);
-    let track_bot = tint_color(theme.panel_bg, 0.06);
-    let edge_shadow = tint_color(theme.panel_bg, 0.50);
+/// Animated variant of [`renku_status_bar`] whose glossy fill width, recessed
+/// track, and outer borders glide smoothly via `Motion::smooth()` whenever
+/// `state.value` updates, while matching [`renku_status_bar`] pixel-for-pixel
+/// at rest and under reduced motion.
+pub fn renku_status_bar_animated(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    state: &StatusBarState,
+    width_px: f32,
+    bar_color: Option<u32>,
+) -> Div {
+    let width_px = sanitize_width_px(width_px);
+    let m = theme.metrics();
+    let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
+    let frac = state.fraction();
+    let filled_w = compute_filled_width(frac, width_px);
+    let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
+    let target_w = if filled_w >= 2.0 { filled_w } else { 0.0 };
+    let theme_copy = *theme;
+    let container = build_status_bar_header(theme, state, width_px);
 
+    let bar = div().w(px(width_px)).h(px(bar_h)).animate(
+        id,
+        target_w,
+        Motion::smooth(),
+        move |slot, anim_w| {
+            let w = anim_w.clamp(0.0, (width_px - 1.0).max(0.0));
+            let (has_fill, has_unfilled) = status_bar_fill_flags(w, width_px);
+            slot.child(build_status_bar_box(
+                &theme_copy,
+                width_px,
+                bar_h,
+                fill_col,
+                has_fill || frac > 0.0,
+                has_unfilled,
+                w,
+                true,
+            ))
+        },
+    );
+    container.child(bar)
+}
+
+fn build_status_bar_header(theme: &HaikuTheme, state: &StatusBarState, width_px: f32) -> Div {
+    let m = theme.metrics();
     let mut container = div().w(px(width_px)).flex().flex_col().gap(px(4.0));
 
     if !state.label.is_empty() || !state.trailing_label.is_empty() {
@@ -125,11 +195,37 @@ pub fn renku_status_bar(
                 ),
         );
     }
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_bar_box(
+    theme: &HaikuTheme,
+    width_px: f32,
+    bar_h: f32,
+    fill_col: u32,
+    show_left_border: bool,
+    show_right_border: bool,
+    filled_w: f32,
+    flex_shrink_zero_fill: bool,
+) -> Div {
+    let (has_fill, has_unfilled) = status_bar_fill_flags(filled_w, width_px);
+
+    // Exact HaikuControlLook::DrawStatusBar border colors:
+    let outer_tl = tint_color(theme.panel_bg, 1.005);
+    let outer_br = tint_color(theme.panel_bg, 0.38);
+    let track_tl = tint_color(theme.panel_bg, 1.30);
+    let track_br = tint_color(theme.panel_bg, 1.20);
+    let filled_tl_border = tint_color(fill_col, 1.20);
+    let filled_br_border = tint_color(fill_col, 1.45);
+    let track_top = tint_color(theme.panel_bg, 0.25);
+    let track_bot = tint_color(theme.panel_bg, 0.06);
+    let edge_shadow = tint_color(theme.panel_bg, 0.50);
 
     let inner_h = (bar_h - 4.0).max(8.0) as usize;
     let mut bar_row = div().size_full().overflow_hidden().flex().flex_row();
 
-    if filled_w >= 2.0 {
+    if has_fill {
         let filled_colors = haiku_vertical_gradient(
             &[
                 (tint_color(fill_col, 0.55), 0.0),
@@ -144,25 +240,27 @@ pub fn renku_status_bar(
             .relative()
             .child(haiku_gradient_layer(filled_colors));
 
-        bar_row = bar_row.child(
-            div()
-                .w(px(filled_w))
-                .h_full()
-                .border_b_1()
-                .border_r_1()
-                .border_color(rgb(filled_br_border))
-                .child(
-                    div()
-                        .size_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(filled_tl_border))
-                        .child(filled_grad),
-                ),
-        );
+        let mut bar_fill = div()
+            .w(px(filled_w))
+            .h_full()
+            .border_b_1()
+            .border_r_1()
+            .border_color(rgb(filled_br_border))
+            .child(
+                div()
+                    .size_full()
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(rgb(filled_tl_border))
+                    .child(filled_grad),
+            );
+        if flex_shrink_zero_fill {
+            bar_fill = bar_fill.flex_shrink_0();
+        }
+        bar_row = bar_row.child(bar_fill);
     }
 
-    if filled_w < inner_w {
+    if has_unfilled {
         let unfilled_colors = haiku_vertical_gradient(
             &[(track_top, 0.0), (track_bot, 255.0)],
             inner_h,
@@ -183,7 +281,7 @@ pub fn renku_status_bar(
                     .border_r_1()
                     .border_b_1()
                     .border_color(rgb(track_br))
-                    .child(if filled_w >= 2.0 {
+                    .child(if has_fill {
                         div()
                             .size_full()
                             .border_l_1()
@@ -205,18 +303,17 @@ pub fn renku_status_bar(
         .h(px(bar_h))
         .border_t_1()
         .border_color(rgb(outer_tl));
-    if frac > 0.0 {
+    if show_left_border {
         outer = outer.border_l_1();
     }
     let mut inner_outer = div()
         .size_full()
         .border_b_1()
         .border_color(rgb(outer_br));
-    if frac < 1.0 {
+    if show_right_border {
         inner_outer = inner_outer.border_r_1();
     }
-    let bar = outer.child(inner_outer.child(bar_row));
-    container.child(bar)
+    outer.child(inner_outer.child(bar_row))
 }
 
 #[cfg(test)]
@@ -266,5 +363,18 @@ mod tests {
         }
         let bare = StatusBarState::new("", 100.0);
         let _ = renku_status_bar(&t, &bare, 200.0, None);
+    }
+
+    #[test]
+    fn status_bar_fill_flags_eliminate_stub_below_2px_and_preserve_track_until_full() {
+        assert_eq!(status_bar_fill_flags(0.0, 200.0), (false, true));
+        assert_eq!(status_bar_fill_flags(1.9, 200.0), (false, true));
+        assert_eq!(status_bar_fill_flags(2.0, 200.0), (true, true));
+        assert_eq!(status_bar_fill_flags(197.9, 200.0), (true, true));
+        assert_eq!(status_bar_fill_flags(198.0, 200.0), (true, false));
+        assert_eq!(sanitize_width_px(f32::NAN), 0.0);
+        assert_eq!(sanitize_width_px(-20.0), 0.0);
+        assert_eq!(sanitize_width_px(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_width_px(240.0), 240.0);
     }
 }

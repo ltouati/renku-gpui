@@ -5,12 +5,14 @@
 //! and seamless active tab) matching `HaikuControlLook::DrawTabFrame`,
 //! `DrawActiveTab`, and `DrawInactiveTab`.
 
+use crate::animation::{Curve, KeyframeTimeline, RenkuAnimateExt, ms};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
-    Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
-    Window, div, px, rgb,
+    Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Styled, Window, div, px, rgb,
 };
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabViewState {
@@ -308,6 +310,57 @@ where
         )
 }
 
+/// Builds the `(opacity, offset_x)` timeline used by [`renku_tab_view_animated`].
+pub(crate) fn tab_switch_timeline() -> KeyframeTimeline<(f32, f32)> {
+    KeyframeTimeline::new((1.0_f32, 0.0_f32))
+        .then((0.35, 8.0), Duration::ZERO, Curve::Linear)
+        .then((1.0, 0.0), ms(150), Curve::EaseOutCubic)
+}
+
+/// Animated variant of [`renku_tab_view`] that smoothly fades and glides
+/// incoming tab content whenever `state.selected` changes, while staying
+/// completely static (and unclipped for popups/tooltips) on initial mount
+/// and at rest.
+pub fn renku_tab_view_animated<F, C>(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    state: &TabViewState,
+    on_select: F,
+    content: C,
+) -> Div
+where
+    F: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+    C: IntoElement,
+{
+    let timeline = tab_switch_timeline();
+    let content = content.into_any_element();
+    let animated_body = div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .with_keyframes(id, state.selected, timeline, move |container, (alpha, dx)| {
+            if dx.abs() < 0.01 && (alpha - 1.0).abs() < 0.001 {
+                container.child(content)
+            } else {
+                container.overflow_hidden().child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .relative()
+                        .left(px(dx))
+                        .opacity(alpha.clamp(0.0, 1.0))
+                        .child(content),
+                )
+            }
+        });
+    renku_tab_view(theme, state, on_select, animated_body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +409,25 @@ mod tests {
         let _ = renku_tab_view(&t, &single, |_, _, _, _| {}, div());
         let empty = TabViewState::new(vec![]);
         let _ = renku_tab_bar(&t, &empty, |_, _, _, _| {});
+    }
+
+    #[test]
+    fn tab_switch_timeline_rests_at_identity_and_glides_cleanly_on_switch() {
+        let tl = tab_switch_timeline();
+        assert_eq!(tl.start_value(), (1.0, 0.0));
+        assert_eq!(tl.end_value(), (1.0, 0.0));
+        assert_eq!(tl.total_duration(), ms(150));
+
+        let (a0, dx0) = tl.sample(Duration::ZERO);
+        assert!((a0 - 0.35).abs() < 1e-4, "expected 0.35 at t=0, got {a0}");
+        assert!((dx0 - 8.0).abs() < 1e-4, "expected 8.0 at t=0, got {dx0}");
+
+        let (a_mid, dx_mid) = tl.sample(ms(75));
+        assert!(a_mid > 0.35 && a_mid < 1.0);
+        assert!(dx_mid > 0.0 && dx_mid < 8.0);
+
+        let (a_end, dx_end) = tl.sample(ms(150));
+        assert!((a_end - 1.0).abs() < 1e-4);
+        assert!(dx_end.abs() < 1e-4);
     }
 }

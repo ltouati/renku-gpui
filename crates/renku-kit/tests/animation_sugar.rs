@@ -399,3 +399,69 @@ fn adversarial_nan_infinite_and_deep_transition_inputs_never_panic_or_loop() {
     }
     let _ = deep.apply(div(), f32::NAN, true);
 }
+
+#[test]
+fn animated_kit_widget_wrappers_handle_edge_cases_and_invariants() {
+    use renku_kit::{
+        AlertState, AlertType, HaikuTheme, MenuFieldState, MenuItem, StatusBarState, TabViewState,
+        renku_alert_modal_animated, renku_popup_menu_animated, renku_popup_menu_items_animated,
+        renku_status_bar_animated, renku_tab_view_animated,
+    };
+
+    let theme = HaikuTheme::default();
+
+    // Status bar: 0%, sub-2px (<2px threshold), mid, 100%, and adversarial widths.
+    for val in [0.0_f32, 0.5, 42.0, 100.0] {
+        let mut status = StatusBarState::new("Downloading...", 100.0);
+        status.set_value(val);
+        for w in [240.0_f32, 0.0, -10.0, f32::NAN, f32::INFINITY] {
+            let _ = renku_status_bar_animated("sb-anim", &theme, &status, w, None);
+        }
+    }
+
+    // Alert modal: renders across all alert types including empty buttons.
+    let empty_alert = AlertState::new(AlertType::Empty, "", "Bare notice", vec![]);
+    let _ = renku_alert_modal_animated("al-empty", &theme, &empty_alert, |_, _, _, _| {});
+    for kind in [
+        AlertType::Empty,
+        AlertType::Info,
+        AlertType::Warning,
+        AlertType::Stop,
+    ] {
+        let alert = AlertState::new(
+            kind,
+            "Update Ready",
+            "Install the new release?",
+            vec!["Cancel".into(), "Install".into()],
+        );
+        let _ = renku_alert_modal_animated("al-anim", &theme, &alert, |_, _, _, _| {});
+    }
+
+    // Popup menu (state-backed & slice-backed) including adversarial widths
+    // and confirming the outer wrapper never clips top borders/corners.
+    let items = vec![
+        MenuItem::action("One"),
+        MenuItem::Separator,
+        MenuItem::disabled("Two"),
+    ];
+    let menu = MenuFieldState::new(items.clone());
+    for w in [180.0_f32, 0.0, -5.0, f32::NAN, f32::INFINITY] {
+        let mut pm = renku_popup_menu_animated("pm-anim", &theme, &menu, w, |_, _, _, _| {});
+        assert!(pm.style().overflow.y.is_none());
+        let mut pmi = renku_popup_menu_items_animated(
+            "pmi-anim",
+            &theme,
+            &items,
+            Some(0),
+            w,
+            |_, _, _, _| {},
+        );
+        assert!(pmi.style().overflow.y.is_none());
+    }
+
+    // Tab view: initial mount and switched tab index both build cleanly.
+    let mut tabs = TabViewState::new(vec!["General".into(), "Advanced".into()]);
+    let _ = renku_tab_view_animated("tv-anim", &theme, &tabs, |_, _, _, _| {}, div());
+    tabs.select(1);
+    let _ = renku_tab_view_animated("tv-anim", &theme, &tabs, |_, _, _, _| {}, div());
+}

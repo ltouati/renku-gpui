@@ -5,12 +5,13 @@
 //! `HaikuControlLook::DrawMenuFieldBackground`, `DrawMenuBackground`, and
 //! `DrawMenuItemBackground`.
 
+use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
 use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, tint_color};
 use gpui::{
-    Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
-    rgb,
+    Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
+    div, px, rgb,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,6 +400,53 @@ where
         );
     list = list.flex().flex_col();
     list
+}
+
+/// Animated dropdown variant of [`renku_popup_menu`] with a crisp 120 ms
+/// top-edge glide and fade-in.
+pub fn renku_popup_menu_animated<FS>(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    state: &MenuFieldState,
+    width_px: f32,
+    on_select: FS,
+) -> Div
+where
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    renku_popup_menu_items_animated(
+        id,
+        theme,
+        &state.items,
+        Some(state.selected),
+        width_px,
+        on_select,
+    )
+}
+
+/// Animated dropdown variant of [`renku_popup_menu_items`].
+pub fn renku_popup_menu_items_animated<FS>(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    items: &[MenuItem],
+    selected: Option<usize>,
+    width_px: f32,
+    on_select: FS,
+) -> Div
+where
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let width_px = if width_px.is_finite() {
+        width_px.clamp(0.0, 100_000.0)
+    } else {
+        0.0
+    };
+    let menu = renku_popup_menu_items(theme, items, selected, width_px, on_select);
+    div().w(px(width_px)).child(menu.with_appear_transition(
+        id,
+        Transition::move_edge(Edge::Top, 6.0).combined(Transition::opacity()),
+        Motion::ease_out(ms(120)),
+    ))
 }
 
 #[cfg(test)]

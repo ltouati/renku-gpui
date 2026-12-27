@@ -4,11 +4,15 @@
 //! Authentic Haiku `BAlert` modal dialog with left icon stripe, bold title,
 //! body message, and up to 3 action buttons.
 
+use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::button::{ButtonStyle, renku_button};
 use crate::theme::{
     B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, HaikuTheme, load_system_icon, tint_color,
 };
-use gpui::{Div, MouseDownEvent, ParentElement, Styled, Window, div, img, px, rgb, rgba};
+use gpui::{
+    Div, ElementId, InteractiveElement, MouseDownEvent, ParentElement, Styled, Window, div, img, px,
+    rgb, rgba,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertType {
@@ -70,8 +74,23 @@ impl AlertState {
 
 /// Renders an authentic Haiku `BAlert` dialog card (with the classic left
 /// vertical tinted icon stripe, bold title, message, and bottom-right action row)
-/// centered inside a dimmed modal overlay.
+/// centered inside a full-window overlay.
 pub fn renku_alert_modal<F>(theme: &HaikuTheme, state: &AlertState, on_button: F) -> Div
+where
+    F: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let dialog = build_alert_dialog(theme, state, on_button);
+    div()
+        .absolute()
+        .inset_0()
+        .pt(px(80.0))
+        .flex()
+        .items_start()
+        .justify_center()
+        .child(dialog)
+}
+
+fn build_alert_dialog<F>(theme: &HaikuTheme, state: &AlertState, on_button: F) -> Div
 where
     F: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
@@ -161,7 +180,7 @@ where
         .child(btn_row);
 
     // Classic Haiku double-beveled modal window frame with subtle outer shadow
-    let dialog = div()
+    div()
         .pb(px(4.0))
         .pr(px(4.0))
         .bg(rgba(0x00000024))
@@ -193,16 +212,52 @@ where
                                 .child(right_col),
                         ),
                 ),
-        );
+        )
+}
 
+/// Animated macOS-sheet variant of [`renku_alert_modal`]: blocks pointer
+/// events behind the modal via `.occlude()`, fades in a subtle backdrop scrim
+/// over 160 ms, and slides only the dialog card down with `Motion::snappy()`.
+pub fn renku_alert_modal_animated<F>(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    state: &AlertState,
+    on_button: F,
+) -> Div
+where
+    F: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let base_id: ElementId = id.into();
+    let dialog = build_alert_dialog(theme, state, on_button);
     div()
         .absolute()
         .inset_0()
-        .pt(px(80.0))
-        .flex()
-        .items_start()
-        .justify_center()
-        .child(dialog)
+        .occlude()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0000001c))
+                .with_appear_transition(
+                    (base_id.clone(), "scrim"),
+                    Transition::opacity(),
+                    Motion::ease_out(ms(160)),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(80.0))
+                .flex()
+                .items_start()
+                .justify_center()
+                .child(dialog.with_appear_transition(
+                    (base_id, "card"),
+                    Transition::move_edge(Edge::Top, 16.0).combined(Transition::opacity()),
+                    Motion::snappy(),
+                )),
+        )
 }
 
 #[cfg(test)]
