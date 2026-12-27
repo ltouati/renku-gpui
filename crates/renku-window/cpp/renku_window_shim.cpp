@@ -51,13 +51,38 @@ public:
 	{
 	}
 
+	void DispatchMessage(BMessage* message, BHandler* handler) override
+	{
+		if (message != nullptr && message->what == B_QUIT_REQUESTED
+			&& handler == this
+			&& !sAppQuitting.load(std::memory_order_acquire)) {
+			// Signal the Rust GPUI event loop to tear down ALL windows and GPU
+			// resources cleanly before `delete app;` runs in renku_app_shutdown().
+			// Intercepting B_QUIT_REQUESTED here (instead of returning false from
+			// QuitRequested()) prevents BLooper::_QuitRequested() from replying
+			// `result = false` to registrar's ShutdownProcess (`_shutdown_ = true`)
+			// or `hey <App> quit`, which otherwise aborts `shutdown` / `shutdown -r`
+			// with B_SHUTDOWN_CANCELLED.
+			sAppQuitRequested.store(true, std::memory_order_release);
+			bool shutdown = false;
+			if (message->IsSourceWaiting()
+				|| (message->FindBool("_shutdown_", &shutdown) == B_OK && shutdown)) {
+				BMessage replyMsg(B_REPLY);
+				replyMsg.AddBool("result", true);
+				replyMsg.AddInt32("thread", Thread());
+				message->SendReply(&replyMsg);
+			}
+			return;
+		}
+		BApplication::DispatchMessage(message, handler);
+	}
+
 	bool QuitRequested() override
 	{
 		if (sAppQuitting.load(std::memory_order_acquire))
 			return true;
-		// Signal the Rust GPUI event loop to tear down ALL windows cleanly
-		// (avoiding Haiku's default _QuitAllWindows stopping at Window 0 when
-		// RenkuHostWindow::QuitRequested defers destruction to Rust).
+		// Fallback for direct in-process QuitRequested() calls: defer teardown
+		// to the Rust GPUI event loop.
 		sAppQuitRequested.store(true, std::memory_order_release);
 		return false;
 	}
