@@ -883,7 +883,7 @@ renku_app_init(const char* signature)
 int32_t
 renku_app_quit_requested(void)
 {
-	return sAppQuitRequested.load(std::memory_order_acquire) ? 1 : 0;
+	return sAppQuitRequested.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
 }
 
 void
@@ -923,7 +923,8 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 {
 	if (sApp.load(std::memory_order_acquire) == nullptr
 		|| width == 0 || height == 0 || width > kMaxSurfaceDim
-		|| height > kMaxSurfaceDim) {
+		|| height > kMaxSurfaceDim
+		|| (has_pos && (!std::isfinite(pos_x) || !std::isfinite(pos_y)))) {
 		return nullptr;
 	}
 

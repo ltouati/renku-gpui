@@ -8,9 +8,9 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::simd::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use renku_window::{MAX_ICON_SIZE, validated_icon_buf_len};
 
@@ -570,12 +570,17 @@ impl HaikuTheme {
 
 const MAX_ICON_CACHE_ENTRIES: usize = 512;
 const MAX_SYSTEM_ICON_CACHE_ENTRIES: usize = 128;
+const MAX_PENDING_EVICTED_ICONS: usize = MAX_ICON_CACHE_ENTRIES * 2;
 
-type IconCacheMap = HashMap<(String, u32), Option<Arc<RenderImage>>>;
+type PathIconCacheMap = HashMap<(PathBuf, u32), Option<Arc<RenderImage>>>;
+type SystemIconCacheMap = HashMap<(String, u32), Option<Arc<RenderImage>>>;
 
-/// Caches rasterized native Haiku HVIF icons (`Arc<RenderImage>`) by `(path, size)`.
+/// Caches rasterized native Haiku HVIF icons (`Arc<RenderImage>`) by `(PathBuf, size)`.
+/// Preserves raw OS bytes in the key (no lossy UTF-8 collisions) and queues
+/// evicted handles for callers to release via `window.drop_image(...)`.
 pub struct IconCache {
-    cache: IconCacheMap,
+    cache: PathIconCacheMap,
+    evicted: Vec<Arc<RenderImage>>,
 }
 
 impl Default for IconCache {
@@ -588,6 +593,7 @@ impl IconCache {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            evicted: Vec::new(),
         }
     }
 
@@ -599,14 +605,23 @@ impl IconCache {
         self.cache.is_empty()
     }
 
+    pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
+
     pub fn get_or_load(&mut self, path: &Path, size: u32) -> Option<Arc<RenderImage>> {
-        let key = (path.display().to_string(), size);
+        let key = (path.to_path_buf(), size);
         if let Some(entry) = self.cache.get(&key) {
             return entry.clone();
         }
         let loaded = load_native_icon(path, size);
         if self.cache.len() >= MAX_ICON_CACHE_ENTRIES {
-            self.cache.clear();
+            let mut drained: Vec<Arc<RenderImage>> =
+                self.cache.drain().filter_map(|(_, v)| v).collect();
+            if self.evicted.len().saturating_add(drained.len()) > MAX_PENDING_EVICTED_ICONS {
+                self.evicted.clear();
+            }
+            self.evicted.append(&mut drained);
         }
         self.cache.insert(key, loaded.clone());
         loaded
@@ -617,7 +632,7 @@ impl IconCache {
 /// (prefer over the process-global `load_system_icon` helper).
 #[derive(Default)]
 pub struct SystemIconCache {
-    cache: IconCacheMap,
+    cache: SystemIconCacheMap,
     evicted: Vec<Arc<RenderImage>>,
 }
 
@@ -626,6 +641,14 @@ impl gpui::Global for SystemIconCache {}
 impl SystemIconCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
     }
 
     pub fn get(&mut self, name: &str, size: u32) -> Option<Arc<RenderImage>> {
@@ -647,25 +670,48 @@ impl SystemIconCache {
     }
 }
 
+#[derive(Default)]
+struct GlobalSystemIconCache {
+    entries: SystemIconCacheMap,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+fn system_icon_cache() -> &'static Mutex<GlobalSystemIconCache> {
+    static CACHE: OnceLock<Mutex<GlobalSystemIconCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GlobalSystemIconCache::default()))
+}
+
+/// Drains evicted handles from `load_system_icon` so windows can release their
+/// GPU atlas tiles via `window.drop_image(...)` (`renku_kit::flush_evicted_kit_images`).
+pub fn drain_evicted_system_icons() -> Vec<Arc<RenderImage>> {
+    let mut guard = system_icon_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut guard.evicted)
+}
+
 /// Load and cache a native Haiku system HVIF icon by name (e.g. `"dialog-warning"`,
 /// `"dialog-information"`, `"dialog-idea"`, `"dialog-error"`) via `BIconUtils::GetSystemIcon`.
 pub fn load_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<IconCacheMap>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = system_icon_cache();
     let key = (name.to_string(), size);
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
+        if let Some(entry) = guard.entries.get(&key) {
             return entry.clone();
         }
     }
     let loaded = load_native_system_icon(name, size);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_SYSTEM_ICON_CACHE_ENTRIES {
-        guard.clear();
+    if guard.entries.len() >= MAX_SYSTEM_ICON_CACHE_ENTRIES {
+        let mut drained: Vec<Arc<RenderImage>> =
+            guard.entries.drain().filter_map(|(_, v)| v).collect();
+        if guard.evicted.len().saturating_add(drained.len()) > MAX_PENDING_EVICTED_ICONS {
+            guard.evicted.clear();
+        }
+        guard.evicted.append(&mut drained);
     }
-    guard.insert(key, loaded.clone());
+    guard.entries.insert(key, loaded.clone());
     loaded
 }
 
@@ -737,6 +783,16 @@ mod tests {
             let _ = cache.get_or_load(&p, 32);
         }
         assert!(cache.len() <= MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.take_evicted().is_empty());
+
+        let mut sys = SystemIconCache::new();
+        assert!(sys.is_empty());
+        for i in 0..(MAX_SYSTEM_ICON_CACHE_ENTRIES + 8) {
+            let _ = sys.get(&format!("nonexistent-icon-{i}"), 32);
+        }
+        assert!(sys.len() <= MAX_SYSTEM_ICON_CACHE_ENTRIES);
+        assert!(sys.take_evicted().is_empty());
+        assert!(drain_evicted_system_icons().is_empty());
     }
 
     #[test]

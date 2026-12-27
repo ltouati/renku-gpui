@@ -17,39 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-#[cfg(target_os = "haiku")]
-const OS_O_NOFOLLOW: i32 = 0x0008_0000;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-))]
-const OS_O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm")
-))]
-const OS_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const OS_O_NOFOLLOW: i32 = 0x0100;
-
-#[cfg(target_os = "haiku")]
-const OS_O_NONBLOCK: i32 = 0x0080;
-#[cfg(target_os = "linux")]
-const OS_O_NONBLOCK: i32 = 0o4000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const OS_O_NONBLOCK: i32 = 0x0004;
+#[cfg(unix)]
+const OS_O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
+#[cfg(unix)]
+const OS_O_NONBLOCK: i32 = libc::O_NONBLOCK;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -74,10 +45,17 @@ pub fn safe_locale_code(raw: &str) -> String {
 /// Returns `$HOME` if set to a non-empty normalized absolute path free of `..`
 /// traversal segments, otherwise `fallback`.
 pub fn user_home_dir(fallback: &str) -> PathBuf {
-    if let Ok(raw) = std::env::var("HOME") {
+    if let Some(raw) = std::env::var_os("HOME") {
         let p = PathBuf::from(&raw);
         let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir));
-        if !raw.is_empty() && !raw.contains('\0') && p.is_absolute() && !has_parent_dir {
+        #[cfg(unix)]
+        let has_nul = {
+            use std::os::unix::ffi::OsStrExt;
+            raw.as_bytes().contains(&0)
+        };
+        #[cfg(not(unix))]
+        let has_nul = false;
+        if !raw.is_empty() && !has_nul && p.is_absolute() && !has_parent_dir {
             return p;
         }
     }
@@ -120,7 +98,8 @@ pub fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<S
 }
 
 /// Creates `dir` and missing parents with private mode `0700` on Unix, rejecting
-/// symlinked target directories and tightening overly permissive existing modes.
+/// symlinked target directories and failing closed if overly permissive existing
+/// modes cannot be tightened to `0700`.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     if let Ok(md) = fs::symlink_metadata(dir) {
         if md.file_type().is_symlink() || !md.is_dir() {
@@ -131,7 +110,15 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
         }
         #[cfg(unix)]
         if (md.mode() & 0o077) != 0 {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            let recheck = fs::symlink_metadata(dir)?;
+            if recheck.file_type().is_symlink() || !recheck.is_dir() || (recheck.mode() & 0o077) != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory permissions could not be tightened to 0700",
+                ));
+            }
         }
         return Ok(());
     }
@@ -218,7 +205,11 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("rename temp file failed: {e}"));
     }
-    if let Ok(dir_fd) = File::open(parent) {
+    let mut dir_opts = OpenOptions::new();
+    dir_opts.read(true);
+    #[cfg(unix)]
+    dir_opts.custom_flags(OS_O_NOFOLLOW);
+    if let Ok(dir_fd) = dir_opts.open(parent) {
         let _ = dir_fd.sync_all();
     }
     Ok(())

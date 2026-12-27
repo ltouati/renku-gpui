@@ -1081,6 +1081,7 @@ dependencies = [
  "fontdue",
  "futures",
  "gpui",
+ "libc",
  "parking_lot 0.13.0",
  "raw-window-handle",
  "renku-window",
@@ -2511,6 +2512,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "image",
+ "libc",
  "renku-window",
  "smallvec",
 ]

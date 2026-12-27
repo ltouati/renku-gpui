@@ -356,6 +356,22 @@ pub struct GpuSprite {
     pub(crate) color_rgba: [f32; 4],
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Viewport>() == 32);
+    assert!(std::mem::align_of::<Viewport>() == 4);
+    assert!(std::mem::offset_of!(Viewport, atlas_size) == 8);
+    assert!(std::mem::offset_of!(Viewport, gamma_dark) == 16);
+    assert!(std::mem::offset_of!(Viewport, gamma_light) == 20);
+    assert!(std::mem::size_of::<GpuQuad>() == 96);
+    assert!(std::mem::align_of::<GpuQuad>() == 4);
+    assert!(std::mem::offset_of!(GpuQuad, bg_rgba) == 32);
+    assert!(std::mem::offset_of!(GpuQuad, borders) == 80);
+    assert!(std::mem::size_of::<GpuSprite>() == 64);
+    assert!(std::mem::align_of::<GpuSprite>() == 4);
+    assert!(std::mem::offset_of!(GpuSprite, uv_bounds) == 32);
+    assert!(std::mem::offset_of!(GpuSprite, color_rgba) == 48);
+};
+
 struct QuadShaderData {
     viewport: Viewport,
     quads: gpu::BufferPiece,
@@ -640,9 +656,10 @@ pub(crate) struct SceneFrameScratch {
     pub(crate) poly_sprites: Vec<GpuSprite>,
     pub(crate) draw_batches: Vec<DrawBatch>,
     bg_cache: Vec<(gpui::Background, [f32; 4])>,
+    bg_cache_cursor: usize,
 }
 
-const BG_COLOR_CACHE_CAP: usize = 24;
+const BG_COLOR_CACHE_CAP: usize = 256;
 
 impl Default for SceneFrameScratch {
     fn default() -> Self {
@@ -664,6 +681,7 @@ impl SceneFrameScratch {
             poly_sprites: Vec::new(),
             draw_batches: Vec::new(),
             bg_cache: Vec::with_capacity(BG_COLOR_CACHE_CAP),
+            bg_cache_cursor: 0,
         }
     }
 
@@ -675,10 +693,12 @@ impl SceneFrameScratch {
             }
         }
         let rgba = solid_bg_extract::extract_rgba(bg);
-        if self.bg_cache.len() >= BG_COLOR_CACHE_CAP {
-            self.bg_cache.remove(0);
+        if self.bg_cache.len() < BG_COLOR_CACHE_CAP {
+            self.bg_cache.push((*bg, rgba));
+        } else {
+            self.bg_cache[self.bg_cache_cursor] = (*bg, rgba);
+            self.bg_cache_cursor = (self.bg_cache_cursor + 1) % BG_COLOR_CACHE_CAP;
         }
-        self.bg_cache.push((*bg, rgba));
         rgba
     }
 
@@ -2136,9 +2156,12 @@ impl Drop for RenkuBladeRenderer {
         if let Some(sp) = self.last_sync_point.take()
             && !self.context.wait_for(&sp, 5000)
         {
-            // GPU submission is still live; do not destroy in-flight Vulkan
-            // resources under the driver (process exit reclaims cleanly).
+            // GPU submission is still live; skip destroying in-flight Vulkan
+            // child resources and keep `self.context` alive so `Context::drop`
+            // does not hang in `vkQueueWaitIdle` or call `vkDestroyDevice` over
+            // leaked child objects (process exit reclaims cleanly).
             eprintln!("  [gpui-renku] error: GPU still busy on Drop; skipping resource destroy to avoid UAF");
+            std::mem::forget(Arc::clone(&self.context));
             return;
         }
         self.destroy_scanout_slots();

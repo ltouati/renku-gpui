@@ -548,14 +548,30 @@ impl AaImageCache {
     }
 }
 
-fn aa_cache() -> &'static Mutex<HashMap<u64, Arc<RenderImage>>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_PENDING_EVICTED_AA_IMAGES: usize = MAX_AA_CACHE_ENTRIES * 2;
+
+#[derive(Default)]
+struct GlobalAaCache {
+    entries: HashMap<u64, Arc<RenderImage>>,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+fn aa_cache() -> &'static Mutex<GlobalAaCache> {
+    static CACHE: OnceLock<Mutex<GlobalAaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GlobalAaCache::default()))
+}
+
+/// Drains sprites evicted from the global AA cache so windows can release their
+/// GPU atlas tiles via `window.drop_image(...)` (`renku_kit::flush_evicted_kit_images`).
+pub fn drain_evicted_aa_images() -> Vec<Arc<RenderImage>> {
+    let mut guard = aa_cache().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut guard.evicted)
 }
 
 /// Bounded global cache for pure-Rust antialiased widget sprites keyed by
-/// deterministic parameters. Builds sprites outside the mutex lock and recovers
-/// cleanly if a previous builder panicked.
+/// deterministic parameters. Builds sprites outside the mutex lock, recovers
+/// cleanly if a previous builder panicked, and retains evicted handles until
+/// drained by `drain_evicted_aa_images()` / `flush_evicted_kit_images()`.
 pub fn cached_aa_image<F>(key: u64, build: F) -> Arc<RenderImage>
 where
     F: FnOnce() -> AaCanvas,
@@ -563,16 +579,20 @@ where
     let cache = aa_cache();
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(img) = guard.get(&key) {
+        if let Some(img) = guard.entries.get(&key) {
             return img.clone();
         }
     }
     let img = build().into_render_image();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_AA_CACHE_ENTRIES {
-        guard.clear();
+    if guard.entries.len() >= MAX_AA_CACHE_ENTRIES {
+        let mut drained: Vec<Arc<RenderImage>> = guard.entries.drain().map(|(_, v)| v).collect();
+        if guard.evicted.len().saturating_add(drained.len()) > MAX_PENDING_EVICTED_AA_IMAGES {
+            guard.evicted.clear();
+        }
+        guard.evicted.append(&mut drained);
     }
-    guard.entry(key).or_insert_with(|| img.clone()).clone()
+    guard.entries.entry(key).or_insert_with(|| img.clone()).clone()
 }
 
 #[cfg(test)]
@@ -631,15 +651,32 @@ mod tests {
             aa_cache_key(1, &(300u32, 0x112233u32)),
             aa_cache_key(1, &(300u32, 0x112234u32))
         );
+        let _ = drain_evicted_aa_images();
         for i in 0..(MAX_AA_CACHE_ENTRIES + 32) {
             let k = aa_cache_key(0x5445_5354, &(i as u64));
             let _ = cached_aa_image(k, || AaCanvas::new(2, 2, 0xffffff, 255));
         }
-        let len = aa_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let len = aa_cache().lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         assert!(
             len <= MAX_AA_CACHE_ENTRIES,
             "cache exceeded cap: {len} > {MAX_AA_CACHE_ENTRIES}"
         );
+        let evicted = drain_evicted_aa_images();
+        assert!(
+            !evicted.is_empty(),
+            "overflowing cached_aa_image must queue evicted handles for GPU atlas drop"
+        );
+        assert!(drain_evicted_aa_images().is_empty());
+
+        // Owned AaImageCache also tracks evictions cleanly
+        let mut owned = AaImageCache::new();
+        assert!(owned.is_empty());
+        for i in 0..(MAX_AA_CACHE_ENTRIES + 4) {
+            let _ = owned.get_or_build(i as u64, || AaCanvas::new(2, 2, 0xffffff, 255));
+        }
+        assert!(owned.len() <= MAX_AA_CACHE_ENTRIES);
+        assert_eq!(owned.take_evicted().len(), MAX_AA_CACHE_ENTRIES);
+        assert!(owned.take_evicted().is_empty());
     }
 
     #[test]

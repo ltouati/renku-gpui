@@ -117,6 +117,20 @@ impl TextInputState {
         self.last_activity = Instant::now();
     }
 
+    /// Overwrites the full allocated UTF-8 byte buffer with zeroes before
+    /// releasing it so sensitive inputs (e.g. Wi-Fi passphrases) do not linger
+    /// in heap memory or spare capacity after edits.
+    pub fn zeroize_clear(&mut self) {
+        let mut bytes = std::mem::take(&mut self.text).into_bytes();
+        let cap = bytes.capacity();
+        bytes.clear();
+        bytes.resize(cap, 0);
+        std::hint::black_box(bytes.as_slice());
+        drop(bytes);
+        self.cursor_chars = 0;
+        self.last_activity = Instant::now();
+    }
+
     pub fn delete_to_start(&mut self) -> bool {
         if self.cursor_chars == 0 {
             return false;
@@ -426,5 +440,11 @@ mod tests {
         assert!(s.insert_sanitized_single_line("line1\r\nline2\t#336698\x07"));
         assert_eq!(s.text(), "line1 line2 #336698");
         assert!(!s.insert_sanitized_single_line("\r\n\x00"));
+
+        let mut secret = TextInputState::new("super-secret-passphrase");
+        secret.backspace();
+        secret.zeroize_clear();
+        assert!(secret.is_empty());
+        assert_eq!(secret.cursor_char_index(), 0);
     }
 }

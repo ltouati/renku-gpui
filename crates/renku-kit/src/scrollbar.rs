@@ -150,6 +150,11 @@ impl ScrollBarState {
     }
 }
 
+#[inline]
+fn safe_page_step(visible_items: usize) -> isize {
+    visible_items.clamp(1, isize::MAX as usize) as isize
+}
+
 /// Render an authentic Haiku vertical `BScrollBar` matching `HaikuControlLook`.
 #[allow(clippy::too_many_arguments)]
 pub fn renku_vertical_scrollbar<FStep, FPage, FThumb>(
@@ -168,6 +173,11 @@ where
     let m = theme.metrics();
     let breadth = m.scrollbar_breadth;
     let arrow_count = if theme.double_arrows { 4.0 } else { 2.0 };
+    let total_height = if total_height.is_finite() {
+        total_height.max(0.0)
+    } else {
+        0.0
+    };
     let track_h = (total_height - arrow_count * breadth).max(m.min_knob_size);
     let (thumb_top, thumb_h, _travel) =
         state.thumb_geometry(track_h, theme.proportional_scrollbar, m.min_knob_size);
@@ -178,7 +188,7 @@ where
     let thumb_hi = tint_color(thumb_bg, B_LIGHTEN_2_TINT);
     let arrow_bg = tint_color(theme.control_bg, 0.90);
     let arrow_fg = theme.control_text;
-    let page = state.visible_items.max(1) as isize;
+    let page = safe_page_step(state.visible_items);
 
     let make_arrow = |dir: ArrowDirection, delta: isize, cb: FStep| {
         div()
@@ -278,6 +288,11 @@ where
     let m = theme.metrics();
     let breadth = m.scrollbar_breadth;
     let arrow_count = if theme.double_arrows { 4.0 } else { 2.0 };
+    let total_width = if total_width.is_finite() {
+        total_width.max(0.0)
+    } else {
+        0.0
+    };
     let track_w = (total_width - arrow_count * breadth).max(m.min_knob_size);
     let (thumb_left, thumb_w, _travel) =
         state.thumb_geometry(track_w, theme.proportional_scrollbar, m.min_knob_size);
@@ -288,7 +303,7 @@ where
     let thumb_hi = tint_color(thumb_bg, B_LIGHTEN_2_TINT);
     let arrow_bg = tint_color(theme.control_bg, 0.90);
     let arrow_fg = theme.control_text;
-    let page = state.visible_items.max(1) as isize;
+    let page = safe_page_step(state.visible_items);
 
     let make_arrow = |dir: ArrowDirection, delta: isize, cb: FStep| {
         div()
@@ -450,5 +465,15 @@ mod tests {
             let _ = renku_vertical_scrollbar(&t, &sb, 200.0, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
             let _ = renku_horizontal_scrollbar(&t, &sb, 200.0, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
         }
+        // Regression for GP-M6: huge visible_items never wraps negative or overflows `-page`
+        assert_eq!(safe_page_step(0), 1);
+        assert_eq!(safe_page_step(usize::MAX), isize::MAX);
+        assert_eq!(-safe_page_step(usize::MAX), -isize::MAX);
+        assert_eq!(safe_page_step((isize::MAX as usize) + 1), isize::MAX);
+        assert_eq!(-safe_page_step((isize::MAX as usize) + 1), -isize::MAX);
+        let huge = ScrollBarState::with_bounds(usize::MAX, usize::MAX);
+        let t = HaikuTheme::default();
+        let _ = renku_vertical_scrollbar(&t, &huge, f32::NAN, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
+        let _ = renku_horizontal_scrollbar(&t, &huge, f32::NAN, |_, _, _| {}, |_, _, _| {}, |_, _, _| {});
     }
 }

@@ -4,6 +4,8 @@
 use blade_graphics as gpu;
 use bytemuck::{Pod, Zeroable};
 use renku_window::{App, Event, Window, WindowFlags};
+use std::mem::ManuallyDrop;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const SHADER_WGSL: &str = r#"
@@ -74,6 +76,14 @@ struct Params {
     _pad: f32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Params>() == 16);
+    assert!(std::mem::align_of::<Params>() == 4);
+    assert!(std::mem::offset_of!(Params, resolution) == 0);
+    assert!(std::mem::offset_of!(Params, time) == 8);
+    assert!(std::mem::offset_of!(Params, _pad) == 12);
+};
+
 struct SceneData {
     params: Params,
 }
@@ -113,7 +123,7 @@ fn align_up(value: u32, align: u32) -> u32 {
 }
 
 struct BladeRenderer {
-    context: gpu::Context,
+    context: ManuallyDrop<gpu::Context>,
     pipeline: gpu::RenderPipeline,
     encoder: gpu::CommandEncoder,
     target: gpu::Texture,
@@ -183,7 +193,7 @@ impl BladeRenderer {
             Self::alloc_targets(&context, w, h);
 
         Ok(Self {
-            context,
+            context: ManuallyDrop::new(context),
             pipeline,
             encoder,
             target,
@@ -352,8 +362,12 @@ impl Drop for BladeRenderer {
         if let Some(sp) = self.last_sync_point.take()
             && !self.context.wait_for(&sp, 5000)
         {
-            // GPU submission is still in flight; skip destroying resources to avoid driver UAF.
-            eprintln!("  [renku-blade-window] error: GPU still busy on Drop; skipping destroy");
+            // GPU submission is still in flight; skip destroying both child
+            // resources and the parent `gpu::Context` to avoid driver UAF or
+            // `vkQueueWaitIdle` hang during teardown.
+            eprintln!(
+                "  [renku-blade-window] error: GPU still busy on Drop; skipping context destroy"
+            );
             return;
         }
         self.context.destroy_texture_view(self.target_view);
@@ -361,6 +375,12 @@ impl Drop for BladeRenderer {
         self.context.destroy_buffer(self.readback);
         self.context.destroy_command_encoder(&mut self.encoder);
         self.context.destroy_render_pipeline(&mut self.pipeline);
+        // SAFETY: All child GPU resources created from `self.context` have been
+        // destroyed above while the GPU is idle, and `self.context` is never
+        // accessed again after this point in `Drop`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.context);
+        }
     }
 }
 
@@ -379,11 +399,17 @@ fn parse_headless_frames() -> Option<u32> {
     None
 }
 
-fn main() {
+fn main() -> ExitCode {
     println!("RenkuOS Phase 0B.2 Blade WGSL GPU Render Demo");
     let width = 640u32;
     let height = 400u32;
-    let mut renderer = BladeRenderer::new(width, height).expect("renderer init failed");
+    let mut renderer = match BladeRenderer::new(width, height) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("  [FAIL] renderer init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if let Some(frames) = parse_headless_frames() {
         let start = Instant::now();
@@ -394,10 +420,18 @@ fn main() {
             let stride = renderer.bytes_per_row as usize;
             let Some(pixels) = renderer.render_frame(t) else {
                 eprintln!("  [FAIL] GPU frame wait timed out");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             };
+            if pixels.len() < 4 {
+                eprintln!("  [FAIL] readback buffer too small");
+                return ExitCode::FAILURE;
+            }
             last_corner.copy_from_slice(&pixels[0..4]);
             let mid = (height as usize / 2) * stride + (width as usize / 2) * 4;
+            if mid + 4 > pixels.len() {
+                eprintln!("  [FAIL] readback center offset out of range");
+                return ExitCode::FAILURE;
+            }
             last_center.copy_from_slice(&pixels[mid..mid + 4]);
         }
         let elapsed = start.elapsed();
@@ -411,26 +445,40 @@ fn main() {
             "  [PASS] Pixel check (BGRA): corner={:?} (expected steel blue ~[152,102,51,255]), center={:?}",
             last_corner, last_center
         );
-        assert!(last_corner[0] > 120 && last_corner[3] == 255, "corner pixel mismatch");
-        return;
+        if last_corner[0] <= 120 || last_corner[3] != 255 {
+            eprintln!("  [FAIL] corner pixel mismatch: {last_corner:?}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
 
-    let app = App::init("application/x-vnd.RenkuOS-BladeWindow").expect("BApplication init failed");
-    let mut win = Window::create(
+    let app = match App::init("application/x-vnd.RenkuOS-BladeWindow") {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("  [FAIL] BApplication init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut win = match Window::create(
         &app,
         "RenkuOS Blade/GPUI Demo",
         width,
         height,
         WindowFlags::TITLED,
-    )
-    .expect("BWindow create failed");
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("  [FAIL] BWindow create failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let start = Instant::now();
     loop {
         while let Some(ev) = win.poll_event() {
             match ev {
-                Event::Quit => return,
-                Event::KeyDown { utf8, .. } if utf8 == "\x1b" => return,
+                Event::Quit => return ExitCode::SUCCESS,
+                Event::KeyDown { utf8, .. } if utf8 == "\x1b" => return ExitCode::SUCCESS,
                 Event::Resized { width, height } => renderer.resize(width, height),
                 _ => {}
             }
@@ -441,11 +489,11 @@ fn main() {
         let stride = renderer.bytes_per_row;
         let Some(pixels) = renderer.render_frame(t) else {
             eprintln!("GPU frame wait timed out; exiting");
-            break;
+            return ExitCode::FAILURE;
         };
         if let Err(e) = win.present_bgra(pixels, w, h, stride) {
             eprintln!("present_bgra failed: {e}");
-            break;
+            return ExitCode::FAILURE;
         }
         std::thread::sleep(Duration::from_millis(16));
     }

@@ -41,34 +41,47 @@ fn physical_dim(logical: f32, scale: f32) -> u32 {
     }
 }
 
-fn headless_dump_ppm_path() -> Option<&'static str> {
-    static PATH: OnceLock<Option<String>> = OnceLock::new();
-    PATH.get_or_init(|| std::env::var("RENKU_HEADLESS_DUMP_PPM").ok())
-        .as_deref()
+fn headless_dump_ppm_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("RENKU_HEADLESS_DUMP_PPM")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_deref()
 }
 
-fn write_ppm_nofollow(path: &str, data: &[u8]) {
+fn write_ppm_nofollow(path: &std::path::Path, data: &[u8]) {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-        const O_NOFOLLOW: i32 = 0o100_000;
-        #[cfg(all(
-            target_os = "linux",
-            not(any(target_arch = "aarch64", target_arch = "arm"))
-        ))]
-        const O_NOFOLLOW: i32 = 0o400_000;
-        #[cfg(target_os = "haiku")]
-        const O_NOFOLLOW: i32 = 0x0000_0040;
-        #[cfg(not(any(target_os = "linux", target_os = "haiku")))]
-        const O_NOFOLLOW: i32 = 0;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    if let Ok(mut file) = opts.open(path) {
-        use std::io::Write;
-        let _ = file.write_all(data);
+    match opts.open(path) {
+        Ok(mut file) => {
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                eprintln!(
+                    "  [gpui-renku] warning: refusing headless PPM dump to non-regular file {}",
+                    path.display()
+                );
+                return;
+            }
+            use std::io::Write;
+            if let Err(err) = file.write_all(data) {
+                eprintln!(
+                    "  [gpui-renku] warning: failed writing headless PPM {}: {err}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "  [gpui-renku] warning: failed opening headless PPM {}: {err}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -1014,7 +1027,7 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        let mut pending_ppm_dump: Option<(&'static str, Vec<u8>)> = None;
+        let mut pending_ppm_dump: Option<(&'static std::path::Path, Vec<u8>)> = None;
         {
             let mut st = self.state.lock();
             if st.hidden {

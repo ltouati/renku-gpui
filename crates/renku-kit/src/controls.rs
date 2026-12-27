@@ -524,13 +524,20 @@ impl SliderState {
         }
     }
 
+    fn sanitized_limits(&self) -> (f32, f32) {
+        let lo = if self.min.is_finite() { self.min } else { 0.0 };
+        let hi = if self.max.is_finite() { self.max } else { lo };
+        if lo <= hi { (lo, hi) } else { (hi, lo) }
+    }
+
     /// Returns `value` normalized to `0.0..=1.0`.
     pub fn normalized(&self) -> f32 {
-        let span = self.max - self.min;
-        if !span.is_finite() || span <= 0.0 {
+        let (lo, hi) = self.sanitized_limits();
+        let span = hi - lo;
+        if !span.is_finite() || span <= 0.0 || !self.value.is_finite() {
             return 0.0;
         }
-        ((self.value - self.min) / span).clamp(0.0, 1.0)
+        ((self.value - lo) / span).clamp(0.0, 1.0)
     }
 
     /// Updates `value` from a normalized `0.0..=1.0` fraction.
@@ -538,14 +545,25 @@ impl SliderState {
         if !fraction.is_finite() {
             return self.value;
         }
+        let (lo, hi) = self.sanitized_limits();
+        self.min = lo;
+        self.max = hi;
         let frac = fraction.clamp(0.0, 1.0);
-        self.value = (self.min + (self.max - self.min) * frac).clamp(self.min, self.max);
+        let raw = lo + (hi - lo) * frac;
+        self.value = if raw.is_finite() {
+            raw.clamp(lo, hi)
+        } else {
+            hi
+        };
         self.value
     }
 
     pub fn set_value(&mut self, value: f32) {
         if value.is_finite() {
-            self.value = value.clamp(self.min, self.max);
+            let (lo, hi) = self.sanitized_limits();
+            self.min = lo;
+            self.max = hi;
+            self.value = value.clamp(lo, hi);
         }
     }
 
@@ -606,7 +624,22 @@ impl SliderState {
     /// Steps the slider value by `delta` (clamped to `[min, max]`).
     pub fn step_by(&mut self, delta: f32) -> f32 {
         if delta.is_finite() {
-            self.value = (self.value + delta).clamp(self.min, self.max);
+            let (lo, hi) = self.sanitized_limits();
+            self.min = lo;
+            self.max = hi;
+            let cur = if self.value.is_finite() {
+                self.value
+            } else {
+                lo
+            };
+            let next = cur + delta;
+            self.value = if next.is_finite() {
+                next.clamp(lo, hi)
+            } else if delta.is_sign_positive() {
+                hi
+            } else {
+                lo
+            };
         }
         self.value
     }
@@ -644,7 +677,16 @@ pub fn renku_slider_full(
     thumb_style: SliderThumbStyle,
     fill_color: Option<u32>,
 ) -> Div {
-    let frac = fraction.clamp(0.0, 1.0);
+    let frac = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let width_px = if width_px.is_finite() {
+        width_px.clamp(0.0, 4096.0)
+    } else {
+        0.0
+    };
     let thumb_w = 17.0;
     let thumb_h = 14.0;
     let thumb_x = ((width_px - thumb_w) * frac).floor().max(0.0);
@@ -960,7 +1002,11 @@ where
 {
     let is_dark = theme.is_dark();
     let frac = state.normalized();
-    let track_w = width_px.max(32.0);
+    let track_w = if width_px.is_finite() {
+        width_px.clamp(32.0, 4096.0)
+    } else {
+        32.0
+    };
     let thumb_d = 18.0;
     let thumb_x = ((track_w - thumb_d) * frac).clamp(0.0, track_w - thumb_d);
 
@@ -1130,8 +1176,8 @@ mod tests {
     #[test]
     fn slider_handles_extreme_fractions_widths_thumb_styles_and_fill_colors() {
         let t = HaikuTheme::default();
-        for frac in [-5.0, 0.0, 0.5, 1.0, 99.0] {
-            for width in [0.0, 6.0, 240.0] {
+        for frac in [f32::NAN, f32::NEG_INFINITY, -5.0, 0.0, 0.5, 1.0, 99.0, f32::INFINITY] {
+            for width in [f32::NAN, f32::NEG_INFINITY, -10.0, 0.0, 6.0, 240.0, f32::INFINITY] {
                 for style in [SliderThumbStyle::Block, SliderThumbStyle::Triangle] {
                     let _ = renku_slider_full(
                         &t,
@@ -1154,6 +1200,19 @@ mod tests {
         }
         let _ = renku_slider(&t, 0.42, 200.0);
         let _ = renku_slider_with_state(&t, 0.42, 200.0, ControlState::DISABLED);
+
+        // Mutated inverted/NaN public bounds on SliderState never panic in clamp
+        let mut s = SliderState::new(0.5);
+        s.min = 10.0;
+        s.max = 2.0;
+        s.set_value(5.0);
+        assert_eq!((s.min, s.max, s.value), (2.0, 10.0, 5.0));
+        s.min = f32::NAN;
+        s.max = f32::INFINITY;
+        assert_eq!(s.normalized(), 0.0);
+        let _ = s.step_by(1.0);
+        let _ = renku_smooth_slider(&t, &s, f32::NAN, 0x336698, ControlState::NORMAL, |_, _, _| {});
+        let _ = renku_smooth_slider(&t, &s, -25.0, 0x336698, ControlState::NORMAL, |_, _, _| {});
     }
 
     #[test]

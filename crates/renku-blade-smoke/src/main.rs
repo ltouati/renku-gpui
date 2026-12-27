@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 use blade_graphics as gpu;
+use std::process::ExitCode;
 
-fn main() {
+fn main() -> ExitCode {
     println!("RenkuOS Phase 0B.1 blade-graphics Headless Smoke Test");
 
     // SAFETY: `gpu::Context::init` dynamically probes the system Vulkan ICD
     // in headless mode (`presentation: false`, no external window handles).
-    let context = unsafe {
+    let context = match unsafe {
         gpu::Context::init(gpu::ContextDesc {
             presentation: false,
             validation: false,
@@ -17,8 +18,13 @@ fn main() {
             overlay: false,
             device_id: 0,
         })
-    }
-    .expect("blade-graphics Context::init failed");
+    } {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("  [FAIL] blade-graphics Context::init failed: {err:?}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let info = context.device_information();
     println!(
@@ -33,4 +39,5 @@ fn main() {
     });
     println!("  [PASS] allocated 256-byte shared GPU buffer");
     context.destroy_buffer(buffer);
+    ExitCode::SUCCESS
 }

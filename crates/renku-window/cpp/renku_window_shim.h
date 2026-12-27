@@ -5,6 +5,7 @@
 #ifndef RENKU_WINDOW_SHIM_H
 #define RENKU_WINDOW_SHIM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -89,8 +90,19 @@ typedef struct RenkuDesktopLayoutRaw {
 
 #ifdef __cplusplus
 static_assert(sizeof(RenkuEvent) == 40, "RenkuEvent ABI size mismatch");
+static_assert(alignof(RenkuEvent) == 4, "RenkuEvent ABI align mismatch");
+static_assert(offsetof(RenkuEvent, x) == 4, "RenkuEvent::x offset mismatch");
+static_assert(offsetof(RenkuEvent, width) == 12, "RenkuEvent::width offset mismatch");
+static_assert(offsetof(RenkuEvent, key_code) == 28, "RenkuEvent::key_code offset mismatch");
+static_assert(offsetof(RenkuEvent, utf8) == 32, "RenkuEvent::utf8 offset mismatch");
 static_assert(sizeof(RenkuKitThemeRaw) == 84, "RenkuKitThemeRaw ABI size mismatch");
+static_assert(alignof(RenkuKitThemeRaw) == 4, "RenkuKitThemeRaw ABI align mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, plain_font_size) == 60, "RenkuKitThemeRaw::plain_font_size offset mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, min_knob_size) == 80, "RenkuKitThemeRaw::min_knob_size offset mismatch");
 static_assert(sizeof(RenkuDesktopLayoutRaw) == 32, "RenkuDesktopLayoutRaw ABI size mismatch");
+static_assert(alignof(RenkuDesktopLayoutRaw) == 4, "RenkuDesktopLayoutRaw ABI align mismatch");
+static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_location) == 8, "RenkuDesktopLayoutRaw::deskbar_location offset mismatch");
+static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_expanded) == 28, "RenkuDesktopLayoutRaw::deskbar_expanded offset mismatch");
 #endif
 
 int32_t renku_app_init(const char* signature);

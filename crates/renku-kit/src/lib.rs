@@ -42,6 +42,7 @@ pub mod theme;
 
 pub use aa::{
     AaCanvas, AaImageCache, MAX_AA_CACHE_ENTRIES, MAX_AA_CANVAS_DIM, aa_cache_key, cached_aa_image,
+    drain_evicted_aa_images,
 };
 pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
@@ -95,9 +96,33 @@ pub use theme::{
     AccentPreset, AppearanceMode, AutoSchedule, B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT,
     B_DARKEN_4_TINT, B_DARKEN_MAX_TINT, B_LIGHTEN_1_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT,
     ControlLookMetrics, ControlState, HaikuTheme, IconCache, MAX_ICON_SIZE, SystemIconCache,
-    apply_system_appearance, relative_luminance, resolve_appearance_theme, tint_color,
-    validated_icon_buf_len, wcag_contrast_ratio,
+    apply_system_appearance, drain_evicted_system_icons, relative_luminance,
+    resolve_appearance_theme, tint_color, validated_icon_buf_len, wcag_contrast_ratio,
 };
+
+/// Flushes any evicted `renku-kit` AA sprites and system icons (from both the
+/// global caches and optional GPUI `Global` `AaImageCache` / `SystemIconCache`)
+/// through `window.drop_image(...)` so GPU atlas tiles are reclaimed promptly.
+pub fn flush_evicted_kit_images(window: &mut gpui::Window, cx: &mut gpui::App) {
+    for img in drain_evicted_aa_images() {
+        let _ = window.drop_image(img);
+    }
+    for img in drain_evicted_system_icons() {
+        let _ = window.drop_image(img);
+    }
+    if cx.has_global::<AaImageCache>() {
+        let evicted = cx.global_mut::<AaImageCache>().take_evicted();
+        for img in evicted {
+            let _ = window.drop_image(img);
+        }
+    }
+    if cx.has_global::<SystemIconCache>() {
+        let evicted = cx.global_mut::<SystemIconCache>().take_evicted();
+        for img in evicted {
+            let _ = window.drop_image(img);
+        }
+    }
+}
 
 #[cfg(test)]
 mod hardening_tests {

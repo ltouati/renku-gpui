@@ -337,9 +337,10 @@ impl RenkuAtlas {
     pub fn upload_polychrome_dirty_region<F: FnOnce(DirtyRect, &[u8])>(&self, upload: F) {
         let mut pages = self.poly.lock();
         if let Some(st) = pages.first_mut()
-            && let Some(rect) = st.dirty_rect.take()
+            && let Some(rect) = st.dirty_rect
         {
             upload(rect, &st.pixels);
+            st.dirty_rect = None;
         }
     }
 

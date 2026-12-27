@@ -6,7 +6,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -156,16 +156,38 @@ impl MainLoopInbox {
     }
 }
 
+struct BgQueueState {
+    queue: VecDeque<RunnableVariant>,
+    worker_ids: Vec<ThreadId>,
+    closed: bool,
+}
+
+struct BgQueue {
+    state: Mutex<BgQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    capacity: usize,
+}
+
 pub struct RenkuDispatcher {
     main_thread: ThreadId,
     main_channel: Arc<MainChannel>,
-    bg_tx: Mutex<Option<mpsc::SyncSender<RunnableVariant>>>,
+    bg_queue: Arc<BgQueue>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     next_timer_seq: AtomicU64,
 }
 
 impl RenkuDispatcher {
     pub fn with_inbox() -> (Arc<Self>, MainLoopInbox) {
+        // Bounded background worker pool so bursts never exhaust Haiku's OS thread cap.
+        let workers_count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        Self::with_inbox_config(MAX_BG_CHANNEL_CAP, workers_count)
+    }
+
+    fn with_inbox_config(bg_capacity: usize, workers_count: usize) -> (Arc<Self>, MainLoopInbox) {
         let main_channel = Arc::new(MainChannel {
             state: Mutex::new(MainChannelState {
                 queue: VecDeque::new(),
@@ -173,34 +195,61 @@ impl RenkuDispatcher {
             }),
             notify: Condvar::new(),
         });
-        let (bg_tx, bg_rx) = mpsc::sync_channel::<RunnableVariant>(MAX_BG_CHANNEL_CAP);
-        let bg_rx = Arc::new(Mutex::new(bg_rx));
+        let bg_queue = Arc::new(BgQueue {
+            state: Mutex::new(BgQueueState {
+                queue: VecDeque::new(),
+                worker_ids: Vec::with_capacity(workers_count),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            capacity: bg_capacity.max(1),
+        });
 
-        // Bounded background worker pool so bursts never exhaust Haiku's OS thread cap.
-        let workers_count = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
         let mut handles = Vec::with_capacity(workers_count);
         for idx in 0..workers_count {
-            let rx = Arc::clone(&bg_rx);
+            let q = Arc::clone(&bg_queue);
             match thread::Builder::new()
                 .name(format!("gpui-bg-{idx}"))
                 .spawn(move || {
+                    {
+                        let mut st = q.state.lock();
+                        let tid = thread::current().id();
+                        if !st.worker_ids.contains(&tid) {
+                            st.worker_ids.push(tid);
+                        }
+                    }
                     loop {
                         let task = {
-                            let guard = rx.lock();
-                            guard.recv()
+                            let mut st = q.state.lock();
+                            loop {
+                                if let Some(runnable) = st.queue.pop_front() {
+                                    q.not_full.notify_one();
+                                    break Some(runnable);
+                                }
+                                if st.closed {
+                                    break None;
+                                }
+                                q.not_empty.wait(&mut st);
+                            }
                         };
                         match task {
-                            Ok(runnable) => {
+                            Some(runnable) => {
                                 let _ = runnable.run();
                             }
-                            Err(_) => break,
+                            None => break,
                         }
                     }
                 }) {
-                Ok(h) => handles.push(h),
+                Ok(h) => {
+                    let mut st = bg_queue.state.lock();
+                    let tid = h.thread().id();
+                    if !st.worker_ids.contains(&tid) {
+                        st.worker_ids.push(tid);
+                    }
+                    drop(st);
+                    handles.push(h);
+                }
                 Err(err) => {
                     eprintln!("  [gpui-renku] warning: failed to spawn gpui-bg-{idx}: {err}");
                 }
@@ -210,7 +259,7 @@ impl RenkuDispatcher {
         let disp = Arc::new(Self {
             main_thread: thread::current().id(),
             main_channel: Arc::clone(&main_channel),
-            bg_tx: Mutex::new(Some(bg_tx)),
+            bg_queue,
             workers: Mutex::new(handles),
             next_timer_seq: AtomicU64::new(0),
         });
@@ -225,7 +274,14 @@ impl RenkuDispatcher {
     /// Signals background worker threads to exit and joins them cleanly before
     /// `MainLoopInbox` and native `BApplication` tear down.
     pub fn shutdown(&self) {
-        let _ = self.bg_tx.lock().take();
+        let dropped_tasks = {
+            let mut st = self.bg_queue.state.lock();
+            st.closed = true;
+            std::mem::take(&mut st.queue)
+        };
+        drop(dropped_tasks);
+        self.bg_queue.not_empty.notify_all();
+        self.bg_queue.not_full.notify_all();
         let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock());
         for handle in handles {
             if handle.thread().id() != thread::current().id() {
@@ -275,12 +331,26 @@ impl PlatformDispatcher for RenkuDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
-        let sender = self.bg_tx.lock().clone();
-        if let Some(tx) = sender
-            && let Err(mpsc::TrySendError::Full(r)) = tx.try_send(runnable)
-        {
-            // Backpressure without holding `self.bg_tx` mutex while blocking.
-            let _ = tx.send(r);
+        let cur = thread::current().id();
+        let mut st = self.bg_queue.state.lock();
+        loop {
+            if st.closed {
+                return;
+            }
+            if st.queue.len() < self.bg_queue.capacity {
+                st.queue.push_back(runnable);
+                self.bg_queue.not_empty.notify_one();
+                return;
+            }
+            // Caller-runs backpressure when a worker thread (or zero-worker
+            // pool) hits capacity so the worker pool can never self-deadlock
+            // waiting for itself to drain the bounded queue.
+            if st.worker_ids.is_empty() || st.worker_ids.contains(&cur) {
+                drop(st);
+                let _ = runnable.run();
+                return;
+            }
+            self.bg_queue.not_full.wait(&mut st);
         }
     }
 
@@ -499,5 +569,49 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("worker pool remained healthy after post-shutdown wake");
         thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn worker_saturation_uses_caller_runs_without_deadlock_and_shutdown_unblocks_waiters() {
+        use gpui::BackgroundExecutor;
+        use std::sync::atomic::AtomicUsize;
+
+        // Tiny queue (cap=2) and 2 workers: workers fan out 16 nested child
+        // tasks synchronously, which previously self-deadlocked on sync_channel::send.
+        let (disp, _inbox) = RenkuDispatcher::with_inbox_config(2, 2);
+        let bg = BackgroundExecutor::new(disp.clone());
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut parents = Vec::new();
+        for _ in 0..4 {
+            let bg_inner = bg.clone();
+            let completed_inner = Arc::clone(&completed);
+            parents.push(bg.spawn(async move {
+                let mut children = Vec::new();
+                for _ in 0..8 {
+                    let c = Arc::clone(&completed_inner);
+                    children.push(bg_inner.spawn(async move {
+                        c.fetch_add(1, Ordering::AcqRel);
+                    }));
+                }
+                for child in children {
+                    child.await;
+                }
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while completed.load(Ordering::Acquire) < 32 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            32,
+            "nested worker fan-out must complete without saturating deadlock"
+        );
+        drop(parents);
+        drop(bg);
+        disp.shutdown();
+        assert!(disp.workers.lock().is_empty());
     }
 }

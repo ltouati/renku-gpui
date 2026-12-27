@@ -58,20 +58,59 @@ impl SpinnerState {
         }
     }
 
+    fn sanitized_limits(&self) -> (f64, f64) {
+        let lo = if self.min.is_finite() { self.min } else { 0.0 };
+        let hi = if self.max.is_finite() { self.max } else { lo };
+        if lo <= hi { (lo, hi) } else { (hi, lo) }
+    }
+
     pub fn increment(&mut self) {
-        self.value = (self.value + self.step).clamp(self.min, self.max);
+        let (lo, hi) = self.sanitized_limits();
+        self.min = lo;
+        self.max = hi;
+        let step = if self.step.is_finite() {
+            self.step.abs()
+        } else {
+            1.0
+        };
+        let cur = if self.value.is_finite() { self.value } else { lo };
+        let next = cur + step;
+        self.value = if next.is_finite() {
+            next.clamp(lo, hi)
+        } else {
+            hi
+        };
     }
 
     pub fn decrement(&mut self) {
-        self.value = (self.value - self.step).clamp(self.min, self.max);
+        let (lo, hi) = self.sanitized_limits();
+        self.min = lo;
+        self.max = hi;
+        let step = if self.step.is_finite() {
+            self.step.abs()
+        } else {
+            1.0
+        };
+        let cur = if self.value.is_finite() { self.value } else { lo };
+        let next = cur - step;
+        self.value = if next.is_finite() {
+            next.clamp(lo, hi)
+        } else {
+            lo
+        };
     }
 
     pub fn formatted(&self) -> String {
         let prec = self.precision.min(MAX_SPINNER_PRECISION);
-        if prec == 0 {
-            format!("{}", self.value.round() as i64)
+        let val = if self.value.is_finite() {
+            self.value
         } else {
-            format!("{:.*}", prec, self.value)
+            0.0
+        };
+        if prec == 0 {
+            format!("{}", val.round() as i64)
+        } else {
+            format!("{:.*}", prec, val)
         }
     }
 }
@@ -92,6 +131,11 @@ where
     FDec: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let m = theme.metrics();
+    let width_px = if width_px.is_finite() {
+        width_px.clamp(36.0, 4096.0)
+    } else {
+        36.0
+    };
     let h = (m.plain_font + 14.0).ceil();
     let inner_colors = if !ctrl_state.enabled {
         FrameColors::uniform(0xb7b7b7)
@@ -208,6 +252,13 @@ mod tests {
         int_s.decrement();
         assert_eq!(int_s.formatted(), "0");
 
+        // Directly mutated inverted public min/max bounds never panic in increment/decrement
+        int_s.min = 10.0;
+        int_s.max = 2.0;
+        int_s.increment();
+        assert_eq!((int_s.min, int_s.max), (2.0, 10.0));
+        assert!(int_s.value >= 2.0 && int_s.value <= 10.0);
+
         let t = HaikuTheme::default();
         for state in [
             ControlState::NORMAL,
@@ -216,5 +267,6 @@ mod tests {
         ] {
             let _ = renku_spinner(&t, &int_s, 110.0, state, |_, _, _| {}, |_, _, _| {});
         }
+        let _ = renku_spinner(&t, &int_s, f32::NAN, ControlState::NORMAL, |_, _, _| {}, |_, _, _| {});
     }
 }

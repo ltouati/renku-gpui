@@ -42,16 +42,34 @@ impl ChannelSliderState {
         self.set_channel_value(idx, value);
     }
 
+    fn sanitized_limits(&self) -> (f32, f32) {
+        let lo = if self.min_limit.is_finite() {
+            self.min_limit
+        } else {
+            0.0
+        };
+        let hi = if self.max_limit.is_finite() {
+            self.max_limit
+        } else {
+            lo
+        };
+        if lo <= hi { (lo, hi) } else { (hi, lo) }
+    }
+
     /// Returns channel value normalized to `0.0..=1.0` relative to `[min_limit, max_limit]`.
     pub fn normalized_value(&self, idx: usize) -> f32 {
         let Some(val) = self.channels.get(idx).copied() else {
             return 0.0;
         };
-        let span = self.max_limit - self.min_limit;
+        if !val.is_finite() {
+            return 0.0;
+        }
+        let (lo, hi) = self.sanitized_limits();
+        let span = hi - lo;
         if span <= 0.0 || !span.is_finite() {
             return 0.0;
         }
-        ((val - self.min_limit) / span).clamp(0.0, 1.0)
+        ((val - lo) / span).clamp(0.0, 1.0)
     }
 }
 
@@ -65,10 +83,13 @@ impl ChannelControl for ChannelSliderState {
     }
 
     fn set_channel_value(&mut self, channel: usize, value: f32) {
+        let (lo, hi) = self.sanitized_limits();
+        self.min_limit = lo;
+        self.max_limit = hi;
         if let Some(slot) = self.channels.get_mut(channel)
             && value.is_finite()
         {
-            *slot = value.clamp(self.min_limit, self.max_limit);
+            *slot = value.clamp(lo, hi);
         }
     }
 
@@ -100,6 +121,11 @@ pub fn renku_channel_slider(
     length_px: f32,
     ctrl_state: ControlState,
 ) -> Div {
+    let length_px = if length_px.is_finite() {
+        length_px.clamp(16.0, 4096.0)
+    } else {
+        16.0
+    };
     let groove_border = if ctrl_state.enabled { 0x6e6e6e } else { 0xa4a4a4 };
     let groove_bg = if ctrl_state.enabled { 0xb6b6b6 } else { 0xd0d0d0 };
     let fill_col = if ctrl_state.enabled {
@@ -222,11 +248,18 @@ mod tests {
         assert_eq!(cs.channel_value(0), Some(20.0));
         assert_eq!(cs.normalized_value(0), 0.0);
 
+        // Directly mutated inverted public limits never panic in set_channel_value
+        cs.min_limit = 80.0;
+        cs.max_limit = 10.0;
+        cs.set_channel_value(0, 45.0);
+        assert_eq!(cs.limits(), (10.0, 80.0));
+        assert_eq!(cs.channel_value(0), Some(45.0));
+
         let t = HaikuTheme::default();
         for orientation in [Orientation::Horizontal, Orientation::Vertical] {
             cs.orientation = orientation;
             let _ = renku_channel_slider(&t, &cs, 120.0, ControlState::NORMAL);
-            let _ = renku_channel_slider(&t, &cs, 120.0, ControlState::DISABLED);
+            let _ = renku_channel_slider(&t, &cs, f32::NAN, ControlState::DISABLED);
         }
     }
 }

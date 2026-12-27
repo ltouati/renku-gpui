@@ -758,6 +758,7 @@ impl GalleryApp {
 
 impl Render for GalleryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        renku_kit::flush_evicted_kit_images(window, cx);
         if self.tabs.selected == 0 && !self.alert.visible {
             window.request_animation_frame();
         }
@@ -823,7 +824,7 @@ impl Render for GalleryApp {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut initial_tab = 0usize;
     let mut show_alert = false;
@@ -857,8 +858,13 @@ fn main() {
         }
     }
 
-    let platform = RenkuPlatform::new("application/x-vnd.RenkuOS-KitGallery")
-        .expect("Failed to initialize RenkuPlatform");
+    let platform = match RenkuPlatform::new("application/x-vnd.RenkuOS-KitGallery") {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[renku-kit-gallery] failed to initialize RenkuPlatform: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.0), px(580.0)), cx);
@@ -892,4 +898,5 @@ fn main() {
         })
         .detach();
     });
+    std::process::ExitCode::SUCCESS
 }

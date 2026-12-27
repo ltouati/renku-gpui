@@ -138,13 +138,18 @@ fn parse_headless_frames() -> Option<u32> {
     None
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     println!("RenkuOS Real GPUI (gpui.rs) Demo");
     let platform = if let Some(frames) = parse_headless_frames() {
         RenkuPlatform::new_headless(frames)
     } else {
-        RenkuPlatform::new("application/x-vnd.RenkuOS-GPUIDemo")
-            .expect("failed to initialize RenkuPlatform")
+        match RenkuPlatform::new("application/x-vnd.RenkuOS-GPUIDemo") {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[renku-gpui-demo] failed to initialize RenkuPlatform: {err}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
     };
 
     Application::with_platform(platform).run(|cx: &mut App| {
@@ -158,4 +163,5 @@ fn main() {
         )
         .detach();
     });
+    std::process::ExitCode::SUCCESS
 }
