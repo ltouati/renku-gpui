@@ -96,8 +96,20 @@ impl gpu::ShaderData for SceneData {
     }
 }
 
+const MAX_RENDER_DIM: u32 = 8192;
+
+fn clamp_render_dim(dim: u32) -> u32 {
+    dim.clamp(1, MAX_RENDER_DIM)
+}
+
 fn align_up(value: u32, align: u32) -> u32 {
-    (value + align - 1) & !(align - 1)
+    if align <= 1 || !align.is_power_of_two() {
+        return value;
+    }
+    match value.checked_add(align - 1) {
+        Some(sum) => sum & !(align - 1),
+        None => !(align - 1),
+    }
 }
 
 struct BladeRenderer {
@@ -106,14 +118,21 @@ struct BladeRenderer {
     encoder: gpu::CommandEncoder,
     target: gpu::Texture,
     target_view: gpu::TextureView,
+    target_initialized: bool,
     readback: gpu::Buffer,
+    readback_capacity: usize,
     width: u32,
     height: u32,
     bytes_per_row: u32,
+    last_sync_point: Option<gpu::SyncPoint>,
 }
 
 impl BladeRenderer {
     fn new(width: u32, height: u32) -> Result<Self, String> {
+        let w = clamp_render_dim(width);
+        let h = clamp_render_dim(height);
+        // SAFETY: `gpu::Context::init` dynamically probes the platform Vulkan
+        // loader with `presentation: false` (no external window handles passed).
         let context = unsafe {
             gpu::Context::init(gpu::ContextDesc {
                 presentation: false,
@@ -160,8 +179,8 @@ impl BladeRenderer {
             buffer_count: 1,
         });
 
-        let (target, target_view, readback, bytes_per_row) =
-            Self::alloc_targets(&context, width, height);
+        let (target, target_view, readback, bytes_per_row, readback_capacity) =
+            Self::alloc_targets(&context, w, h);
 
         Ok(Self {
             context,
@@ -169,10 +188,13 @@ impl BladeRenderer {
             encoder,
             target,
             target_view,
+            target_initialized: false,
             readback,
-            width,
-            height,
+            readback_capacity,
+            width: w,
+            height: h,
             bytes_per_row,
+            last_sync_point: None,
         })
     }
 
@@ -180,8 +202,9 @@ impl BladeRenderer {
         context: &gpu::Context,
         width: u32,
         height: u32,
-    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32) {
-        let bytes_per_row = align_up(width * 4, 256);
+    ) -> (gpu::Texture, gpu::TextureView, gpu::Buffer, u32, usize) {
+        let bytes_per_row = align_up(width.saturating_mul(4), 256);
+        let readback_capacity = (bytes_per_row as usize).saturating_mul(height as usize);
         let target = context.create_texture(gpu::TextureDesc {
             name: "renku-color-target",
             format: gpu::TextureFormat::Bgra8Unorm,
@@ -208,34 +231,55 @@ impl BladeRenderer {
         );
         let readback = context.create_buffer(gpu::BufferDesc {
             name: "renku-readback",
-            size: (bytes_per_row as u64) * (height as u64),
+            size: readback_capacity as u64,
             memory: gpu::Memory::Shared,
         });
-        (target, target_view, readback, bytes_per_row)
+        (target, target_view, readback, bytes_per_row, readback_capacity)
+    }
+
+    fn ensure_idle(&mut self, timeout_ms: u32) -> bool {
+        if let Some(sp) = self.last_sync_point.take()
+            && !self.context.wait_for(&sp, timeout_ms)
+        {
+            self.last_sync_point = Some(sp);
+            return false;
+        }
+        true
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let w = clamp_render_dim(width);
+        let h = clamp_render_dim(height);
         if w == self.width && h == self.height {
+            return;
+        }
+        if !self.ensure_idle(5000) {
             return;
         }
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
-        let (target, target_view, readback, bytes_per_row) =
+        let (target, target_view, readback, bytes_per_row, readback_capacity) =
             Self::alloc_targets(&self.context, w, h);
         self.target = target;
         self.target_view = target_view;
+        self.target_initialized = false;
         self.readback = readback;
+        self.readback_capacity = readback_capacity;
         self.width = w;
         self.height = h;
         self.bytes_per_row = bytes_per_row;
     }
 
-    fn render_frame(&mut self, time_sec: f32) -> &[u8] {
+    fn render_frame(&mut self, time_sec: f32) -> Option<&[u8]> {
+        if !self.ensure_idle(5000) {
+            return None;
+        }
         self.encoder.start();
-        self.encoder.init_texture(self.target);
+        if !self.target_initialized {
+            self.encoder.init_texture(self.target);
+            self.target_initialized = true;
+        }
         {
             let mut pass = self.encoder.render(
                 "renku-scene",
@@ -283,16 +327,35 @@ impl BladeRenderer {
             );
         }
         let sp = self.context.submit(&mut self.encoder);
-        let ok = self.context.wait_for(&sp, 5000);
-        assert!(ok, "GPU frame wait timed out");
+        if !self.context.wait_for(&sp, 5000) {
+            eprintln!("  [renku-blade-window] error: GPU frame wait timed out");
+            self.last_sync_point = Some(sp);
+            return None;
+        }
 
-        let total = (self.bytes_per_row as usize) * (self.height as usize);
-        unsafe { std::slice::from_raw_parts(self.readback.data(), total) }
+        let total = (self.bytes_per_row as usize)
+            .saturating_mul(self.height as usize)
+            .min(self.readback_capacity);
+        let ptr = self.readback.data();
+        if ptr.is_null() || total == 0 {
+            return None;
+        }
+        // SAFETY: `self.readback` is a live `Memory::Shared` buffer of
+        // `self.readback_capacity` bytes whose GPU transfer completed
+        // (`wait_for` returned true), `ptr` is non-null, and `total <= readback_capacity`.
+        Some(unsafe { std::slice::from_raw_parts(ptr, total) })
     }
 }
 
 impl Drop for BladeRenderer {
     fn drop(&mut self) {
+        if let Some(sp) = self.last_sync_point.take()
+            && !self.context.wait_for(&sp, 5000)
+        {
+            // GPU submission is still in flight; skip destroying resources to avoid driver UAF.
+            eprintln!("  [renku-blade-window] error: GPU still busy on Drop; skipping destroy");
+            return;
+        }
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
         self.context.destroy_buffer(self.readback);
@@ -329,7 +392,10 @@ fn main() {
         for i in 0..frames {
             let t = i as f32 / 60.0;
             let stride = renderer.bytes_per_row as usize;
-            let pixels = renderer.render_frame(t);
+            let Some(pixels) = renderer.render_frame(t) else {
+                eprintln!("  [FAIL] GPU frame wait timed out");
+                std::process::exit(1);
+            };
             last_corner.copy_from_slice(&pixels[0..4]);
             let mid = (height as usize / 2) * stride + (width as usize / 2) * 4;
             last_center.copy_from_slice(&pixels[mid..mid + 4]);
@@ -373,7 +439,10 @@ fn main() {
         let w = renderer.width;
         let h = renderer.height;
         let stride = renderer.bytes_per_row;
-        let pixels = renderer.render_frame(t);
+        let Some(pixels) = renderer.render_frame(t) else {
+            eprintln!("GPU frame wait timed out; exiting");
+            break;
+        };
         if let Err(e) = win.present_bgra(pixels, w, h, stride) {
             eprintln!("present_bgra failed: {e}");
             break;
@@ -390,5 +459,8 @@ mod tests {
     fn align_up_rounds_to_256_byte_row_pitch() {
         assert_eq!(align_up(640 * 4, 256), 2560);
         assert_eq!(align_up(641 * 4, 256), 2816);
+        assert_eq!(clamp_render_dim(0), 1);
+        assert_eq!(clamp_render_dim(u32::MAX), MAX_RENDER_DIM);
+        assert_eq!(align_up(u32::MAX, 256), !255u32);
     }
 }

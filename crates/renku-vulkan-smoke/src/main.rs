@@ -7,7 +7,6 @@
 //! 3. Dynamic `ash` Vulkan loader (`libvulkan.so` + physical device probe)
 
 use ash::vk;
-use std::ffi::CStr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -96,7 +95,19 @@ fn check_file_locking() -> Result<(), String> {
     Ok(())
 }
 
+/// RAII guard ensuring `vkDestroyInstance` runs on all return paths.
+struct InstanceGuard(ash::Instance);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `entry.create_instance` and no child
+        // Vulkan objects (devices/surfaces) were created from it.
+        unsafe { self.0.destroy_instance(None) };
+    }
+}
+
 fn probe_vulkan() -> Result<Vec<(String, String, bool)>, String> {
+    // SAFETY: Dynamically loads the system `libvulkan` shared library via `ash`.
     let entry = unsafe { ash::Entry::load() }
         .map_err(|e| format!("failed to load libvulkan: {e}"))?;
 
@@ -108,28 +119,42 @@ fn probe_vulkan() -> Result<Vec<(String, String, bool)>, String> {
         .api_version(vk::API_VERSION_1_2);
 
     let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-    let instance = unsafe { entry.create_instance(&create_info, None) }
-        .map_err(|e| format!("vkCreateInstance failed: {e:?}"))?;
+    // SAFETY: `create_info` references stack-pinned `app_info` for the call duration.
+    let instance = InstanceGuard(
+        unsafe { entry.create_instance(&create_info, None) }
+            .map_err(|e| format!("vkCreateInstance failed: {e:?}"))?,
+    );
 
-    let devices = unsafe { instance.enumerate_physical_devices() }
+    // SAFETY: `instance.0` is a valid Vulkan instance kept alive by `InstanceGuard`.
+    let devices = unsafe { instance.0.enumerate_physical_devices() }
         .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e:?}"))?;
 
     let mut summary = Vec::with_capacity(devices.len());
     for pdev in devices {
-        let props = unsafe { instance.get_physical_device_properties(pdev) };
-        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
+        // SAFETY: `pdev` was returned by `enumerate_physical_devices` on `instance.0`.
+        let props = unsafe { instance.0.get_physical_device_properties(pdev) };
+        let name = props
+            .device_name_as_c_str()
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                let raw: Vec<u8> = props
+                    .device_name
+                    .iter()
+                    .map(|&c| c as u8)
+                    .take_while(|&b| b != 0)
+                    .collect();
+                String::from_utf8_lossy(&raw).into_owned()
+            });
         let api = format_api_version(props.api_version);
 
-        let queues = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        // SAFETY: `pdev` is a valid physical device handle belonging to `instance.0`.
+        let queues = unsafe { instance.0.get_physical_device_queue_family_properties(pdev) };
         let has_compute = queues
             .iter()
             .any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE));
         summary.push((name, api, has_compute));
     }
 
-    unsafe { instance.destroy_instance(None) };
     Ok(summary)
 }
 

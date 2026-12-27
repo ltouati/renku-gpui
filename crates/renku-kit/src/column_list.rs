@@ -176,8 +176,10 @@ where
     }
     header_row = header_row.child(div().flex_1().h_full().bg(rgb(hdr_bot)));
 
-    let start = state.scroll.offset;
-    let end = (start + state.scroll.visible_items).min(state.rows.len());
+    let start = state.scroll.offset.min(state.rows.len());
+    let end = start
+        .saturating_add(state.scroll.visible_items)
+        .min(state.rows.len());
     let mut body = div().w_full().flex_1().bg(rgb(theme.list_bg)).flex().flex_col();
 
     for row_idx in start..end {

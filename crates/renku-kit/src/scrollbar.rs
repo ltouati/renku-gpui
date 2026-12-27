@@ -57,22 +57,26 @@ impl ScrollBarState {
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.max_offset() as isize;
-        self.offset = (self.offset as isize + delta).clamp(0, max) as usize;
+        let max = self.max_offset();
+        self.offset = self.offset.saturating_add_signed(delta).min(max);
     }
 
     pub fn ensure_visible(&mut self, index: usize) {
         if index < self.offset {
             self.offset = index;
-        } else if self.visible_items > 0 && index >= self.offset + self.visible_items {
-            self.offset = index + 1 - self.visible_items;
+        } else if self.visible_items > 0
+            && index >= self.offset.saturating_add(self.visible_items)
+        {
+            self.offset = index.saturating_add(1).saturating_sub(self.visible_items);
         }
         self.clamp();
     }
 
     pub fn begin_drag(&mut self, mouse_y: f32) {
-        self.drag_anchor_y = Some(mouse_y);
-        self.drag_anchor_offset = self.offset;
+        if mouse_y.is_finite() {
+            self.drag_anchor_y = Some(mouse_y);
+            self.drag_anchor_offset = self.offset;
+        }
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -89,12 +93,27 @@ impl ScrollBarState {
             return false;
         };
         let max = self.max_offset();
-        if max == 0 || travel_px <= 1.0 {
+        if max == 0
+            || !mouse_y.is_finite()
+            || !anchor_y.is_finite()
+            || !travel_px.is_finite()
+            || travel_px <= 1.0
+        {
             return false;
         }
         let dy = mouse_y - anchor_y;
-        let delta_items = ((dy / travel_px) * (max as f32)).round() as isize;
-        let next = (self.drag_anchor_offset as isize + delta_items).clamp(0, max as isize) as usize;
+        let scaled = ((dy / travel_px) * (max as f32)).round();
+        let delta_items = if scaled.is_finite() {
+            scaled.clamp(isize::MIN as f32, isize::MAX as f32) as isize
+        } else if scaled.is_sign_positive() {
+            isize::MAX
+        } else {
+            isize::MIN
+        };
+        let next = self
+            .drag_anchor_offset
+            .saturating_add_signed(delta_items)
+            .min(max);
         if next != self.offset {
             self.offset = next;
             true
@@ -105,18 +124,27 @@ impl ScrollBarState {
 
     /// Compute `(thumb_top, thumb_height, travel_px)` for a track of height `track_h`.
     pub fn thumb_geometry(&self, track_h: f32, proportional: bool, min_knob: f32) -> (f32, f32, f32) {
-        let track = track_h.max(min_knob);
-        let thumb_h = if proportional && self.total_items > 0 {
-            ((self.visible_items as f32 / self.total_items as f32) * track).clamp(min_knob, track)
+        let min_k = if min_knob.is_finite() && min_knob > 0.0 {
+            min_knob
         } else {
-            (min_knob * 1.6).min(track)
+            15.0
+        };
+        let track = if track_h.is_finite() {
+            track_h.max(min_k)
+        } else {
+            min_k
+        };
+        let thumb_h = if proportional && self.total_items > 0 {
+            ((self.visible_items as f32 / self.total_items as f32) * track).clamp(min_k, track)
+        } else {
+            (min_k * 1.6).min(track)
         };
         let travel = (track - thumb_h).max(0.0);
         let max = self.max_offset();
         let top = if max == 0 {
             0.0
         } else {
-            (self.offset as f32 / max as f32) * travel
+            (self.offset.min(max) as f32 / max as f32) * travel
         };
         (top, thumb_h, travel)
     }

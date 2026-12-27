@@ -52,6 +52,47 @@ typedef struct RenkuEvent {
 	char     utf8[8];
 } RenkuEvent;
 
+typedef struct RenkuKitThemeRaw {
+	uint32_t panel_bg;
+	uint32_t panel_text;
+	uint32_t doc_bg;
+	uint32_t doc_text;
+	uint32_t control_bg;
+	uint32_t control_text;
+	uint32_t control_border;
+	uint32_t control_highlight;
+	uint32_t control_mark;
+	uint32_t navigation_base;
+	uint32_t list_bg;
+	uint32_t list_selected_bg;
+	uint32_t list_text;
+	uint32_t list_selected_text;
+	uint32_t scrollbar_thumb;
+	float    plain_font_size;
+	float    bold_font_size;
+	uint32_t double_arrows;
+	uint32_t proportional;
+	uint32_t knob_style;
+	uint32_t min_knob_size;
+} RenkuKitThemeRaw;
+
+typedef struct RenkuDesktopLayoutRaw {
+	float    screen_width;
+	float    screen_height;
+	int32_t  deskbar_location;
+	float    deskbar_left;
+	float    deskbar_top;
+	float    deskbar_right;
+	float    deskbar_bottom;
+	uint32_t deskbar_expanded;
+} RenkuDesktopLayoutRaw;
+
+#ifdef __cplusplus
+static_assert(sizeof(RenkuEvent) == 40, "RenkuEvent ABI size mismatch");
+static_assert(sizeof(RenkuKitThemeRaw) == 84, "RenkuKitThemeRaw ABI size mismatch");
+static_assert(sizeof(RenkuDesktopLayoutRaw) == 32, "RenkuDesktopLayoutRaw ABI size mismatch");
+#endif
+
 int32_t renku_app_init(const char* signature);
 int32_t renku_app_quit_requested(void);
 void    renku_app_shutdown(void);

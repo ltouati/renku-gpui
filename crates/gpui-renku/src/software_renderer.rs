@@ -16,9 +16,8 @@
 
 use crate::atlas::{ATLAS_DIM, MAX_POLY_PAGES, RenkuAtlas};
 use crate::renderer::{
-    DrawBatch, GpuQuad, GpuSprite, MAX_POLY_SPRITES, MAX_QUADS, MAX_SPRITES, TextRenderConfig,
-    build_draw_batches, clamp_render_dim, is_opaque_fullscreen_backdrop, poly_sprite_to_gpu,
-    quad_to_gpu, sprite_to_gpu,
+    DrawBatch, GpuQuad, GpuSprite, SceneFrameScratch, TextRenderConfig, clamp_render_dim,
+    is_opaque_fullscreen_backdrop,
 };
 use gpui::Scene;
 
@@ -141,35 +140,43 @@ fn clip_bounds(bounds: [f32; 4], clip: [f32; 4], w: u32, h: u32) -> Option<(u32,
     Some((x0, y0, x1, y1))
 }
 
+const GAMMA_LUT_SLOTS: usize = 8;
+
 struct GammaLutCache {
-    gamma_bits: u32,
-    alpha_bits: u32,
-    lut: [u8; 256],
+    entries: [(u32, u32, [u8; 256]); GAMMA_LUT_SLOTS],
+    next_evict: usize,
 }
 
 impl GammaLutCache {
     fn new() -> Self {
         Self {
-            gamma_bits: u32::MAX,
-            alpha_bits: u32::MAX,
-            lut: [0u8; 256],
+            entries: [(u32::MAX, u32::MAX, [0u8; 256]); GAMMA_LUT_SLOTS],
+            next_evict: 0,
         }
     }
 
     fn get(&mut self, gamma: f32, alpha: f32) -> &[u8; 256] {
         let gb = gamma.to_bits();
         let ab = alpha.to_bits();
-        if self.gamma_bits != gb || self.alpha_bits != ab {
-            self.gamma_bits = gb;
-            self.alpha_bits = ab;
-            let a = alpha.clamp(0.0, 1.0);
-            self.lut[0] = 0;
-            for (cov, slot) in self.lut.iter_mut().enumerate().skip(1) {
-                let c = (cov as f32) / 255.0;
-                *slot = to_u8(c.powf(gamma) * a);
-            }
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|(g, a, _)| *g == gb && *a == ab)
+        {
+            return &self.entries[idx].2;
         }
-        &self.lut
+        let slot_idx = self.next_evict % GAMMA_LUT_SLOTS;
+        self.next_evict = (slot_idx + 1) % GAMMA_LUT_SLOTS;
+        let a = alpha.clamp(0.0, 1.0);
+        let entry = &mut self.entries[slot_idx];
+        entry.0 = gb;
+        entry.1 = ab;
+        entry.2[0] = 0;
+        for (cov, slot) in entry.2.iter_mut().enumerate().skip(1) {
+            let c = (cov as f32) / 255.0;
+            *slot = to_u8(c.powf(gamma) * a);
+        }
+        &self.entries[slot_idx].2
     }
 }
 
@@ -181,6 +188,7 @@ pub struct RenkuSoftwareRenderer {
     text_config: TextRenderConfig,
     trace_gpu: bool,
     gamma_cache: GammaLutCache,
+    scratch: SceneFrameScratch,
 }
 
 impl RenkuSoftwareRenderer {
@@ -198,6 +206,7 @@ impl RenkuSoftwareRenderer {
             text_config: TextRenderConfig::default(),
             trace_gpu,
             gamma_cache: GammaLutCache::new(),
+            scratch: SceneFrameScratch::new(),
         }
     }
 
@@ -255,60 +264,29 @@ impl RenkuSoftwareRenderer {
     ) -> (Option<u32>, bool) {
         let t0 = std::time::Instant::now();
 
-        let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
-            .quads
-            .iter()
-            .take(MAX_QUADS)
-            .map(|q| (q.order, quad_to_gpu(q)))
-            .collect();
-        order_and_quad.sort_by_key(|(order, _)| *order);
-        let quad_orders: Vec<u32> = order_and_quad.iter().map(|(o, _)| *o).collect();
-        let quads: Vec<GpuQuad> = order_and_quad.into_iter().map(|(_, q)| q).collect();
-
-        let snap = self.text_config.snap_to_pixels;
-        let mut order_and_sprite: Vec<(u32, GpuSprite)> = scene
-            .monochrome_sprites
-            .iter()
-            .take(MAX_SPRITES)
-            .map(|s| (s.order, sprite_to_gpu(s, snap)))
-            .collect();
-        order_and_sprite.sort_by_key(|(order, _)| *order);
-        let sprite_orders: Vec<u32> = order_and_sprite.iter().map(|(o, _)| *o).collect();
-        let sprites: Vec<GpuSprite> = order_and_sprite.into_iter().map(|(_, s)| s).collect();
-
         let max_page_idx = atlas
             .poly_page_count()
             .clamp(1, MAX_POLY_PAGES)
             .saturating_sub(1);
-        let mut order_and_poly: Vec<(u32, usize, GpuSprite)> = scene
-            .polychrome_sprites
-            .iter()
-            .take(MAX_POLY_SPRITES)
-            .map(|s| {
-                let page = (s.tile.texture_id.index as usize).min(max_page_idx);
-                (s.order, page, poly_sprite_to_gpu(s))
-            })
-            .collect();
-        order_and_poly.sort_by_key(|(order, _, _)| *order);
-        let poly_orders: Vec<(u32, usize)> = order_and_poly
-            .iter()
-            .map(|(o, page, _)| (*o, *page))
-            .collect();
-        let poly_sprites: Vec<GpuSprite> =
-            order_and_poly.into_iter().map(|(_, _, s)| s).collect();
-
-        let draw_batches = build_draw_batches(&quad_orders, &poly_orders, &sprite_orders);
-        let batch_count = draw_batches.len();
+        self.scratch.prepare(
+            scene,
+            self.text_config.snap_to_pixels,
+            max_page_idx,
+            None,
+        );
+        let batch_count = self.scratch.draw_batches.len();
 
         let fast_opaque_backdrop = matches!(
-            draw_batches.first(),
+            self.scratch.draw_batches.first(),
             Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
-        ) && quads
+        ) && self
+            .scratch
+            .quads
             .first()
             .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
 
         if fast_opaque_backdrop {
-            let bg = quads[0].bg_rgba;
+            let bg = self.scratch.quads[0].bg_rgba;
             let fill = [to_u8(bg[2]), to_u8(bg[1]), to_u8(bg[0]), 255];
             for px in self.pixels.as_chunks_mut::<4>().0 {
                 *px = fill;
@@ -325,33 +303,38 @@ impl RenkuSoftwareRenderer {
         let gamma_dark = self.text_config.gamma_dark;
         let gamma_light = self.text_config.gamma_light;
 
-        for (batch_idx, batch) in draw_batches.into_iter().enumerate() {
+        let pixels = &mut self.pixels;
+        let gamma_cache = &mut self.gamma_cache;
+        let scratch = &self.scratch;
+        for (batch_idx, &batch) in scratch.draw_batches.iter().enumerate() {
             match batch {
-                DrawBatch::Quads { mut start, mut count } => {
+                DrawBatch::Quads {
+                    mut start,
+                    mut count,
+                } => {
                     if batch_idx == 0 && fast_opaque_backdrop {
                         start = 1;
                         count -= 1;
                     }
                     let end = (start + count) as usize;
-                    for q in &quads[start as usize..end] {
-                        draw_quad(&mut self.pixels, w, h, stride, q);
+                    for q in &scratch.quads[start as usize..end] {
+                        draw_quad(pixels, w, h, stride, q);
                     }
                 }
                 DrawBatch::Poly { page, start, count } => {
                     let end = (start + count) as usize;
                     atlas.with_poly_page_pixels(page, |atlas_bgra| {
-                        for s in &poly_sprites[start as usize..end] {
-                            draw_poly_sprite(&mut self.pixels, w, h, stride, s, atlas_bgra);
+                        for s in &scratch.poly_sprites[start as usize..end] {
+                            draw_poly_sprite(pixels, w, h, stride, s, atlas_bgra);
                         }
                     });
                 }
                 DrawBatch::Sprites { start, count } => {
                     let end = (start + count) as usize;
-                    let gamma_cache = &mut self.gamma_cache;
                     atlas.with_mono_pixels(|atlas_r8| {
-                        for s in &sprites[start as usize..end] {
+                        for s in &scratch.sprites[start as usize..end] {
                             draw_mono_sprite(
-                                &mut self.pixels,
+                                pixels,
                                 w,
                                 h,
                                 stride,
@@ -372,9 +355,9 @@ impl RenkuSoftwareRenderer {
                 "  [cpu-trace] {}x{} q={} s={} p={} batches={} fast_bg={} tot={:.2}ms",
                 self.width,
                 self.height,
-                quads.len(),
-                sprites.len(),
-                poly_sprites.len(),
+                self.scratch.quads.len(),
+                self.scratch.sprites.len(),
+                self.scratch.poly_sprites.len(),
                 batch_count,
                 fast_opaque_backdrop,
                 t0.elapsed().as_secs_f64() * 1000.0,

@@ -527,8 +527,16 @@ impl HaikuTheme {
                 list_text: raw.list_text,
                 list_selected_text: raw.list_selected_text,
                 scrollbar_thumb: raw.scrollbar_thumb,
-                plain_font_size: raw.plain_font_size.clamp(9.0, 24.0),
-                bold_font_size: raw.bold_font_size.clamp(9.0, 24.0),
+                plain_font_size: if raw.plain_font_size.is_finite() {
+                    raw.plain_font_size.clamp(9.0, 24.0)
+                } else {
+                    12.0
+                },
+                bold_font_size: if raw.bold_font_size.is_finite() {
+                    raw.bold_font_size.clamp(9.0, 24.0)
+                } else {
+                    12.0
+                },
                 double_arrows: raw.double_arrows != 0,
                 proportional_scrollbar: raw.proportional != 0,
                 knob_style: raw.knob_style,

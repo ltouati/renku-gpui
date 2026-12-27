@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.h");
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/renku_kit_bridge.cpp");
+    println!("cargo:rerun-if-env-changed=RENKU_CROSS_TOOLS");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "haiku" {

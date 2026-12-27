@@ -3,7 +3,7 @@
 
 use crate::atlas::RenkuAtlas;
 use crate::present::{PresentController, PresentPath, UnderlaySink};
-use crate::renderer::{RenkuBladeRenderer, WindowRenderer};
+use crate::renderer::{RenkuBladeRenderer, WindowRenderer, clamp_render_dim};
 use crate::software_renderer::RenkuSoftwareRenderer;
 use futures::channel::oneshot;
 use gpui::{
@@ -20,9 +20,57 @@ use renku_window::{App as RenkuApp, Event as RenkuEvent, Window as NativeWindow,
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::simd::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
+
+pub(crate) fn sanitize_logical_dim(v: f32) -> u32 {
+    if !v.is_finite() || v <= 1.0 {
+        1
+    } else {
+        clamp_render_dim(v.round().min(u32::MAX as f32) as u32)
+    }
+}
+
+fn physical_dim(logical: f32, scale: f32) -> u32 {
+    let prod = logical * scale;
+    if !prod.is_finite() || prod <= 1.0 {
+        1
+    } else {
+        clamp_render_dim(prod.round().min(u32::MAX as f32) as u32)
+    }
+}
+
+fn headless_dump_ppm_path() -> Option<&'static str> {
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var("RENKU_HEADLESS_DUMP_PPM").ok())
+        .as_deref()
+}
+
+fn write_ppm_nofollow(path: &str, data: &[u8]) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(target_os = "haiku")]
+        const O_NOFOLLOW: i32 = 0x0000_0040;
+        #[cfg(not(any(target_os = "linux", target_os = "haiku")))]
+        const O_NOFOLLOW: i32 = 0;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        use std::io::Write;
+        let _ = file.write_all(data);
+    }
+}
 
 #[derive(Debug)]
 pub struct RenkuDisplay {
@@ -156,10 +204,10 @@ impl RenkuWindow {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .filter(|s| (1.0..=4.0).contains(s))
+            .filter(|s| s.is_finite() && (1.0..=4.0).contains(s))
             .unwrap_or(1.0);
-        let width = (f32::from(params.bounds.size.width) * scale_factor).round().max(1.0) as u32;
-        let height = (f32::from(params.bounds.size.height) * scale_factor).round().max(1.0) as u32;
+        let width = physical_dim(f32::from(params.bounds.size.width), scale_factor);
+        let height = physical_dim(f32::from(params.bounds.size.height), scale_factor);
         let title = params
             .titlebar
             .as_ref()
@@ -273,6 +321,9 @@ impl RenkuWindow {
     }
 
     pub fn set_scale_factor(&self, new_scale: f32) {
+        if !new_scale.is_finite() {
+            return;
+        }
         let clamped = new_scale.clamp(0.5, 4.0);
         let (logical, changed) = {
             let mut st = self.state.lock();
@@ -280,8 +331,8 @@ impl RenkuWindow {
                 return;
             }
             st.scale_factor = clamped;
-            let phys_w = (f32::from(st.bounds.size.width) * clamped).round().max(1.0) as u32;
-            let phys_h = (f32::from(st.bounds.size.height) * clamped).round().max(1.0) as u32;
+            let phys_w = physical_dim(f32::from(st.bounds.size.width), clamped);
+            let phys_h = physical_dim(f32::from(st.bounds.size.height), clamped);
             // Keep the active hardware underlay live until the next frame swaps
             // atomically to the new scanout slots (no blank/flash frame).
             st.renderer.resize(phys_w, phys_h);
@@ -297,19 +348,26 @@ impl RenkuWindow {
     }
 
     pub fn close_native(&self) {
-        let mut st = self.state.lock();
-        st.closed = true;
-        let had_underlay = st.present.is_underlay_active();
-        if let Some(mut native) = st.native.take() {
-            // Hide + Sync the window and allow app_server's Compositor two 60 Hz
-            // VSync intervals to repaint the 2D DrawingBuffer over the punched
-            // underlay hole BEFORE clearing the 3D overlay and destroying the
-            // Vulkan DMA-BUF scanout images (zero black flash on close).
-            native.set_visible(false);
+        let (mut native, had_underlay) = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            let had_underlay = st.present.is_underlay_active();
+            let mut native = st.native.take();
+            if let Some(win) = native.as_mut() {
+                // Hide + Sync the window and allow app_server's Compositor two 60 Hz
+                // VSync intervals to repaint the 2D DrawingBuffer over the punched
+                // underlay hole BEFORE clearing the 3D overlay and destroying the
+                // Vulkan DMA-BUF scanout images (zero black flash on close).
+                win.set_visible(false);
+            }
+            (native, had_underlay)
+        };
+        if let Some(mut native_win) = native.take() {
             if had_underlay {
                 std::thread::sleep(std::time::Duration::from_millis(34));
             }
-            let mut sink = NativeSink(&mut native);
+            let mut st = self.state.lock();
+            let mut sink = NativeSink(&mut native_win);
             st.present.clear_underlay(&mut sink);
         }
     }
@@ -350,8 +408,8 @@ impl RenkuWindow {
         }
         let mut st = self.state.lock();
         let s = st.scale_factor;
-        let phys_w = (width as f32 * s).round().max(1.0) as u32;
-        let phys_h = (height as f32 * s).round().max(1.0) as u32;
+        let phys_w = physical_dim(width as f32, s);
+        let phys_h = physical_dim(height as f32, s);
         let logical = size(px(width as f32), px(height as f32));
         let next_bounds = Bounds {
             origin: point(px(x), px(y)),
@@ -397,17 +455,34 @@ impl RenkuWindow {
     }
 
     pub fn set_visible(&self, visible: bool) {
+        let had_underlay = {
+            let mut st = self.state.lock();
+            st.hidden = !visible;
+            if visible {
+                // Defer native Show() until draw() presents fresh pixels for the
+                // new bounds/content so reusable popovers never flash stale frames.
+                st.pending_reveal = true;
+                return;
+            }
+            st.pending_reveal = false;
+            st.hovered = false;
+            st.mouse_position = OFF_WINDOW_MOUSE_POS;
+            let had = st.present.is_underlay_active();
+            if let Some(native_win) = st.native.as_mut() {
+                // Hide + Sync BEFORE clearing the 3D underlay so app_server repaints
+                // the 2D desktop behind the punched underlay hole first.
+                native_win.set_visible(false);
+            }
+            had
+        };
+        if had_underlay {
+            // Sleep outside `self.state` mutex so concurrent reads are not stalled.
+            std::thread::sleep(std::time::Duration::from_millis(34));
+        }
         let mut st = self.state.lock();
-        st.hidden = !visible;
-        if visible {
-            // Defer native Show() until draw() presents fresh pixels for the
-            // new bounds/content so reusable popovers never flash stale frames.
-            st.pending_reveal = true;
+        if !st.hidden {
             return;
         }
-        st.pending_reveal = false;
-        st.hovered = false;
-        st.mouse_position = OFF_WINDOW_MOUSE_POS;
         let RenkuWindowState {
             native,
             present,
@@ -415,13 +490,6 @@ impl RenkuWindow {
             ..
         } = &mut *st;
         if let Some(native_win) = native.as_mut() {
-            // Hide + Sync BEFORE clearing the 3D underlay so app_server repaints
-            // the 2D desktop behind the punched underlay hole first.
-            let had_underlay = present.is_underlay_active();
-            native_win.set_visible(false);
-            if had_underlay {
-                std::thread::sleep(std::time::Duration::from_millis(34));
-            }
             let mut sink = NativeSink(native_win);
             present.clear_underlay(&mut sink);
             *last_present_path = PresentPath::DirectBitmapFallback;
@@ -793,8 +861,8 @@ impl PlatformWindow for RenkuWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let origin = self.state.lock().bounds.origin;
-        let w = f32::from(size.width).round().max(1.0) as u32;
-        let h = f32::from(size.height).round().max(1.0) as u32;
+        let w = sanitize_logical_dim(f32::from(size.width));
+        let h = sanitize_logical_dim(f32::from(size.height));
         self.set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
     }
 
@@ -849,7 +917,11 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        WindowVisibility::Visible
+        if self.state.lock().hidden {
+            WindowVisibility::Hidden
+        } else {
+            WindowVisibility::Visible
+        }
     }
 
     fn is_hovered(&self) -> bool {
@@ -942,85 +1014,97 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        let mut st = self.state.lock();
-        if st.hidden {
-            return;
-        }
-        st.last_quad_count = scene.quads.len();
-        st.last_sprite_count = scene.monochrome_sprites.len();
-        let w = st.renderer.width();
-        let h = st.renderer.height();
-        let stride = st.renderer.bytes_per_row();
-        // Zero-allocation borrow: split borrows via destructuring so we never `.to_vec()` the framebuffer.
-        let RenkuWindowState {
-            renderer,
-            atlas,
-            native,
-            present,
-            last_present_path,
-            last_corner_bgra,
-            last_center_bgra,
-            frames_drawn,
-            pending_reveal,
-            ..
-        } = &mut *st;
-        *frames_drawn += 1;
-        if let Some(native_win) = native.as_mut() {
-            let skip_readback =
-                present.should_skip_readback(renderer.next_scanout_token(), w, h);
-            let (scanout_token, did_readback) =
-                renderer.draw_scene_for_present(scene, atlas, skip_readback);
-            if did_readback {
-                record_sample_pixels(
-                    renderer.cached_readback_bytes(),
+        let mut pending_ppm_dump: Option<(&'static str, Vec<u8>)> = None;
+        {
+            let mut st = self.state.lock();
+            if st.hidden {
+                return;
+            }
+            st.last_quad_count = scene.quads.len();
+            st.last_sprite_count = scene.monochrome_sprites.len();
+            let w = st.renderer.width();
+            let h = st.renderer.height();
+            let stride = st.renderer.bytes_per_row();
+            // Zero-allocation borrow: split borrows via destructuring so we never `.to_vec()` the framebuffer.
+            let RenkuWindowState {
+                renderer,
+                atlas,
+                native,
+                present,
+                last_present_path,
+                last_corner_bgra,
+                last_center_bgra,
+                frames_drawn,
+                pending_reveal,
+                ..
+            } = &mut *st;
+            *frames_drawn = frames_drawn.wrapping_add(1);
+            if let Some(native_win) = native.as_mut() {
+                let skip_readback =
+                    present.should_skip_readback(renderer.next_scanout_token(), w, h);
+                let (scanout_token, did_readback) =
+                    renderer.draw_scene_for_present(scene, atlas, skip_readback);
+                if did_readback {
+                    record_sample_pixels(
+                        renderer.cached_readback_bytes(),
+                        w,
+                        h,
+                        stride,
+                        last_corner_bgra,
+                        last_center_bgra,
+                    );
+                }
+                let was_zero_copy =
+                    matches!(*last_present_path, PresentPath::ZeroCopyUnderlay { .. });
+                let mut sink = NativeSink(native_win);
+                match present.present_frame_lazy(
+                    &mut sink,
+                    scanout_token,
                     w,
                     h,
                     stride,
-                    last_corner_bgra,
-                    last_center_bgra,
-                );
-            }
-            let was_zero_copy = matches!(*last_present_path, PresentPath::ZeroCopyUnderlay { .. });
-            let mut sink = NativeSink(native_win);
-            if let Ok(path) = present.present_frame_lazy(
-                &mut sink,
-                scanout_token,
-                w,
-                h,
-                stride,
-                || {
-                    if did_readback {
-                        renderer.cached_readback_bytes()
-                    } else {
-                        renderer.readback_target()
+                    || {
+                        if did_readback {
+                            renderer.cached_readback_bytes()
+                        } else {
+                            renderer.readback_target()
+                        }
+                    },
+                ) {
+                    Ok(path) => {
+                        if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path {
+                            if !was_zero_copy {
+                                println!(
+                                    "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
+                                );
+                            }
+                            renderer.mark_scanout_presented();
+                        }
+                        *last_present_path = path;
+                        if *pending_reveal {
+                            *pending_reveal = false;
+                            native_win.set_visible(true);
+                        }
                     }
-                },
-            ) {
-                if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path {
-                    if !was_zero_copy {
-                        println!(
-                            "  [gpui-renku] Zero-copy AS_SET_3D_OVERLAY active (token=0x{tok:x}, {w}x{h})"
-                        );
+                    Err(err) => {
+                        eprintln!("  [gpui-renku] warning: frame present failed: {err}");
                     }
-                    renderer.mark_scanout_presented();
                 }
-                *last_present_path = path;
+            } else {
+                let pixels = renderer.draw_scene(scene, atlas);
+                record_sample_pixels(pixels, w, h, stride, last_corner_bgra, last_center_bgra);
+                if let Some(dump_path) = headless_dump_ppm_path() {
+                    let rgb = bgra_rows_to_rgb24(pixels, w, h, stride);
+                    let header = format!("P6\n{w} {h}\n255\n");
+                    let mut out = Vec::with_capacity(header.len() + rgb.len());
+                    out.extend_from_slice(header.as_bytes());
+                    out.extend_from_slice(&rgb);
+                    pending_ppm_dump = Some((dump_path, out));
+                }
             }
-            if *pending_reveal {
-                *pending_reveal = false;
-                native_win.set_visible(true);
-            }
-        } else {
-            let pixels = renderer.draw_scene(scene, atlas);
-            record_sample_pixels(pixels, w, h, stride, last_corner_bgra, last_center_bgra);
-            if let Ok(dump_path) = std::env::var("RENKU_HEADLESS_DUMP_PPM") {
-                let rgb = bgra_rows_to_rgb24(pixels, w, h, stride);
-                let header = format!("P6\n{w} {h}\n255\n");
-                let mut out = Vec::with_capacity(header.len() + rgb.len());
-                out.extend_from_slice(header.as_bytes());
-                out.extend_from_slice(&rgb);
-                let _ = std::fs::write(dump_path, out);
-            }
+        }
+        if let Some((dump_path, out)) = pending_ppm_dump {
+            write_ppm_nofollow(dump_path, &out);
         }
     }
 
@@ -1066,8 +1150,12 @@ fn record_sample_pixels(
 ) {
     if pixels.len() >= 4 {
         last_corner_bgra.copy_from_slice(&pixels[0..4]);
-        let mid = (h as usize / 2) * (stride as usize) + (w as usize / 2) * 4;
-        if mid + 4 <= pixels.len() {
+        let mid = (h as usize / 2)
+            .checked_mul(stride as usize)
+            .and_then(|r| r.checked_add((w as usize / 2).checked_mul(4)?));
+        if let Some(mid) = mid
+            && mid.checked_add(4).is_some_and(|end| end <= pixels.len())
+        {
             last_center_bgra.copy_from_slice(&pixels[mid..mid + 4]);
         }
     }
@@ -1153,9 +1241,9 @@ fn coalesce_window_events(events: Vec<RenkuEvent>) -> Vec<RenkuEvent> {
             continue;
         }
         if matches!(ev, RenkuEvent::MouseMoved { .. })
-            && matches!(out.last(), Some(RenkuEvent::MouseMoved { .. }))
+            && let Some(last @ RenkuEvent::MouseMoved { .. }) = out.last_mut()
         {
-            *out.last_mut().unwrap() = ev;
+            *last = ev;
             continue;
         }
         out.push(ev);

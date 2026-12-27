@@ -153,8 +153,10 @@ where
 {
     let m = theme.metrics();
     let row_h = (m.plain_font + 6.0).ceil();
-    let start = state.scroll.offset;
-    let end = (start + state.scroll.visible_items).min(state.items.len());
+    let start = state.scroll.offset.min(state.items.len());
+    let end = start
+        .saturating_add(state.scroll.visible_items)
+        .min(state.items.len());
 
     let mut rows = div()
         .size_full()

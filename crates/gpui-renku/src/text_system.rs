@@ -14,7 +14,105 @@ use gpui::{
 };
 use parking_lot::RwLock;
 use std::borrow::Cow;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Maximum font file size read from disk (32 MiB) to prevent OOM DoS from
+/// corrupted or attacker-planted files in user font directories.
+const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on rasterized glyph pixel size (prevents OOM from NaN/Infinity/huge sizes).
+const MAX_GLYPH_PX_SIZE: f32 = 512.0;
+
+#[inline]
+fn sanitize_px_size(font_size: Pixels, scale_factor: f32) -> f32 {
+    let f = f32::from(font_size);
+    let s = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let prod = f * s;
+    if prod.is_finite() {
+        prod.clamp(1.0, MAX_GLYPH_PX_SIZE)
+    } else {
+        12.0
+    }
+}
+
+fn read_bounded_font_file(path: &Path) -> Option<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(target_os = "haiku")]
+        const O_NOFOLLOW: i32 = 0x0000_0040;
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "haiku",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "haiku")]
+        const O_NONBLOCK: i32 = 0x0080;
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "haiku",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_FONT_FILE_BYTES) as usize);
+    file.take(MAX_FONT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+fn user_font_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = Path::new(&home);
+        if p.is_absolute()
+            && !home.contains('\0')
+            && !p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return p.join("config/non-packaged/data/fonts");
+        }
+    }
+    PathBuf::from("/boot/home/config/non-packaged/data/fonts")
+}
 
 struct LoadedFont {
     family: String,
@@ -58,9 +156,9 @@ impl RenkuTextSystem {
         let fixed_pref = renku_window::query_system_font(renku_window::SystemFontKind::Fixed);
 
         let font_dirs = [
-            "/boot/home/config/non-packaged/data/fonts",
-            "/boot/system/data/fonts/ttfonts",
-            "/boot/system/data/fonts/otfonts",
+            user_font_dir(),
+            PathBuf::from("/boot/system/data/fonts/ttfonts"),
+            PathBuf::from("/boot/system/data/fonts/otfonts"),
         ];
 
         let mut try_load_match = |target: &Option<(String, String)>, is_bold: bool| {
@@ -115,7 +213,7 @@ impl RenkuTextSystem {
                     if !matches_style {
                         continue;
                     }
-                    if let Ok(bytes) = std::fs::read(&path)
+                    if let Some(bytes) = read_bounded_font_file(&path)
                         && let Ok(font) =
                             fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
                     {
@@ -186,8 +284,7 @@ impl RenkuTextSystem {
             {
                 continue;
             }
-            if Path::new(path).exists()
-                && let Ok(bytes) = std::fs::read(path)
+            if let Some(bytes) = read_bounded_font_file(Path::new(path))
                 && let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
             {
                 loaded.push(LoadedFont {
@@ -222,11 +319,9 @@ impl PlatformTextSystem for RenkuTextSystem {
                 .name()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "Custom".to_string());
-            guard.push(LoadedFont {
-                family,
-                bold: false,
-                font,
-            });
+            let low = family.to_ascii_lowercase();
+            let bold = low.contains("bold") || low.contains("heavy") || low.contains("black");
+            guard.push(LoadedFont { family, bold, font });
         }
         Ok(())
     }
@@ -245,12 +340,11 @@ impl PlatformTextSystem for RenkuTextSystem {
             return Err(anyhow!("no system fonts loaded"));
         }
         let want_bold = descriptor.weight >= FontWeight::SEMIBOLD;
-        let family_lower = descriptor.family.to_lowercase();
 
-        // Exact family + weight match
+        // Exact family + weight match (case-insensitive, zero heap allocation).
         if let Some(idx) = guard
             .iter()
-            .position(|f| f.family.to_lowercase() == family_lower && f.bold == want_bold)
+            .position(|f| f.family.eq_ignore_ascii_case(&descriptor.family) && f.bold == want_bold)
         {
             return Ok(FontId(idx));
         }
@@ -303,12 +397,14 @@ impl PlatformTextSystem for RenkuTextSystem {
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+        let glyph_idx =
+            u16::try_from(glyph_id.0).map_err(|_| anyhow!("glyph_id exceeds u16 range"))?;
         let guard = self.fonts.read();
         let loaded = guard
             .get(Self::resolve_font_index(&guard, font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let units = loaded.font.units_per_em();
-        let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
+        let m = loaded.font.metrics_indexed(glyph_idx, units);
         Ok(Bounds {
             origin: Point {
                 x: m.xmin as f32,
@@ -322,12 +418,14 @@ impl PlatformTextSystem for RenkuTextSystem {
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+        let glyph_idx =
+            u16::try_from(glyph_id.0).map_err(|_| anyhow!("glyph_id exceeds u16 range"))?;
         let guard = self.fonts.read();
         let loaded = guard
             .get(Self::resolve_font_index(&guard, font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let units = loaded.font.units_per_em();
-        let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
+        let m = loaded.font.metrics_indexed(glyph_idx, units);
         Ok(Size {
             width: m.advance_width,
             height: 0.0,
@@ -346,12 +444,14 @@ impl PlatformTextSystem for RenkuTextSystem {
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let glyph_idx =
+            u16::try_from(params.glyph_id.0).map_err(|_| anyhow!("glyph_id exceeds u16 range"))?;
         let guard = self.fonts.read();
         let loaded = guard
             .get(Self::resolve_font_index(&guard, params.font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
-        let px_size = f32::from(params.font_size) * params.scale_factor;
-        let m = loaded.font.metrics_indexed(params.glyph_id.0 as u16, px_size);
+        let px_size = sanitize_px_size(params.font_size, params.scale_factor);
+        let m = loaded.font.metrics_indexed(glyph_idx, px_size);
         Ok(Bounds {
             origin: Point {
                 x: DevicePixels(m.xmin),
@@ -370,14 +470,14 @@ impl PlatformTextSystem for RenkuTextSystem {
         params: &RenderGlyphParams,
         _raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        let glyph_idx =
+            u16::try_from(params.glyph_id.0).map_err(|_| anyhow!("glyph_id exceeds u16 range"))?;
         let guard = self.fonts.read();
         let loaded = guard
             .get(Self::resolve_font_index(&guard, params.font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
-        let px_size = f32::from(params.font_size) * params.scale_factor;
-        let (metrics, bitmap) = loaded
-            .font
-            .rasterize_indexed(params.glyph_id.0 as u16, px_size);
+        let px_size = sanitize_px_size(params.font_size, params.scale_factor);
+        let (metrics, bitmap) = loaded.font.rasterize_indexed(glyph_idx, px_size);
         Ok((
             Size {
                 width: DevicePixels(metrics.width as i32),
@@ -389,7 +489,7 @@ impl PlatformTextSystem for RenkuTextSystem {
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
         let guard = self.fonts.read();
-        let size_f = f32::from(font_size).max(1.0);
+        let size_f = sanitize_px_size(font_size, 1.0);
         let mut shaped_runs = Vec::with_capacity(runs.len());
         let mut x = 0.0f32;
         let mut max_ascent = size_f * 0.8;
@@ -572,5 +672,38 @@ mod tests {
         assert_eq!(empty.width, px(0.0));
         assert_eq!(empty.runs.len(), 1);
         assert!(empty.runs[0].glyphs.is_empty());
+    }
+
+    #[test]
+    fn sanitize_px_size_clamps_non_finite_and_oversized_values_and_rejects_huge_glyph_id() {
+        assert_eq!(sanitize_px_size(px(f32::NAN), 1.0), 12.0);
+        assert_eq!(sanitize_px_size(px(f32::INFINITY), 1.0), 12.0);
+        assert_eq!(sanitize_px_size(px(10_000.0), 4.0), MAX_GLYPH_PX_SIZE);
+        assert_eq!(sanitize_px_size(px(-5.0), 1.0), 1.0);
+
+        let ts = RenkuTextSystem::new();
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+        assert!(ts.typographic_bounds(fid, GlyphId(u32::MAX)).is_err());
+        assert!(ts.advance(fid, GlyphId(100_000)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_font_file_rejects_symlinks_and_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_font_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.ttf");
+        std::fs::write(&real, b"hello").unwrap();
+        let link = dir.join("link.ttf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_eq!(read_bounded_font_file(&real), Some(b"hello".to_vec()));
+        assert_eq!(read_bounded_font_file(&link), None);
+        assert_eq!(read_bounded_font_file(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

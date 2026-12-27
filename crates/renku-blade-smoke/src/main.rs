@@ -6,6 +6,8 @@ use blade_graphics as gpu;
 fn main() {
     println!("RenkuOS Phase 0B.1 blade-graphics Headless Smoke Test");
 
+    // SAFETY: `gpu::Context::init` dynamically probes the system Vulkan ICD
+    // in headless mode (`presentation: false`, no external window handles).
     let context = unsafe {
         gpu::Context::init(gpu::ContextDesc {
             presentation: false,

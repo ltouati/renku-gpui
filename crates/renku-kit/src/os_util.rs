@@ -10,19 +10,46 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "haiku")]
 const OS_O_NOFOLLOW: i32 = 0x0008_0000;
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
 const OS_O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(unix, not(any(target_os = "haiku", target_os = "linux"))))]
-const OS_O_NOFOLLOW: i32 = 0;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const OS_O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OS_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(target_os = "haiku")]
+const OS_O_NONBLOCK: i32 = 0x0080;
+#[cfg(target_os = "linux")]
+const OS_O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OS_O_NONBLOCK: i32 = 0x0004;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -44,26 +71,27 @@ pub fn safe_locale_code(raw: &str) -> String {
     }
 }
 
-/// Returns `$HOME` if set to a non-empty absolute path, otherwise `fallback`.
+/// Returns `$HOME` if set to a non-empty normalized absolute path free of `..`
+/// traversal segments, otherwise `fallback`.
 pub fn user_home_dir(fallback: &str) -> PathBuf {
     if let Ok(raw) = std::env::var("HOME") {
         let p = PathBuf::from(&raw);
-        if !raw.is_empty() && p.is_absolute() {
+        let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir));
+        if !raw.is_empty() && !raw.contains('\0') && p.is_absolute() && !has_parent_dir {
             return p;
         }
     }
     PathBuf::from(fallback)
 }
 
-/// Opens `path` without following symlinks (on Unix), verifies it is a regular
-/// file, and reads at most `max_bytes` into a UTF-8 string.
-pub fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
+/// Opens `path` without following symlinks and without blocking on FIFOs
+/// (`O_NOFOLLOW | O_NONBLOCK`), verifies it is a regular file, and reads at
+/// most `max_bytes`.
+pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    if OS_O_NOFOLLOW != 0 {
-        opts.custom_flags(OS_O_NOFOLLOW);
-    }
+    opts.custom_flags(OS_O_NOFOLLOW | OS_O_NONBLOCK);
     let file = opts.open(path)?;
     let md = file.metadata()?;
     if !md.is_file() {
@@ -81,21 +109,51 @@ pub fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<S
             "file exceeds maximum allowed size",
         ));
     }
+    Ok(buf)
+}
+
+/// Opens `path` without following symlinks or blocking on FIFOs, verifies it is
+/// a regular file, and reads at most `max_bytes` into a UTF-8 string.
+pub fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let buf = read_bounded_bytes_nofollow(path, max_bytes)?;
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Creates `dir` and missing parents with private mode `0700` on Unix.
+/// Creates `dir` and missing parents with private mode `0700` on Unix, rejecting
+/// symlinked target directories and tightening overly permissive existing modes.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    if let Ok(md) = fs::symlink_metadata(dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target directory is a symlink or non-directory",
+            ));
+        }
+        #[cfg(unix)]
+        if (md.mode() & 0o077) != 0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        return Ok(());
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(dir)
+    builder.create(dir)?;
+    let md = fs::symlink_metadata(dir)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "created path is not a real directory",
+        ));
+    }
+    Ok(())
 }
 
 /// Atomically writes `data` to `path` using a unique `O_CREAT | O_EXCL | O_NOFOLLOW`
 /// (`0600`) temporary file in the target directory, calling `sync_all()` before
-/// `rename()` and removing the temporary file on any failure.
+/// `rename()`, syncing the parent directory, and removing the temporary file on
+/// any failure. Rejects symlinked parent directories and symlinked targets.
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -103,18 +161,24 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     create_private_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
 
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to overwrite symlink target".to_string());
+    }
+
     let stem = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("renku_file");
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
 
     let mut chosen_tmp: Option<(PathBuf, File)> = None;
     for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{stem}.tmp.{pid}.{nanos:x}.{seq}"));
         let mut opts = OpenOptions::new();
@@ -122,9 +186,7 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         #[cfg(unix)]
         {
             opts.mode(0o600);
-            if OS_O_NOFOLLOW != 0 {
-                opts.custom_flags(OS_O_NOFOLLOW);
-            }
+            opts.custom_flags(OS_O_NOFOLLOW);
         }
         match opts.open(&candidate) {
             Ok(f) => {
@@ -156,6 +218,9 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("rename temp file failed: {e}"));
     }
+    if let Ok(dir_fd) = File::open(parent) {
+        let _ = dir_fd.sync_all();
+    }
     Ok(())
 }
 
@@ -175,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_private_roundtrips_and_read_bounded_rejects_oversize_and_symlinks() {
+    fn atomic_write_private_roundtrips_and_rejects_symlinks_and_oversize() {
         let dir = std::env::temp_dir().join(format!("renku_kit_os_util_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let file = dir.join("settings.json");
@@ -190,6 +255,12 @@ mod tests {
             let link = dir.join("link.json");
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(read_bounded_file_nofollow(&link, 64).is_err());
+            assert!(atomic_write_private(&link, b"nope").is_err());
+
+            let dir_link = dir.join("linked_dir");
+            std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+            assert!(create_private_dir_all(&dir_link).is_err());
+            assert!(atomic_write_private(&dir_link.join("x.json"), b"nope").is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);

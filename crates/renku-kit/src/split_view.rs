@@ -22,22 +22,33 @@ pub struct SplitViewState {
     pub pressed: bool,
 }
 
+const MAX_SPLITTER_DOTS: usize = 2048;
+
 impl SplitViewState {
     pub fn new(orientation: Orientation, ratio: f32) -> Self {
+        let clean_ratio = if ratio.is_finite() {
+            ratio.clamp(0.05, 0.95)
+        } else {
+            0.5
+        };
         Self {
             orientation,
-            ratio: ratio.clamp(0.05, 0.95),
+            ratio: clean_ratio,
             splitter_size: 7.0,
             pressed: false,
         }
     }
 
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = ratio.clamp(0.05, 0.95);
+        if ratio.is_finite() {
+            self.ratio = ratio.clamp(0.05, 0.95);
+        }
     }
 
     pub fn adjust(&mut self, delta: f32) {
-        self.set_ratio(self.ratio + delta);
+        if delta.is_finite() {
+            self.set_ratio(self.ratio + delta);
+        }
     }
 }
 
@@ -58,7 +69,12 @@ pub fn renku_splitter(
     };
     let light = tint_color(bg, 0.60);
     let shadow = tint_color(bg, 1.21);
-    let dot_count = (length_px / 3.0).floor() as usize;
+    let clean_len = if length_px.is_finite() && length_px > 0.0 {
+        length_px.min((MAX_SPLITTER_DOTS as f32) * 3.0)
+    } else {
+        0.0
+    };
+    let dot_count = ((clean_len / 3.0).floor() as usize).min(MAX_SPLITTER_DOTS);
 
     match orientation {
         // Horizontal SplitView splits left|right -> vertical splitter bar

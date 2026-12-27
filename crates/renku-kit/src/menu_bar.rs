@@ -5,7 +5,7 @@
 //! and `DrawMenuItemBackground`.
 
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
-use crate::menu::{MenuFieldState, MenuItem, renku_popup_menu};
+use crate::menu::{MenuItem, renku_popup_menu_items};
 use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
@@ -126,19 +126,15 @@ where
 
         let mut slot = div().h_full().relative().child(item_el);
         if is_open {
-            let popup_state = MenuFieldState {
-                items: menu.items.clone(),
-                selected: usize::MAX,
-                open: true,
-            };
             slot = slot.child(
                 div()
                     .absolute()
                     .top(px(bar_h))
                     .left(px(0.0))
-                    .child(renku_popup_menu(
+                    .child(renku_popup_menu_items(
                         theme,
-                        &popup_state,
+                        &menu.items,
+                        None,
                         180.0,
                         move |item_idx, ev, window, cx| {
                             select_cb(menu_idx, item_idx, ev, window, cx);

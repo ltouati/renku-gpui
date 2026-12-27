@@ -587,6 +587,176 @@ mod solid_bg_extract {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SharedGpuBuffer {
+    raw: gpu::Buffer,
+    capacity: usize,
+}
+
+impl SharedGpuBuffer {
+    fn create(context: &gpu::Context, name: &str, capacity: usize) -> Self {
+        let raw = context.create_buffer(gpu::BufferDesc {
+            name,
+            size: capacity as u64,
+            memory: gpu::Memory::Shared,
+        });
+        Self { raw, capacity }
+    }
+
+    fn at(&self, offset: u64) -> gpu::BufferPiece {
+        self.raw.at(offset)
+    }
+
+    fn destroy(self, context: &gpu::Context) {
+        context.destroy_buffer(self.raw);
+    }
+}
+
+/// Pure readback-safety check guarding against DMA data-race UB when a GPU
+/// submission timed out (`has_inflight_sync`) or the device is lost.
+#[inline]
+pub(crate) fn can_readback_safely(
+    device_lost: bool,
+    has_inflight_sync: bool,
+    len: usize,
+    ptr_is_null: bool,
+) -> bool {
+    !device_lost && !has_inflight_sync && len > 0 && !ptr_is_null
+}
+
+/// Reusable per-frame primitive extraction scratch buffers and a small solid
+/// background color cache shared between `RenkuBladeRenderer` and
+/// `RenkuSoftwareRenderer` (eliminates 10 `Vec` allocations and redundant
+/// `Background::serialize` formatting per frame).
+pub(crate) struct SceneFrameScratch {
+    order_and_quad: Vec<(u32, GpuQuad)>,
+    quad_orders: Vec<u32>,
+    pub(crate) quads: Vec<GpuQuad>,
+    order_and_sprite: Vec<(u32, GpuSprite)>,
+    sprite_orders: Vec<u32>,
+    pub(crate) sprites: Vec<GpuSprite>,
+    order_and_poly: Vec<(u32, usize, GpuSprite)>,
+    poly_orders: Vec<(u32, usize)>,
+    pub(crate) poly_sprites: Vec<GpuSprite>,
+    pub(crate) draw_batches: Vec<DrawBatch>,
+    bg_cache: Vec<(gpui::Background, [f32; 4])>,
+}
+
+const BG_COLOR_CACHE_CAP: usize = 24;
+
+impl Default for SceneFrameScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneFrameScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            order_and_quad: Vec::new(),
+            quad_orders: Vec::new(),
+            quads: Vec::new(),
+            order_and_sprite: Vec::new(),
+            sprite_orders: Vec::new(),
+            sprites: Vec::new(),
+            order_and_poly: Vec::new(),
+            poly_orders: Vec::new(),
+            poly_sprites: Vec::new(),
+            draw_batches: Vec::new(),
+            bg_cache: Vec::with_capacity(BG_COLOR_CACHE_CAP),
+        }
+    }
+
+    #[inline]
+    fn extract_cached_bg(&mut self, bg: &gpui::Background) -> [f32; 4] {
+        for &(ref cached_bg, rgba) in &self.bg_cache {
+            if cached_bg == bg {
+                return rgba;
+            }
+        }
+        let rgba = solid_bg_extract::extract_rgba(bg);
+        if self.bg_cache.len() >= BG_COLOR_CACHE_CAP {
+            self.bg_cache.remove(0);
+        }
+        self.bg_cache.push((*bg, rgba));
+        rgba
+    }
+
+    /// Populates sorted primitive buffers and z-ordered `draw_batches` in place.
+    /// `limits` is `Some((max_quads, max_sprites, max_poly))` for fixed-buffer
+    /// GPU renderers or `None` for the unbounded CPU software renderer.
+    /// Returns `true` if any primitive stream was truncated by `limits`.
+    pub(crate) fn prepare(
+        &mut self,
+        scene: &Scene,
+        snap_to_pixels: bool,
+        max_page_idx: usize,
+        limits: Option<(usize, usize, usize)>,
+    ) -> bool {
+        let (q_lim, s_lim, p_lim) = limits.unwrap_or((usize::MAX, usize::MAX, usize::MAX));
+        let truncated = scene.quads.len() > q_lim
+            || scene.monochrome_sprites.len() > s_lim
+            || scene.polychrome_sprites.len() > p_lim;
+
+        self.order_and_quad.clear();
+        for q in scene.quads.iter().take(q_lim) {
+            let bg_rgba = self.extract_cached_bg(&q.background);
+            self.order_and_quad
+                .push((q.order, quad_to_gpu_with_bg(q, bg_rgba)));
+        }
+        self.order_and_quad.sort_by_key(|(order, _)| *order);
+        self.quad_orders.clear();
+        self.quads.clear();
+        for &(o, q) in &self.order_and_quad {
+            self.quad_orders.push(o);
+            self.quads.push(q);
+        }
+
+        self.order_and_sprite.clear();
+        self.order_and_sprite.extend(
+            scene
+                .monochrome_sprites
+                .iter()
+                .take(s_lim)
+                .map(|s| (s.order, sprite_to_gpu(s, snap_to_pixels))),
+        );
+        self.order_and_sprite.sort_by_key(|(order, _)| *order);
+        self.sprite_orders.clear();
+        self.sprites.clear();
+        for &(o, s) in &self.order_and_sprite {
+            self.sprite_orders.push(o);
+            self.sprites.push(s);
+        }
+
+        self.order_and_poly.clear();
+        self.order_and_poly.extend(
+            scene
+                .polychrome_sprites
+                .iter()
+                .take(p_lim)
+                .map(|s| {
+                    let page = (s.tile.texture_id.index as usize).min(max_page_idx);
+                    (s.order, page, poly_sprite_to_gpu(s))
+                }),
+        );
+        self.order_and_poly.sort_by_key(|(order, _, _)| *order);
+        self.poly_orders.clear();
+        self.poly_sprites.clear();
+        for &(o, page, s) in &self.order_and_poly {
+            self.poly_orders.push((o, page));
+            self.poly_sprites.push(s);
+        }
+
+        build_draw_batches_into(
+            &self.quad_orders,
+            &self.poly_orders,
+            &self.sprite_orders,
+            &mut self.draw_batches,
+        );
+        truncated
+    }
+}
+
 fn extract_solid_rgba(quad: &Quad) -> [f32; 4] {
     solid_bg_extract::extract_rgba(&quad.background)
 }
@@ -653,19 +823,21 @@ fn pack_atlas_subrect_into(
 
 fn stage_atlas_subrect(
     context: &gpu::Context,
-    buf: gpu::Buffer,
-    capacity_bytes: usize,
+    buf: &SharedGpuBuffer,
     src_atlas: &[u8],
     bpp: u32,
     rect: DirtyRect,
 ) -> Option<AtlasSubrectUpload> {
-    let dst_ptr = buf.data();
-    assert!(!dst_ptr.is_null(), "Blade shared GPU buffer pointer is null");
-    // SAFETY: `buf` is a live `Memory::Shared` staging buffer of `capacity_bytes`
-    // bytes exclusively owned by `RenkuBladeRenderer` while no transfer is in flight.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, capacity_bytes) };
+    let dst_ptr = buf.raw.data();
+    if dst_ptr.is_null() || buf.capacity == 0 {
+        return None;
+    }
+    // SAFETY: `buf.raw` is a live `Memory::Shared` staging buffer of
+    // `buf.capacity` bytes exclusively owned by `RenkuBladeRenderer` while no
+    // GPU transfer is in flight (`ensure_gpu_idle` succeeded).
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, buf.capacity) };
     let bytes_per_row = pack_atlas_subrect_into(src_atlas, bpp, rect, dst)?;
-    context.sync_buffer(buf);
+    context.sync_buffer(buf.raw);
     Some(AtlasSubrectUpload {
         rect,
         bytes_per_row,
@@ -673,28 +845,26 @@ fn stage_atlas_subrect(
 }
 
 /// Bounds-checked write into a Blade `Memory::Shared` GPU buffer.
-fn write_shared_buffer(
-    context: &gpu::Context,
-    buf: gpu::Buffer,
-    capacity_bytes: usize,
-    src: &[u8],
-) {
-    let len = src.len().min(capacity_bytes);
+fn write_shared_buffer(context: &gpu::Context, buf: &SharedGpuBuffer, src: &[u8]) {
+    let len = src.len().min(buf.capacity);
     if len == 0 {
         return;
     }
-    let dst = buf.data();
-    assert!(!dst.is_null(), "Blade shared GPU buffer pointer is null");
-    // SAFETY: `buf` was allocated with `Memory::Shared` of `capacity_bytes`
-    // bytes, `dst` is non-null, `len <= src.len()` and `len <= capacity_bytes`,
+    let dst = buf.raw.data();
+    if dst.is_null() {
+        return;
+    }
+    // SAFETY: `buf.raw` was allocated with `Memory::Shared` of `buf.capacity`
+    // bytes, `dst` is non-null, `len <= src.len()` and `len <= buf.capacity`,
     // and `src` is a separate CPU slice that cannot overlap mapped GPU memory.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
     }
-    context.sync_buffer(buf);
+    context.sync_buffer(buf.raw);
 }
 
-pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
+#[inline]
+fn quad_to_gpu_with_bg(quad: &Quad, bg_rgba: [f32; 4]) -> GpuQuad {
     let border_rgba: Rgba = quad.border_color.into();
     GpuQuad {
         bounds: [
@@ -709,7 +879,7 @@ pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
             sp_f32(quad.content_mask.bounds.size.width),
             sp_f32(quad.content_mask.bounds.size.height),
         ],
-        bg_rgba: extract_solid_rgba(quad),
+        bg_rgba,
         border_rgba: [border_rgba.r, border_rgba.g, border_rgba.b, border_rgba.a],
         radii: [
             sp_f32(quad.corner_radii.top_left),
@@ -724,6 +894,10 @@ pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
             sp_f32(quad.border_widths.left),
         ],
     }
+}
+
+pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
+    quad_to_gpu_with_bg(quad, extract_solid_rgba(quad))
 }
 
 pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSprite {
@@ -850,7 +1024,7 @@ impl<T> ScanoutRetirementQueue<T> {
 }
 
 struct PolyAtlasGpuPage {
-    staging: gpu::Buffer,
+    staging: SharedGpuBuffer,
     texture: gpu::Texture,
     view: gpu::TextureView,
     initialized: bool,
@@ -863,10 +1037,10 @@ pub struct RenkuBladeRenderer {
     sprite_pipeline: gpu::RenderPipeline,
     poly_pipeline: gpu::RenderPipeline,
     encoder: gpu::CommandEncoder,
-    quad_buffer: gpu::Buffer,
-    sprite_buffer: gpu::Buffer,
-    poly_buffer: gpu::Buffer,
-    atlas_staging: gpu::Buffer,
+    quad_buffer: SharedGpuBuffer,
+    sprite_buffer: SharedGpuBuffer,
+    poly_buffer: SharedGpuBuffer,
+    atlas_staging: SharedGpuBuffer,
     atlas_texture: gpu::Texture,
     atlas_view: gpu::TextureView,
     atlas_sampler: gpu::Sampler,
@@ -876,8 +1050,7 @@ pub struct RenkuBladeRenderer {
     target_initialized: bool,
     target: gpu::Texture,
     target_view: gpu::TextureView,
-    readback: gpu::Buffer,
-    readback_capacity: usize,
+    readback: SharedGpuBuffer,
     scanout_slots: Option<[ScanoutSlot; 2]>,
     scanout_slot_idx: usize,
     scanout_slots_presented: bool,
@@ -892,6 +1065,8 @@ pub struct RenkuBladeRenderer {
     /// overwrite or destroy live GPU buffers/textures concurrently with the GPU.
     last_sync_point: Option<gpu::SyncPoint>,
     device_lost: bool,
+    scratch: SceneFrameScratch,
+    logged_truncation: bool,
 }
 
 /// Returns `true` when `quad` is an opaque, borderless, unrounded rectangle
@@ -925,12 +1100,24 @@ pub(crate) enum DrawBatch {
 /// 3-way merge of sorted primitive orders into contiguous z-ordered draw batches
 /// so modals (`BAlert`) and popups (`BPopUpMenu`) properly occlude underlying text,
 /// splitting polychrome batches cleanly whenever the atlas texture page changes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_draw_batches(
     quad_orders: &[u32],
     poly_orders: &[(u32, usize)],
     sprite_orders: &[u32],
 ) -> Vec<DrawBatch> {
-    let mut batches: Vec<DrawBatch> = Vec::new();
+    let mut batches = Vec::new();
+    build_draw_batches_into(quad_orders, poly_orders, sprite_orders, &mut batches);
+    batches
+}
+
+pub(crate) fn build_draw_batches_into(
+    quad_orders: &[u32],
+    poly_orders: &[(u32, usize)],
+    sprite_orders: &[u32],
+    batches: &mut Vec<DrawBatch>,
+) {
+    batches.clear();
     let (mut qi, mut pi, mut si) = (0usize, 0usize, 0usize);
     while qi < quad_orders.len() || pi < poly_orders.len() || si < sprite_orders.len() {
         let qo = quad_orders.get(qi).copied().unwrap_or(u32::MAX);
@@ -976,11 +1163,12 @@ pub(crate) fn build_draw_batches(
             });
         }
     }
-    batches
 }
 
 impl RenkuBladeRenderer {
     pub fn init_shared_context() -> Result<Arc<gpu::Context>, String> {
+        // SAFETY: `gpu::Context::init` dynamically probes the platform Vulkan
+        // loader with `presentation: false` (no external window handles passed).
         let context = unsafe {
             gpu::Context::init(gpu::ContextDesc {
                 presentation: false,
@@ -1100,29 +1288,29 @@ impl RenkuBladeRenderer {
             buffer_count: 1,
         });
 
-        let quad_buffer = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-quads-buf",
-            size: (MAX_QUADS * std::mem::size_of::<GpuQuad>()) as u64,
-            memory: gpu::Memory::Shared,
-        });
+        let quad_buffer = SharedGpuBuffer::create(
+            &context,
+            "gpui-renku-quads-buf",
+            MAX_QUADS * std::mem::size_of::<GpuQuad>(),
+        );
 
-        let sprite_buffer = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-sprites-buf",
-            size: (MAX_SPRITES * std::mem::size_of::<GpuSprite>()) as u64,
-            memory: gpu::Memory::Shared,
-        });
+        let sprite_buffer = SharedGpuBuffer::create(
+            &context,
+            "gpui-renku-sprites-buf",
+            MAX_SPRITES * std::mem::size_of::<GpuSprite>(),
+        );
 
-        let poly_buffer = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-poly-buf",
-            size: (MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>()) as u64,
-            memory: gpu::Memory::Shared,
-        });
+        let poly_buffer = SharedGpuBuffer::create(
+            &context,
+            "gpui-renku-poly-buf",
+            MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>(),
+        );
 
-        let atlas_staging = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-atlas-staging",
-            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64),
-            memory: gpu::Memory::Shared,
-        });
+        let atlas_staging = SharedGpuBuffer::create(
+            &context,
+            "gpui-renku-atlas-staging",
+            (ATLAS_DIM as usize) * (ATLAS_DIM as usize),
+        );
 
         let atlas_texture = context.create_texture(gpu::TextureDesc {
             name: "gpui-renku-atlas-tex",
@@ -1171,7 +1359,7 @@ impl RenkuBladeRenderer {
         let disable_overlay = std::env::var("RENKU_DISABLE_3D_OVERLAY")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let trace_gpu = std::env::var_os("RENKU_GPU_TRACE").is_some();
-        let (target, target_view, readback, bytes_per_row, readback_capacity, scanout_slots) =
+        let (target, target_view, readback, bytes_per_row, scanout_slots) =
             Self::alloc_targets(&context, w, h, disable_overlay);
 
         Ok(Self {
@@ -1195,7 +1383,6 @@ impl RenkuBladeRenderer {
             target,
             target_view,
             readback,
-            readback_capacity,
             scanout_slots,
             scanout_slot_idx: 0,
             scanout_slots_presented: false,
@@ -1208,6 +1395,8 @@ impl RenkuBladeRenderer {
             text_config: TextRenderConfig::default(),
             last_sync_point: None,
             device_lost: false,
+            scratch: SceneFrameScratch::new(),
+            logged_truncation: false,
         })
     }
 
@@ -1227,11 +1416,11 @@ impl RenkuBladeRenderer {
     }
 
     fn create_poly_page(context: &gpu::Context) -> PolyAtlasGpuPage {
-        let staging = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-poly-staging",
-            size: (ATLAS_DIM as u64) * (ATLAS_DIM as u64) * 4,
-            memory: gpu::Memory::Shared,
-        });
+        let staging = SharedGpuBuffer::create(
+            context,
+            "gpui-renku-poly-staging",
+            (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4,
+        );
         let texture = context.create_texture(gpu::TextureDesc {
             name: "gpui-renku-poly-tex",
             format: gpu::TextureFormat::Bgra8Unorm,
@@ -1344,9 +1533,8 @@ impl RenkuBladeRenderer {
     ) -> (
         gpu::Texture,
         gpu::TextureView,
-        gpu::Buffer,
+        SharedGpuBuffer,
         u32,
-        usize,
         Option<[ScanoutSlot; 2]>,
     ) {
         let bytes_per_row = align_up(width * 4, 256);
@@ -1375,11 +1563,7 @@ impl RenkuBladeRenderer {
                 subresources: &gpu::TextureSubresources::default(),
             },
         );
-        let readback = context.create_buffer(gpu::BufferDesc {
-            name: "gpui-renku-readback",
-            size: readback_capacity as u64,
-            memory: gpu::Memory::Shared,
-        });
+        let readback = SharedGpuBuffer::create(context, "gpui-renku-readback", readback_capacity);
         let scanout_slots =
             Self::alloc_scanout_slots(context, width, height, bytes_per_row, disable_overlay);
         (
@@ -1387,7 +1571,6 @@ impl RenkuBladeRenderer {
             target_view,
             readback,
             bytes_per_row,
-            readback_capacity,
             scanout_slots,
         )
     }
@@ -1425,14 +1608,23 @@ impl RenkuBladeRenderer {
     }
 
     /// Lifetime-bound read from `self.readback` (cannot outlive `&self` or survive `resize()`).
+    /// Returns `&[]` whenever the device is lost or an in-flight GPU transfer
+    /// has not completed, preventing DMA data-race UB.
     fn readback_bytes(&self, len: usize) -> &[u8] {
-        let n = len.min(self.readback_capacity);
-        let ptr = self.readback.data();
-        assert!(!ptr.is_null(), "Blade readback GPU buffer pointer is null");
-        // SAFETY: `self.readback` is a live `Memory::Shared` buffer owned by
-        // `self` of `self.readback_capacity` bytes whose GPU transfer completed
-        // (`wait_for` succeeded) before this borrow; tying the lifetime to
-        // `&self` prevents `resize()` or `Drop` while the slice is borrowed.
+        let n = len.min(self.readback.capacity);
+        let ptr = self.readback.raw.data();
+        if !can_readback_safely(
+            self.device_lost,
+            self.last_sync_point.is_some(),
+            n,
+            ptr.is_null(),
+        ) {
+            return &[];
+        }
+        // SAFETY: `can_readback_safely` verified `!self.device_lost`,
+        // `self.last_sync_point.is_none()` (no GPU DMA transfer is in flight),
+        // `ptr` is non-null, and `n <= self.readback.capacity`; tying the
+        // lifetime to `&self` prevents `resize()` or `Drop` while borrowed.
         unsafe { std::slice::from_raw_parts(ptr, n) }
     }
 
@@ -1454,14 +1646,13 @@ impl RenkuBladeRenderer {
         }
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
-        self.context.destroy_buffer(self.readback);
-        let (target, target_view, readback, bytes_per_row, readback_capacity, scanout_slots) =
+        self.readback.destroy(&self.context);
+        let (target, target_view, readback, bytes_per_row, scanout_slots) =
             Self::alloc_targets(&self.context, w, h, self.disable_overlay);
         self.target = target;
         self.target_view = target_view;
         self.target_initialized = false;
         self.readback = readback;
-        self.readback_capacity = readback_capacity;
         self.scanout_slots = scanout_slots;
         self.scanout_slot_idx = 0;
         self.scanout_slots_presented = false;
@@ -1500,7 +1691,7 @@ impl RenkuBladeRenderer {
                     origin: [0, 0, 0],
                 },
                 gpu::BufferPiece {
-                    buffer: self.readback,
+                    buffer: self.readback.raw,
                     offset: 0,
                 },
                 self.bytes_per_row,
@@ -1534,90 +1725,49 @@ impl RenkuBladeRenderer {
             return (None, false);
         }
         let t_enc0 = std::time::Instant::now();
-        let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
-            .quads
-            .iter()
-            .take(MAX_QUADS)
-            .map(|q| (q.order, quad_to_gpu(q)))
-            .collect();
-        order_and_quad.sort_by_key(|(order, _)| *order);
-        let quad_orders: Vec<u32> = order_and_quad.iter().map(|(o, _)| *o).collect();
-        let quads: Vec<GpuQuad> = order_and_quad.into_iter().map(|(_, q)| q).collect();
-
-        if !quads.is_empty() {
-            let bytes = bytemuck::cast_slice(&quads);
-            write_shared_buffer(
-                &self.context,
-                self.quad_buffer,
-                MAX_QUADS * std::mem::size_of::<GpuQuad>(),
-                bytes,
-            );
-        }
-
-        let snap = self.text_config.snap_to_pixels;
-        let mut order_and_sprite: Vec<(u32, GpuSprite)> = scene
-            .monochrome_sprites
-            .iter()
-            .take(MAX_SPRITES)
-            .map(|s| (s.order, sprite_to_gpu(s, snap)))
-            .collect();
-        order_and_sprite.sort_by_key(|(order, _)| *order);
-        let sprite_orders: Vec<u32> = order_and_sprite.iter().map(|(o, _)| *o).collect();
-        let sprites: Vec<GpuSprite> = order_and_sprite.into_iter().map(|(_, s)| s).collect();
-
-        if !sprites.is_empty() {
-            let bytes = bytemuck::cast_slice(&sprites);
-            write_shared_buffer(
-                &self.context,
-                self.sprite_buffer,
-                MAX_SPRITES * std::mem::size_of::<GpuSprite>(),
-                bytes,
-            );
-        }
-
         let needed_poly_pages = atlas.poly_page_count().clamp(1, MAX_POLY_PAGES);
         while self.poly_pages.len() < needed_poly_pages {
             self.poly_pages.push(Self::create_poly_page(&self.context));
         }
 
         let max_page_idx = self.poly_pages.len().saturating_sub(1);
-        let mut order_and_poly: Vec<(u32, usize, GpuSprite)> = scene
-            .polychrome_sprites
-            .iter()
-            .take(MAX_POLY_SPRITES)
-            .map(|s| {
-                let page = (s.tile.texture_id.index as usize).min(max_page_idx);
-                (s.order, page, poly_sprite_to_gpu(s))
-            })
-            .collect();
-        order_and_poly.sort_by_key(|(order, _, _)| *order);
-        let poly_orders: Vec<(u32, usize)> = order_and_poly
-            .iter()
-            .map(|(o, page, _)| (*o, *page))
-            .collect();
-        let poly_sprites: Vec<GpuSprite> =
-            order_and_poly.into_iter().map(|(_, _, s)| s).collect();
-        let draw_batches = build_draw_batches(&quad_orders, &poly_orders, &sprite_orders);
-
-        if !poly_sprites.is_empty() {
-            let bytes = bytemuck::cast_slice(&poly_sprites);
-            write_shared_buffer(
-                &self.context,
-                self.poly_buffer,
-                MAX_POLY_SPRITES * std::mem::size_of::<GpuSprite>(),
-                bytes,
+        let truncated = self.scratch.prepare(
+            scene,
+            self.text_config.snap_to_pixels,
+            max_page_idx,
+            Some((MAX_QUADS, MAX_SPRITES, MAX_POLY_SPRITES)),
+        );
+        if truncated && !self.logged_truncation {
+            self.logged_truncation = true;
+            eprintln!(
+                "  [gpui-renku] warning: scene primitive count exceeded GPU buffer caps \
+                 (quads={}/{MAX_QUADS}, sprites={}/{MAX_SPRITES}, poly={}/{MAX_POLY_SPRITES})",
+                scene.quads.len(),
+                scene.monochrome_sprites.len(),
+                scene.polychrome_sprites.len(),
             );
         }
 
+        if !self.scratch.quads.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.scratch.quads);
+            write_shared_buffer(&self.context, &self.quad_buffer, bytes);
+        }
+        if !self.scratch.sprites.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.scratch.sprites);
+            write_shared_buffer(&self.context, &self.sprite_buffer, bytes);
+        }
+        if !self.scratch.poly_sprites.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.scratch.poly_sprites);
+            write_shared_buffer(&self.context, &self.poly_buffer, bytes);
+        }
+
         let mut upload_atlas: Option<AtlasSubrectUpload> = None;
-        let mono_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize);
-        atlas.upload_dirty_region(|rect, pixels| {
-            upload_atlas =
-                stage_atlas_subrect(&self.context, self.atlas_staging, mono_cap, pixels, 1, rect);
+        atlas.upload_dirty_region_checked(|rect, pixels| {
+            upload_atlas = stage_atlas_subrect(&self.context, &self.atlas_staging, pixels, 1, rect);
+            upload_atlas.is_some()
         });
 
         let mut poly_uploads: Vec<(usize, AtlasSubrectUpload)> = Vec::new();
-        let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
         atlas.upload_polychrome_dirty_regions_checked(|page_idx, rect, pixels| {
             if page_idx >= MAX_POLY_PAGES {
                 return false;
@@ -1626,14 +1776,8 @@ impl RenkuBladeRenderer {
                 self.poly_pages.push(Self::create_poly_page(&self.context));
             }
             if let Some(gpu_page) = self.poly_pages.get(page_idx)
-                && let Some(up) = stage_atlas_subrect(
-                    &self.context,
-                    gpu_page.staging,
-                    poly_cap,
-                    pixels,
-                    4,
-                    rect,
-                )
+                && let Some(up) =
+                    stage_atlas_subrect(&self.context, &gpu_page.staging, pixels, 4, rect)
             {
                 poly_uploads.push((page_idx, up));
                 true
@@ -1703,11 +1847,13 @@ impl RenkuBladeRenderer {
             _pad: [0.0, 0.0],
         };
 
-        let batch_count = draw_batches.len();
+        let batch_count = self.scratch.draw_batches.len();
         let fast_opaque_backdrop = matches!(
-            draw_batches.first(),
+            self.scratch.draw_batches.first(),
             Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
-        ) && quads
+        ) && self
+            .scratch
+            .quads
             .first()
             .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
 
@@ -1727,7 +1873,7 @@ impl RenkuBladeRenderer {
                     depth_stencil: None,
                 },
             );
-            for (batch_idx, batch) in draw_batches.into_iter().enumerate() {
+            for (batch_idx, &batch) in self.scratch.draw_batches.iter().enumerate() {
                 match batch {
                     DrawBatch::Quads { mut start, mut count } => {
                         if batch_idx == 0 && fast_opaque_backdrop {
@@ -1826,7 +1972,7 @@ impl RenkuBladeRenderer {
                     origin: [0, 0, 0],
                 },
                 gpu::BufferPiece {
-                    buffer: self.readback,
+                    buffer: self.readback.raw,
                     offset: 0,
                 },
                 self.bytes_per_row,
@@ -1856,9 +2002,9 @@ impl RenkuBladeRenderer {
                 "  [gpu-trace] {}x{} q={} s={} p={} batches={} fast_bg={} skip_rb={} did_rb={} enc={:.1}ms sub={:.1}ms wait={:.1}ms tot={:.1}ms",
                 self.width,
                 self.height,
-                quads.len(),
-                sprites.len(),
-                poly_sprites.len(),
+                self.scratch.quads.len(),
+                self.scratch.sprites.len(),
+                self.scratch.poly_sprites.len(),
                 batch_count,
                 fast_opaque_backdrop,
                 skip_readback,
@@ -1998,20 +2144,20 @@ impl Drop for RenkuBladeRenderer {
         self.destroy_scanout_slots();
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);
-        self.context.destroy_buffer(self.readback);
+        self.readback.destroy(&self.context);
         self.context.destroy_sampler(self.poly_sampler);
         for page in self.poly_pages.drain(..) {
             self.context.destroy_texture_view(page.view);
             self.context.destroy_texture(page.texture);
-            self.context.destroy_buffer(page.staging);
+            page.staging.destroy(&self.context);
         }
-        self.context.destroy_buffer(self.poly_buffer);
+        self.poly_buffer.destroy(&self.context);
         self.context.destroy_sampler(self.atlas_sampler);
         self.context.destroy_texture_view(self.atlas_view);
         self.context.destroy_texture(self.atlas_texture);
-        self.context.destroy_buffer(self.atlas_staging);
-        self.context.destroy_buffer(self.sprite_buffer);
-        self.context.destroy_buffer(self.quad_buffer);
+        self.atlas_staging.destroy(&self.context);
+        self.sprite_buffer.destroy(&self.context);
+        self.quad_buffer.destroy(&self.context);
         self.context.destroy_command_encoder(&mut self.encoder);
         self.context.destroy_render_pipeline(&mut self.poly_pipeline);
         self.context.destroy_render_pipeline(&mut self.sprite_pipeline);
@@ -2383,5 +2529,58 @@ mod tests {
         let mut clipped = full;
         clipped.clip = [10.0, 0.0, 2038.0, 1280.0];
         assert!(!is_opaque_fullscreen_backdrop(&clipped, 2048, 1280));
+    }
+
+    #[test]
+    fn readback_guard_rejects_inflight_sync_device_lost_zero_len_and_null_ptr() {
+        assert!(can_readback_safely(false, false, 16, false));
+        assert!(!can_readback_safely(true, false, 16, false));
+        assert!(!can_readback_safely(false, true, 16, false));
+        assert!(!can_readback_safely(false, false, 0, false));
+        assert!(!can_readback_safely(false, false, 16, true));
+    }
+
+    #[test]
+    fn scene_frame_scratch_reuses_buffers_caches_backgrounds_and_reports_truncation() {
+        let mut scratch = SceneFrameScratch::new();
+        let mut scene = Scene::default();
+        for i in 0..3u32 {
+            scene.quads.push(Quad {
+                order: 10 - i,
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(0.0),
+                        y: ScaledPixels(0.0),
+                    },
+                    size: Size {
+                        width: ScaledPixels(10.0),
+                        height: ScaledPixels(10.0),
+                    },
+                },
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: Point {
+                            x: ScaledPixels(0.0),
+                            y: ScaledPixels(0.0),
+                        },
+                        size: Size {
+                            width: ScaledPixels(100.0),
+                            height: ScaledPixels(100.0),
+                        },
+                    },
+                },
+                background: gpui::rgba(0x336698ff).into(),
+                border_color: Hsla::transparent_black(),
+                corner_radii: Default::default(),
+                border_widths: Default::default(),
+                border_style: Default::default(),
+            });
+        }
+        assert!(scratch.prepare(&scene, true, 0, Some((2, 10, 10))));
+        assert_eq!(scratch.quads.len(), 2);
+        assert_eq!(scratch.bg_cache.len(), 1);
+        assert!(!scratch.prepare(&scene, true, 0, None));
+        assert_eq!(scratch.quads.len(), 3);
+        assert_eq!(scratch.bg_cache.len(), 1);
     }
 }

@@ -77,6 +77,9 @@ fn sanitize_stop_offset(off: f32) -> f32 {
     }
 }
 
+/// Maximum vertical gradient strip count (prevents OOM from huge callers).
+const MAX_GRADIENT_STEPS: usize = 8192;
+
 /// Exact port of Haiku `Painter::_MakeGradient` (`Painter.cpp:2254`) for
 /// vertical `BGradientLinear` fills, vectorized 4 rows at a time via `f32x4`
 /// SIMD. Stop offsets are in `0.0..=255.0`.
@@ -84,7 +87,7 @@ pub fn haiku_vertical_gradient(stops: &[(u32, f32)], count: usize) -> Vec<u32> {
     if count == 0 || stops.is_empty() {
         return Vec::new();
     }
-    let count = count.min(i32::MAX as usize);
+    let count = count.min(MAX_GRADIENT_STEPS);
     let mut colors = vec![stops[0].0; count];
     let n = count as i32;
     let first_off = sanitize_stop_offset(stops[0].1);

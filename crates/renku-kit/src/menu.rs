@@ -303,6 +303,21 @@ pub fn renku_popup_menu<FS>(
 where
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
+    renku_popup_menu_items(theme, &state.items, Some(state.selected), width_px, on_select)
+}
+
+/// Slice-backed `BPopUpMenu` renderer (avoids cloning `Vec<MenuItem>` in
+/// `renku_menu_bar` dropdowns).
+pub fn renku_popup_menu_items<FS>(
+    theme: &HaikuTheme,
+    items: &[MenuItem],
+    selected: Option<usize>,
+    width_px: f32,
+    on_select: FS,
+) -> Div
+where
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
     let m = theme.metrics();
     let menu_bg = tint_color(theme.panel_bg, 0.92);
     let menu_border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
@@ -325,14 +340,14 @@ where
                 .py(px(3.0))
                 .flex()
                 .flex_col()
-                .children(state.items.iter().enumerate().map(|(idx, item)| match item {
+                .children(items.iter().enumerate().map(|(idx, item)| match item {
                     MenuItem::Separator => div()
                         .w_full()
                         .py(px(3.0))
                         .px(px(6.0))
                         .child(div().w_full().h(px(1.0)).bg(rgb(sep_col))),
                     MenuItem::Action { label, enabled } => {
-                        let is_selected = idx == state.selected;
+                        let is_selected = selected == Some(idx);
                         let bg = if is_selected {
                             theme.list_selected_bg
                         } else {

@@ -8,6 +8,8 @@
  * - Loads native HVIF icons via BNodeInfo::GetTrackerIcon() into BGRA32.
  */
 
+#include "renku_window_shim.h"
+
 #include <Application.h>
 #include <Bitmap.h>
 #include <Clipboard.h>
@@ -25,30 +27,6 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
-
-struct RenkuKitThemeRaw {
-	uint32_t panel_bg;
-	uint32_t panel_text;
-	uint32_t doc_bg;
-	uint32_t doc_text;
-	uint32_t control_bg;
-	uint32_t control_text;
-	uint32_t control_border;
-	uint32_t control_highlight;
-	uint32_t control_mark;
-	uint32_t navigation_base;
-	uint32_t list_bg;
-	uint32_t list_selected_bg;
-	uint32_t list_text;
-	uint32_t list_selected_text;
-	uint32_t scrollbar_thumb;
-	float    plain_font_size;
-	float    bold_font_size;
-	uint32_t double_arrows;
-	uint32_t proportional;
-	uint32_t knob_style;
-	uint32_t min_knob_size;
-};
 
 static uint32_t
 rgb_to_u32(rgb_color c)
@@ -69,17 +47,6 @@ u32_to_rgb(uint32_t c)
 	};
 	return out;
 }
-
-struct RenkuDesktopLayoutRaw {
-	float    screen_width;
-	float    screen_height;
-	int32_t  deskbar_location;
-	float    deskbar_left;
-	float    deskbar_top;
-	float    deskbar_right;
-	float    deskbar_bottom;
-	uint32_t deskbar_expanded;
-};
 
 extern "C" int32_t
 renku_kit_query_desktop_layout(RenkuDesktopLayoutRaw* out)

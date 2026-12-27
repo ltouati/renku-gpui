@@ -28,7 +28,10 @@ pub struct ChannelSliderState {
 impl ChannelSliderState {
     pub fn new(channels: Vec<f32>, orientation: Orientation) -> Self {
         Self {
-            channels: channels.into_iter().map(|v| v.clamp(0.0, 1.0)).collect(),
+            channels: channels
+                .into_iter()
+                .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+                .collect(),
             orientation,
             min_limit: 0.0,
             max_limit: 1.0,
@@ -62,7 +65,9 @@ impl ChannelControl for ChannelSliderState {
     }
 
     fn set_channel_value(&mut self, channel: usize, value: f32) {
-        if let Some(slot) = self.channels.get_mut(channel) {
+        if let Some(slot) = self.channels.get_mut(channel)
+            && value.is_finite()
+        {
             *slot = value.clamp(self.min_limit, self.max_limit);
         }
     }
@@ -72,11 +77,17 @@ impl ChannelControl for ChannelSliderState {
     }
 
     fn set_limits(&mut self, min: f32, max: f32) {
-        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let clean_min = if min.is_finite() { min } else { 0.0 };
+        let clean_max = if max.is_finite() { max } else { clean_min };
+        let (lo, hi) = if clean_min <= clean_max {
+            (clean_min, clean_max)
+        } else {
+            (clean_max, clean_min)
+        };
         self.min_limit = lo;
         self.max_limit = hi;
         for ch in &mut self.channels {
-            *ch = ch.clamp(lo, hi);
+            *ch = if ch.is_finite() { ch.clamp(lo, hi) } else { lo };
         }
     }
 }

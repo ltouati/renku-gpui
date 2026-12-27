@@ -16,11 +16,13 @@ use gpui::{
 use parking_lot::Mutex;
 use renku_window::{App as RenkuApp, WindowFlags};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct RenkuKeyboardLayout;
 
@@ -35,40 +37,75 @@ impl PlatformKeyboardLayout for RenkuKeyboardLayout {
 }
 
 pub struct RenkuPlatform {
-    inbox: RefCell<MainLoopInbox>,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
-    text_system: Arc<dyn PlatformTextSystem>,
-    display: Rc<RenkuDisplay>,
-    // IMPORTANT: `windows` MUST be declared before `shared_gpu_context` and
-    // `native_app` so all window GPU resources and BWindows are destroyed
-    // before the shared Vulkan context and BApplication shut down.
+    // IMPORTANT: Drop order matters:
+    // 1. `windows` & `shared_gpu_context` drop first so all BWindows and GPU
+    //    resources are destroyed while `native_app` is still alive.
+    // 2. `background_executor` / `foreground_executor` / `dispatcher` shut down
+    //    and join all background worker threads BEFORE `inbox` drops so workers
+    //    never observe a closed main inbox during normal shutdown.
+    // 3. `inbox` drops main-thread-affine pending runnables on the main thread.
+    // 4. `native_app` shuts down BApplication last.
     windows: RefCell<Vec<Rc<RenkuWindow>>>,
     shared_gpu_context: RefCell<Option<Arc<blade_graphics::Context>>>,
+    background_executor: BackgroundExecutor,
+    foreground_executor: ForegroundExecutor,
+    dispatcher: Arc<RenkuDispatcher>,
+    inbox: RefCell<MainLoopInbox>,
+    text_system: Arc<dyn PlatformTextSystem>,
+    display: Rc<RenkuDisplay>,
     native_app: Option<RenkuApp>,
     headless_frames: Option<u32>,
     use_software_renderer: bool,
     clipboard: RefCell<Option<ClipboardItem>>,
     on_quit_cb: RefCell<Option<Box<dyn FnMut() -> bool>>>,
     next_window_flags: Cell<u32>,
+    window_flags_nonce: u64,
+    next_window_flag_id: Cell<u64>,
+    pending_window_flags: RefCell<HashMap<u64, (WindowFlags, Option<String>)>>,
     quit_requested: Cell<bool>,
 }
 
-const WINDOW_FLAGS_APP_ID_PREFIX: &str = "\x1frenku-window-flags:";
-
-fn encode_window_flags_in_app_id(flags: WindowFlags, orig: Option<String>) -> String {
-    match orig {
-        Some(orig) if !orig.is_empty() => {
-            format!("{WINDOW_FLAGS_APP_ID_PREFIX}{:08x}\x1f{orig}", flags.0)
-        }
-        _ => format!("{WINDOW_FLAGS_APP_ID_PREFIX}{:08x}", flags.0),
+impl Drop for RenkuPlatform {
+    fn drop(&mut self) {
+        // Ensure all background workers finish cleanly while `self.inbox` is
+        // still alive (avoiding post-shutdown drop-affinity leaks).
+        self.dispatcher.shutdown();
     }
 }
 
-fn decode_window_flags_from_app_id(app_id: Option<&str>) -> Option<WindowFlags> {
-    let rest = app_id?.strip_prefix(WINDOW_FLAGS_APP_ID_PREFIX)?;
-    let hex = rest.split('\x1f').next()?;
-    u32::from_str_radix(hex, 16).ok().map(WindowFlags)
+const WINDOW_FLAGS_TOKEN_PREFIX: &str = "\x1frenku-wf:";
+static PLATFORM_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn make_platform_nonce() -> u64 {
+    let seq = PLATFORM_NONCE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let addr = (&seq as *const u64) as usize as u64;
+    let mut x = nanos ^ addr.rotate_left(17) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn encode_window_flags_token(nonce: u64, id: u64) -> String {
+    format!("{WINDOW_FLAGS_TOKEN_PREFIX}{nonce:016x}:{id:016x}")
+}
+
+fn parse_window_flags_token(app_id: Option<&str>, expected_nonce: u64) -> Option<u64> {
+    let rest = app_id?.strip_prefix(WINDOW_FLAGS_TOKEN_PREFIX)?;
+    let (nonce_hex, id_hex) = rest.split_once(':')?;
+    if nonce_hex.len() != 16 || id_hex.len() != 16 {
+        return None;
+    }
+    let nonce = u64::from_str_radix(nonce_hex, 16).ok()?;
+    if nonce != expected_nonce {
+        return None;
+    }
+    u64::from_str_radix(id_hex, 16).ok()
 }
 
 impl RenkuPlatform {
@@ -102,19 +139,23 @@ impl RenkuPlatform {
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         Rc::new(Self {
-            inbox: RefCell::new(inbox),
+            windows: RefCell::new(Vec::new()),
+            shared_gpu_context: RefCell::new(None),
             background_executor,
             foreground_executor,
+            dispatcher,
+            inbox: RefCell::new(inbox),
             text_system: Arc::new(RenkuTextSystem::new()),
             display: Rc::new(RenkuDisplay::primary()),
             native_app,
             headless_frames,
             use_software_renderer,
-            windows: RefCell::new(Vec::new()),
-            shared_gpu_context: RefCell::new(None),
             clipboard: RefCell::new(None),
             on_quit_cb: RefCell::new(None),
             next_window_flags: Cell::new(0),
+            window_flags_nonce: make_platform_nonce(),
+            next_window_flag_id: Cell::new(1),
+            pending_window_flags: RefCell::new(HashMap::new()),
             quit_requested: Cell::new(false),
         })
     }
@@ -126,12 +167,13 @@ impl RenkuPlatform {
     /// Supplies extra native `WindowFlags` (e.g. `DESKBAR`, `ALL_WORKSPACES`,
     /// `AVOID_FOCUS`) consumed once by the next `open_window()` call.
     pub fn set_next_window_flags(&self, flags: WindowFlags) {
-        self.next_window_flags.set(flags.0);
+        self.next_window_flags.set(flags.sanitized().0);
     }
 
     /// Opens a GPUI window with explicit native `WindowFlags` bound directly to
-    /// this window open request (safe across GPUI's async `open_window` task
-    /// queue and interleaved concurrent window opens).
+    /// this window open request via an out-of-band per-platform nonce token
+    /// (safe across GPUI's async `open_window` task queue, immune to `app_id`
+    /// flag spoofing, and restoring the caller's original `app_id`).
     pub fn open_window_with_flags<V: 'static + gpui::Render>(
         &self,
         flags: WindowFlags,
@@ -139,7 +181,16 @@ impl RenkuPlatform {
         cx: &mut gpui::App,
         build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
     ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<V>>> {
-        options.app_id = Some(encode_window_flags_in_app_id(flags, options.app_id.take()));
+        // Clear any stale legacy `set_next_window_flags` bit so it cannot bleed
+        // onto a subsequent plain `open_window` call.
+        self.next_window_flags.set(0);
+        let id = self.next_window_flag_id.get();
+        self.next_window_flag_id.set(id.wrapping_add(1).max(1));
+        let orig_app_id = options.app_id.take();
+        self.pending_window_flags
+            .borrow_mut()
+            .insert(id, (flags.sanitized(), orig_app_id));
+        options.app_id = Some(encode_window_flags_token(self.window_flags_nonce, id));
         cx.open_window(options, build)
     }
 
@@ -219,6 +270,7 @@ impl Platform for RenkuPlatform {
 
         let start = Instant::now();
         let mut frame_idx = 0u32;
+        let mut tick_windows: Vec<Rc<RenkuWindow>> = Vec::new();
 
         loop {
             let tick_start = Instant::now();
@@ -245,13 +297,14 @@ impl Platform for RenkuPlatform {
                 self.quit_requested.set(false);
             }
 
-            let windows: Vec<Rc<RenkuWindow>> = self.windows.borrow().clone();
-            if windows.is_empty() {
+            tick_windows.clear();
+            tick_windows.extend(self.windows.borrow().iter().cloned());
+            if tick_windows.is_empty() {
                 break;
             }
 
             let force_headless = self.headless_frames.is_some();
-            for w in &windows {
+            for w in &tick_windows {
                 w.flush_pending_resize();
                 if w.poll_and_dispatch_events() {
                     w.flush_pending_resize();
@@ -276,7 +329,7 @@ impl Platform for RenkuPlatform {
             if let Some(limit) = self.headless_frames {
                 if frame_idx >= limit {
                     let elapsed = start.elapsed();
-                    if let Some(w) = windows.first() {
+                    if let Some(w) = tick_windows.first() {
                         let st = w.state.lock();
                         println!(
                             "  [PASS] GPUI rendered {} frames ({} quads, {} glyph sprites/frame) in {:.2} ms ({:.2} ms/frame)",
@@ -301,10 +354,11 @@ impl Platform for RenkuPlatform {
                     rem = rem.min(until);
                 }
                 if !rem.is_zero() {
-                    std::thread::sleep(rem);
+                    self.inbox.borrow_mut().wait_for_work(rem);
                 }
             }
         }
+        tick_windows.clear();
 
         // Batch-close all native BWindows cleanly with a single shared VSync wait
         // for any active 3D underlays, firing close callbacks before BApplication exits.
@@ -354,10 +408,17 @@ impl Platform for RenkuPlatform {
     fn open_window(
         &self,
         handle: AnyWindowHandle,
-        options: WindowParams,
+        mut options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let extra = decode_window_flags_from_app_id(options.app_id.as_deref())
-            .unwrap_or_else(|| WindowFlags(self.next_window_flags.replace(0)));
+        let extra = if let Some(id) =
+            parse_window_flags_token(options.app_id.as_deref(), self.window_flags_nonce)
+            && let Some((flags, orig_app_id)) = self.pending_window_flags.borrow_mut().remove(&id)
+        {
+            options.app_id = orig_app_id;
+            flags.sanitized()
+        } else {
+            WindowFlags(self.next_window_flags.replace(0)).sanitized()
+        };
         let existing_ctx = self.shared_gpu_context.borrow().clone();
         let win = Rc::new(RenkuWindow::new(
             handle,
@@ -378,7 +439,11 @@ impl Platform for RenkuPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        if renku_window::is_system_dark() {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }
     }
 
     fn open_url(&self, _url: &str) {}
@@ -532,9 +597,10 @@ impl PlatformWindow for WindowProxy {
     }
     fn resize(&mut self, size: gpui::Size<gpui::Pixels>) {
         let origin = self.0.state.lock().bounds.origin;
-        let w = f32::from(size.width).round().max(1.0) as u32;
-        let h = f32::from(size.height).round().max(1.0) as u32;
-        self.0.set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
+        let w = crate::window::sanitize_logical_dim(f32::from(size.width));
+        let h = crate::window::sanitize_logical_dim(f32::from(size.height));
+        self.0
+            .set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
     }
     fn scale_factor(&self) -> f32 {
         self.0.scale_factor()
@@ -730,10 +796,13 @@ mod tests {
                 ..Default::default()
             };
 
-            // Queue an interleaved plain window + two flagged windows BEFORE awaiting any.
+            // Queue an interleaved plain window + forged app_id window + two flagged windows.
             let t_plain = cx.open_window(mk_opts(), |_, cx| cx.new(|_| DummyView));
+            let mut forged_opts = mk_opts();
+            forged_opts.app_id = Some("\x1frenku-window-flags:ffffffff".to_string());
+            let t_forged = cx.open_window(forged_opts, |_, cx| cx.new(|_| DummyView));
             let t_deskbar = plat_for_run.open_window_with_flags(
-                deskbar_flags,
+                WindowFlags(deskbar_flags.0 | (1 << 30)),
                 mk_opts(),
                 cx,
                 |_, cx| cx.new(|_| DummyView),
@@ -749,12 +818,19 @@ mod tests {
             let done = verified_cb.clone();
             cx.spawn(async move |_| {
                 let h_plain = t_plain.await.expect("plain window");
+                let h_forged = t_forged.await.expect("forged window");
                 let h_deskbar = t_deskbar.await.expect("deskbar window");
                 let h_popup = t_popup.await.expect("popup window");
 
                 let f_plain = plat_check
                     .find_window_for_test(h_plain.into())
                     .expect("plain")
+                    .state
+                    .lock()
+                    .extra_flags;
+                let f_forged = plat_check
+                    .find_window_for_test(h_forged.into())
+                    .expect("forged")
                     .state
                     .lock()
                     .extra_flags;
@@ -772,7 +848,8 @@ mod tests {
                     .extra_flags;
 
                 assert_eq!(f_plain.0, 0);
-                assert_eq!(f_deskbar.0, deskbar_flags.0);
+                assert_eq!(f_forged.0, 0, "forged app_id must not spoof native flags");
+                assert_eq!(f_deskbar.0, deskbar_flags.0, "unknown flag bits must be masked");
                 assert_eq!(f_popup.0, popup_flags.0);
                 done.set(true);
             })

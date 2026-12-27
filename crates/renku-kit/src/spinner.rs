@@ -21,6 +21,8 @@ pub struct SpinnerState {
     pub precision: usize,
 }
 
+const MAX_SPINNER_PRECISION: usize = 16;
+
 impl SpinnerState {
     pub fn integer(value: i64, min: i64, max: i64) -> Self {
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
@@ -52,7 +54,7 @@ impl SpinnerState {
             min: lo,
             max: hi,
             step: clean_step,
-            precision,
+            precision: precision.min(MAX_SPINNER_PRECISION),
         }
     }
 
@@ -65,10 +67,11 @@ impl SpinnerState {
     }
 
     pub fn formatted(&self) -> String {
-        if self.precision == 0 {
+        let prec = self.precision.min(MAX_SPINNER_PRECISION);
+        if prec == 0 {
             format!("{}", self.value.round() as i64)
         } else {
-            format!("{:.*}", self.precision, self.value)
+            format!("{:.*}", prec, self.value)
         }
     }
 }

@@ -22,9 +22,14 @@ pub struct StatusBarState {
 
 impl StatusBarState {
     pub fn new(label: impl Into<String>, max_value: f32) -> Self {
+        let clean_max = if max_value.is_finite() {
+            max_value.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             value: 0.0,
-            max_value: max_value.max(0.0),
+            max_value: clean_max,
             label: label.into(),
             trailing_label: String::new(),
         }
@@ -36,14 +41,22 @@ impl StatusBarState {
     }
 
     pub fn fraction(&self) -> f32 {
-        if self.max_value <= 0.0 {
+        if !self.max_value.is_finite() || self.max_value <= 0.0 || !self.value.is_finite() {
             return 0.0;
         }
         (self.value / self.max_value).clamp(0.0, 1.0)
     }
 
     pub fn set_value(&mut self, value: f32) {
-        self.value = value.clamp(0.0, self.max_value);
+        if !value.is_finite() {
+            return;
+        }
+        let max = if self.max_value.is_finite() {
+            self.max_value.max(0.0)
+        } else {
+            0.0
+        };
+        self.value = value.clamp(0.0, max);
     }
 
     pub fn update(&mut self, delta: f32) {

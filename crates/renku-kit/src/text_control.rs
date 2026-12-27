@@ -143,18 +143,32 @@ impl TextInputState {
         if self.cursor_chars == 0 {
             return false;
         }
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut new_cursor = self.cursor_chars;
-        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        let start = self.byte_index_of_char(new_cursor);
         let end = self.byte_index_of_char(self.cursor_chars);
+        let prefix = &self.text[..end];
+        let mut iter = prefix.char_indices().rev().peekable();
+        let mut removed_chars = 0usize;
+        let mut start = end;
+        while let Some(&(idx, ch)) = iter.peek() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            start = idx;
+            removed_chars += 1;
+            iter.next();
+        }
+        while let Some(&(idx, ch)) = iter.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            start = idx;
+            removed_chars += 1;
+            iter.next();
+        }
+        if removed_chars == 0 {
+            return false;
+        }
         self.text.replace_range(start..end, "");
-        self.cursor_chars = new_cursor;
+        self.cursor_chars = self.cursor_chars.saturating_sub(removed_chars);
         self.last_activity = Instant::now();
         true
     }

@@ -74,12 +74,13 @@ pub use layout::{
 pub use list_view::{ListItem, ListSelectionMode, ListViewState, StringItem, renku_list_view};
 pub use menu::{
     MenuFieldState, MenuItem, renku_menu_field, renku_menu_field_with_state, renku_popup_menu,
+    renku_popup_menu_items,
 };
 pub use menu_bar::{MenuBarState, TopMenu, renku_menu_bar};
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
 pub use os_util::{
-    atomic_write_private, create_private_dir_all, read_bounded_file_nofollow, safe_locale_code,
-    user_home_dir,
+    atomic_write_private, create_private_dir_all, read_bounded_bytes_nofollow,
+    read_bounded_file_nofollow, safe_locale_code, user_home_dir,
 };
 pub use outline_list::{OutlineListState, OutlineNode, renku_outline_list};
 pub use scroll_view::{BorderStyle, renku_scroll_view};
@@ -97,3 +98,56 @@ pub use theme::{
     apply_system_appearance, relative_luminance, resolve_appearance_theme, tint_color,
     validated_icon_buf_len, wcag_contrast_ratio,
 };
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn widgets_tolerate_non_finite_and_extreme_bounds_without_panic_or_oom() {
+        // ScrollBarState overflow & NaN safety
+        let mut sb = ScrollBarState::with_bounds(usize::MAX, 10);
+        sb.scroll_by(isize::MAX);
+        sb.scroll_by(isize::MIN);
+        sb.ensure_visible(usize::MAX);
+        sb.begin_drag(f32::NAN);
+        assert!(!sb.is_dragging());
+        sb.begin_drag(10.0);
+        assert!(!sb.drag_to(f32::NAN, 100.0));
+        assert!(!sb.drag_to(20.0, f32::NAN));
+        let (top, h, travel) = sb.thumb_geometry(f32::NAN, true, f32::NAN);
+        assert!(top.is_finite() && h.is_finite() && travel.is_finite());
+
+        // SliderState NaN limits & begin_drag
+        let mut sl = SliderState::with_limits(f32::NAN, f32::NAN, f32::INFINITY);
+        assert!(sl.value.is_finite() && sl.min.is_finite() && sl.max.is_finite());
+        let v = sl.begin_drag(f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+        assert!(v.is_finite());
+
+        // ChannelSliderState NaN limits
+        let mut cs = ChannelSliderState::new(vec![f32::NAN, 0.5], Orientation::Horizontal);
+        cs.set_limits(f32::NAN, f32::INFINITY);
+        cs.set_channel_value(0, f32::NAN);
+        assert!(cs.normalized_value(0).is_finite());
+
+        // StatusBarState NaN max_value & value
+        let mut st = StatusBarState::new("Work", f32::NAN);
+        st.set_value(f32::NAN);
+        st.set_value(50.0);
+        assert_eq!(st.fraction(), 0.0);
+
+        // SplitViewState & renku_splitter infinite length cap
+        let sv = SplitViewState::new(Orientation::Horizontal, f32::NAN);
+        assert!(sv.ratio.is_finite());
+        let theme = HaikuTheme::default();
+        let _ = renku_splitter(&theme, Orientation::Horizontal, f32::INFINITY, 7.0, false);
+
+        // Gradient cap prevents multi-GiB allocation
+        let grad = haiku_vertical_gradient(&[(0x112233, 0.0), (0x445566, 255.0)], usize::MAX);
+        assert_eq!(grad.len(), 8192);
+
+        // SpinnerState extreme precision cap
+        let sp = SpinnerState::decimal(1.2345, 0.0, 10.0, 0.1, 1_000_000);
+        assert!(sp.formatted().len() < 32);
+    }
+}

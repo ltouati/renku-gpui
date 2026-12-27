@@ -42,6 +42,13 @@ pub struct DesktopLayoutRaw {
     pub deskbar_expanded: u32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<DesktopLayoutRaw>() == 32);
+    assert!(std::mem::align_of::<DesktopLayoutRaw>() == 4);
+    assert!(std::mem::offset_of!(DesktopLayoutRaw, deskbar_location) == 8);
+    assert!(std::mem::offset_of!(DesktopLayoutRaw, deskbar_expanded) == 28);
+};
+
 /// Raw system theme palette, font metrics, and scrollbar preferences queried
 /// from live Haiku/RenkuOS `ui_color()`, `be_plain_font`, and `get_scroll_bar_info()`.
 #[repr(C)]
@@ -70,6 +77,13 @@ pub struct SystemThemeRaw {
     pub min_knob_size: u32,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<SystemThemeRaw>() == 84);
+    assert!(std::mem::align_of::<SystemThemeRaw>() == 4);
+    assert!(std::mem::offset_of!(SystemThemeRaw, plain_font_size) == 60);
+    assert!(std::mem::offset_of!(SystemThemeRaw, min_knob_size) == 80);
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFlags(pub u32);
 
@@ -86,11 +100,47 @@ impl WindowFlags {
     /// Haiku's native Deskbar and floating popups).
     pub const SHADOW: Self = Self(1 << 6);
 
+    /// Bitmask of all defined native `RenkuWindowFlags` bits.
+    pub const ALL_KNOWN_BITS: u32 = Self::BORDERLESS.0
+        | Self::FLOATING.0
+        | Self::DESKBAR.0
+        | Self::ALL_WORKSPACES.0
+        | Self::AVOID_FOCUS.0
+        | Self::MATCH_SCREEN.0
+        | Self::SHADOW.0;
+
+    /// Masks off any unrecognized high flag bits before crossing the C-ABI boundary.
+    pub const fn sanitized(self) -> Self {
+        Self(self.0 & Self::ALL_KNOWN_BITS)
+    }
+
     /// Returns `true` when the native window should use `B_BORDERED_WINDOW_LOOK`
     /// so `app_server`'s compositor casts a soft drop shadow around a borderless
     /// panel or popup without adding a title tab.
     pub const fn uses_bordered_shadow_look(self) -> bool {
         (self.0 & Self::BORDERLESS.0) != 0 && (self.0 & Self::SHADOW.0) != 0
+    }
+}
+
+/// Typed semantic RenkuOS appearance mode matching `appearance_mode` (`InterfaceDefs.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SystemAppearanceMode {
+    Light = 0,
+    Dark = 1,
+    Auto = 2,
+}
+
+impl TryFrom<i32> for SystemAppearanceMode {
+    type Error = ();
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Light),
+            1 => Ok(Self::Dark),
+            2 => Ok(Self::Auto),
+            _ => Err(()),
+        }
     }
 }
 
@@ -123,6 +173,12 @@ struct RawEvent {
     key_code: u32,
     utf8: [u8; 8],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<RawEvent>() == 40);
+    assert!(std::mem::align_of::<RawEvent>() == 4);
+    assert!(std::mem::offset_of!(RawEvent, utf8) == 32);
+};
 
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
 fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
@@ -293,6 +349,8 @@ pub fn query_system_font(kind: SystemFontKind) -> Option<(String, String)> {
     {
         let mut fam = [0u8; 128];
         let mut sty = [0u8; 128];
+        // SAFETY: `fam` and `sty` are valid writable buffers of 128 bytes each;
+        // the C shim NUL-terminates within the provided capacities.
         let rc = unsafe {
             sys::renku_window_query_system_font(
                 kind as i32,
@@ -325,6 +383,8 @@ pub fn query_system_theme() -> Option<SystemThemeRaw> {
     #[cfg(target_os = "haiku")]
     {
         let mut raw = SystemThemeRaw::default();
+        // SAFETY: `&mut raw` is a valid, aligned pointer to `SystemThemeRaw`
+        // whose layout is compile-time verified against `RenkuKitThemeRaw`.
         let rc = unsafe { sys::renku_kit_query_theme(&mut raw) };
         if rc == 0 {
             return Some(raw);
@@ -338,6 +398,8 @@ pub fn query_desktop_layout() -> Option<DesktopLayoutRaw> {
     #[cfg(target_os = "haiku")]
     {
         let mut raw = DesktopLayoutRaw::default();
+        // SAFETY: `&mut raw` is a valid, aligned pointer to `DesktopLayoutRaw`
+        // whose layout is compile-time verified against `RenkuDesktopLayoutRaw`.
         let rc = unsafe { sys::renku_kit_query_desktop_layout(&mut raw) };
         if rc == 0 {
             return Some(raw);
@@ -350,6 +412,7 @@ pub fn query_desktop_layout() -> Option<DesktopLayoutRaw> {
 pub fn is_system_dark() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `renku_kit_is_dark` has no pointer preconditions and guards `be_app == nullptr`.
         unsafe { sys::renku_kit_is_dark() != 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -363,12 +426,19 @@ pub fn is_system_dark() -> bool {
 pub fn query_system_appearance_mode() -> i32 {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `renku_kit_get_appearance_mode` takes no pointers and checks `be_app`.
         unsafe { sys::renku_kit_get_appearance_mode() }
     }
     #[cfg(not(target_os = "haiku"))]
     {
         0
     }
+}
+
+/// Typed wrapper over [`query_system_appearance_mode`].
+pub fn system_appearance_mode() -> SystemAppearanceMode {
+    SystemAppearanceMode::try_from(query_system_appearance_mode())
+        .unwrap_or(SystemAppearanceMode::Light)
 }
 
 /// Sets the semantic RenkuOS appearance mode (`0 = Light`, `1 = Dark`, `2 = Auto`)
@@ -380,6 +450,7 @@ pub fn set_system_appearance_mode(mode: i32) -> bool {
     }
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `mode` is validated within `0..=2`; the shim checks `be_app` and symbol lookup.
         unsafe { sys::renku_kit_set_appearance_mode(mode) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -389,12 +460,18 @@ pub fn set_system_appearance_mode(mode: i32) -> bool {
     }
 }
 
+/// Typed wrapper over [`set_system_appearance_mode`].
+pub fn set_system_appearance(mode: SystemAppearanceMode) -> bool {
+    set_system_appearance_mode(mode as i32)
+}
+
 /// Queries the active RenkuOS accent color (`0xRRGGBB`), falling back to
 /// `B_CONTROL_HIGHLIGHT_COLOR` on older builds.
 pub fn query_system_accent_color() -> Option<u32> {
     #[cfg(target_os = "haiku")]
     {
         let mut rgb = 0u32;
+        // SAFETY: `&mut rgb` is a valid aligned out-pointer for a single `uint32_t`.
         if unsafe { sys::renku_kit_get_accent_color(&mut rgb) == 0 } {
             return Some(rgb & 0x00ff_ffff);
         }
@@ -407,6 +484,7 @@ pub fn query_system_accent_color() -> Option<u32> {
 pub fn set_system_accent_color(rgb: u32) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `renku_kit_set_accent_color` takes a masked 24-bit RGB integer and checks `be_app`.
         unsafe { sys::renku_kit_set_accent_color(rgb & 0x00ff_ffff) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -421,6 +499,8 @@ pub fn set_system_accent_color(rgb: u32) -> bool {
 pub fn apply_system_theme(theme: &SystemThemeRaw, is_dark: bool) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `theme` is a valid shared reference to `SystemThemeRaw`, ABI-checked
+        // against `RenkuKitThemeRaw`, and only read synchronously during the call.
         unsafe { sys::renku_kit_apply_theme(theme, i32::from(is_dark)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -436,9 +516,12 @@ pub fn load_icon_bgra(path: &Path, size: u32) -> Option<Vec<u8>> {
     let byte_len = validated_icon_buf_len(size)?;
     #[cfg(target_os = "haiku")]
     {
+        use std::os::unix::ffi::OsStrExt;
         let out_len = u32::try_from(byte_len).ok()?;
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         let mut bgra = vec![0u8; byte_len];
+        // SAFETY: `c_path` is a NUL-terminated path string and `bgra` has
+        // `out_len == size * size * 4` writable bytes.
         let rc = unsafe {
             sys::renku_kit_load_icon_bgra(c_path.as_ptr(), size, bgra.as_mut_ptr(), out_len)
         };
@@ -462,6 +545,8 @@ pub fn load_system_icon_bgra(icon_name: &str, size: u32) -> Option<Vec<u8>> {
         let out_len = u32::try_from(byte_len).ok()?;
         let c_name = CString::new(icon_name.as_bytes()).ok()?;
         let mut bgra = vec![0u8; byte_len];
+        // SAFETY: `c_name` is a NUL-terminated ASCII/UTF-8 name and `bgra` has
+        // `out_len == size * size * 4` writable bytes.
         let rc = unsafe {
             sys::renku_kit_load_system_icon_bgra(c_name.as_ptr(), size, bgra.as_mut_ptr(), out_len)
         };
@@ -487,6 +572,8 @@ pub fn clipboard_set_text(text: &str) -> bool {
         let Ok(len) = u32::try_from(text.len()) else {
             return false;
         };
+        // SAFETY: `text.as_ptr()` is valid for reading `len` bytes synchronously
+        // during `renku_clipboard_set_text` (pointer does not need NUL when length-bounded).
         unsafe { sys::renku_clipboard_set_text(text.as_ptr().cast::<c_char>(), len) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -496,18 +583,23 @@ pub fn clipboard_set_text(text: &str) -> bool {
     }
 }
 
-/// Reads UTF-8 plain text from Haiku/RenkuOS's system `be_clipboard` (up to 64 KiB).
+/// Single-pass UTF-8 prefix decoder: drops an incomplete trailing multi-byte
+/// sequence cleanly when a clipboard buffer truncates mid-codepoint.
 #[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
 fn truncate_utf8_prefix(bytes: &[u8]) -> String {
-    let mut end = bytes.len();
-    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
-        let step = bytes.len() - end;
-        if step >= 4 {
-            return String::from_utf8_lossy(bytes).into_owned();
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => valid.to_owned(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                // Incomplete trailing UTF-8 sequence at buffer cap: drop trailing partial bytes.
+                std::str::from_utf8(&bytes[..err.valid_up_to()])
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
         }
-        end -= 1;
     }
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 pub fn clipboard_get_text() -> Option<String> {
@@ -515,6 +607,7 @@ pub fn clipboard_get_text() -> Option<String> {
     {
         let mut buf = vec![0u8; 64 * 1024];
         let mut out_len: u32 = 0;
+        // SAFETY: `buf` is writable for `buf.len()` bytes and `&mut out_len` is valid.
         let rc = unsafe {
             sys::renku_clipboard_get_text(
                 buf.as_mut_ptr().cast::<c_char>(),
@@ -526,6 +619,7 @@ pub fn clipboard_get_text() -> Option<String> {
             let capped = (out_len as usize).min(MAX_CLIPBOARD_BYTES);
             buf.resize(capped, 0);
             let mut retry_len: u32 = 0;
+            // SAFETY: `buf` was resized to `capped <= MAX_CLIPBOARD_BYTES` writable bytes.
             let rc2 = unsafe {
                 sys::renku_clipboard_get_text(
                     buf.as_mut_ptr().cast::<c_char>(),
@@ -552,6 +646,8 @@ struct AppLifetime {
 impl Drop for AppLifetime {
     fn drop(&mut self) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `AppLifetime` is dropped only after every `Window` holding
+        // `Arc<AppLifetime>` has already destroyed its native `BWindow`.
         unsafe {
             sys::renku_app_shutdown();
         }
@@ -567,6 +663,7 @@ impl App {
         #[cfg(target_os = "haiku")]
         {
             let csig = CString::new(signature).map_err(|e| e.to_string())?;
+            // SAFETY: `csig` is a NUL-terminated MIME signature read synchronously by `renku_app_init`.
             let rc = unsafe { sys::renku_app_init(csig.as_ptr()) };
             if rc != 0 {
                 return Err(format!("renku_app_init failed with {rc}"));
@@ -587,6 +684,7 @@ impl App {
     pub fn quit_requested(&self) -> bool {
         #[cfg(target_os = "haiku")]
         {
+            // SAFETY: `self` keeps `AppLifetime` alive; `renku_app_quit_requested` reads an atomic flag.
             unsafe { sys::renku_app_quit_requested() != 0 }
         }
         #[cfg(not(target_os = "haiku"))]
@@ -617,10 +715,15 @@ impl Window {
         if width == 0 || height == 0 {
             return Err("window dimensions must be non-zero".to_string());
         }
+        let clean_flags = flags.sanitized();
         #[cfg(target_os = "haiku")]
         {
             let ctitle = CString::new(title).map_err(|e| e.to_string())?;
-            let raw = unsafe { sys::renku_window_create(ctitle.as_ptr(), width, height, flags.0) };
+            // SAFETY: `app` guarantees `BApplication` is initialized, `ctitle` is NUL-terminated,
+            // and the returned pointer is checked for null before wrapping in `Window`.
+            let raw = unsafe {
+                sys::renku_window_create(ctitle.as_ptr(), width, height, clean_flags.0)
+            };
             if raw.is_null() {
                 return Err("renku_window_create returned null".to_string());
             }
@@ -631,7 +734,7 @@ impl Window {
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            let _ = (title, flags);
+            let _ = (title, clean_flags);
             Ok(Self {
                 _stub: (),
                 _app: std::sync::Arc::clone(&app.lifetime),
@@ -651,11 +754,17 @@ impl Window {
         if width == 0 || height == 0 {
             return Err("window dimensions must be non-zero".to_string());
         }
+        if !x.is_finite() || !y.is_finite() {
+            return Err("window origin coordinates must be finite".to_string());
+        }
+        let clean_flags = flags.sanitized();
         #[cfg(target_os = "haiku")]
         {
             let ctitle = CString::new(title).map_err(|e| e.to_string())?;
+            // SAFETY: `app` guarantees `BApplication` is initialized, `ctitle` is NUL-terminated,
+            // and `x`/`y` are finite; returned pointer is null-checked.
             let raw = unsafe {
-                sys::renku_window_create_at(ctitle.as_ptr(), x, y, width, height, flags.0)
+                sys::renku_window_create_at(ctitle.as_ptr(), x, y, width, height, clean_flags.0)
             };
             if raw.is_null() {
                 return Err("renku_window_create_at returned null".to_string());
@@ -667,7 +776,7 @@ impl Window {
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            let _ = (title, x, y, flags);
+            let _ = (title, x, y, clean_flags);
             Ok(Self {
                 _stub: (),
                 _app: std::sync::Arc::clone(&app.lifetime),
@@ -676,7 +785,11 @@ impl Window {
     }
 
     pub fn set_position(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` is a live `RenkuWindowHandle` exclusively owned by `&mut self`.
         unsafe {
             sys::renku_window_set_position(self.raw, x, y);
         }
@@ -687,10 +800,11 @@ impl Window {
     }
 
     pub fn set_frame(&mut self, x: f32, y: f32, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !x.is_finite() || !y.is_finite() {
             return;
         }
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` is a live `RenkuWindowHandle` exclusively owned by `&mut self`.
         unsafe {
             sys::renku_window_set_frame(self.raw, x, y, width, height);
         }
@@ -702,6 +816,7 @@ impl Window {
 
     pub fn set_visible(&mut self, visible: bool) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` is a live `RenkuWindowHandle` exclusively owned by `&mut self`.
         unsafe {
             sys::renku_window_set_visible(self.raw, i32::from(visible));
         }
@@ -713,6 +828,7 @@ impl Window {
 
     pub fn set_always_on_top(&mut self, on_top: bool) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` is a live `RenkuWindowHandle` exclusively owned by `&mut self`.
         unsafe {
             sys::renku_window_set_always_on_top(self.raw, i32::from(on_top));
         }
@@ -726,6 +842,7 @@ impl Window {
         #[cfg(target_os = "haiku")]
         {
             let mut buf = [0u8; 1024];
+            // SAFETY: `self.raw` is live and `buf` provides 1024 writable bytes.
             let got = unsafe {
                 sys::renku_window_poll_dropped_path(
                     self.raw,
@@ -765,6 +882,8 @@ impl Window {
         }
         #[cfg(target_os = "haiku")]
         {
+            // SAFETY: `self.raw` is live, and `pixels` was bounds-checked to hold
+            // at least `row_stride_bytes * height` readable bytes with `row_stride_bytes >= width * 4`.
             let rc = unsafe {
                 sys::renku_window_present_bgra(
                     self.raw,
@@ -791,6 +910,7 @@ impl Window {
         #[cfg(target_os = "haiku")]
         {
             let mut active: i32 = 0;
+            // SAFETY: `self.raw` is live and `&mut active` is a valid aligned `int32_t*`.
             let rc = unsafe {
                 sys::renku_window_set_3d_overlay(
                     self.raw,
@@ -804,7 +924,7 @@ impl Window {
             if rc != 0 {
                 return Err(format!("renku_window_set_3d_overlay failed with {rc}"));
             }
-            return Ok(active != 0);
+            Ok(active != 0)
         }
         #[cfg(not(target_os = "haiku"))]
         {
@@ -814,21 +934,24 @@ impl Window {
     }
 
     pub fn set_title(&mut self, title: &str) {
+        let sanitized = title.split('\0').next().unwrap_or("");
         #[cfg(target_os = "haiku")]
         {
-            if let Ok(ctitle) = CString::new(title) {
+            if let Ok(ctitle) = CString::new(sanitized) {
+                // SAFETY: `self.raw` is live and `ctitle` is NUL-terminated.
                 unsafe { sys::renku_window_set_title(self.raw, ctitle.as_ptr()) };
             }
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            let _ = title;
+            let _ = sanitized;
         }
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
         #[cfg(target_os = "haiku")]
         {
+            // SAFETY: `self.raw` is a live `RenkuWindowHandle` owned by `&mut self`.
             unsafe { sys::renku_window_set_fullscreen(self.raw, i32::from(fullscreen)) > 0 }
         }
         #[cfg(not(target_os = "haiku"))]
@@ -840,6 +963,7 @@ impl Window {
     pub fn is_fullscreen(&self) -> bool {
         #[cfg(target_os = "haiku")]
         {
+            // SAFETY: `self.raw` is a live `RenkuWindowHandle`; shim locks the BWindow safely.
             unsafe { sys::renku_window_is_fullscreen(self.raw) != 0 }
         }
         #[cfg(not(target_os = "haiku"))]
@@ -852,6 +976,7 @@ impl Window {
         #[cfg(target_os = "haiku")]
         {
             let mut raw = RawEvent::default();
+            // SAFETY: `self.raw` is live and `&mut raw` is aligned and ABI-checked against `RenkuEvent`.
             let got = unsafe { sys::renku_window_poll_event(self.raw, &mut raw) };
             if got != 0 {
                 return decode_raw_event(&raw);
@@ -866,6 +991,7 @@ impl Window {
         #[cfg(target_os = "haiku")]
         {
             let (mut x, mut y, mut buttons) = (0.0f32, 0.0f32, 0u32);
+            // SAFETY: `self.raw` is live and out-pointers `x`, `y`, `buttons` are valid stack slots.
             let rc = unsafe {
                 sys::renku_window_query_mouse_screen(self.raw, &mut x, &mut y, &mut buttons)
             };
@@ -880,6 +1006,8 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` was allocated by `renku_window_create*`, has not yet
+        // been destroyed, and `_app` keeps `BApplication` alive until after `drop` returns.
         unsafe {
             sys::renku_window_destroy(self.raw);
         }
@@ -1095,5 +1223,21 @@ mod tests {
         // Truncated 4-byte emoji tail drops partial trailing bytes cleanly.
         let emoji = "hi😀".as_bytes();
         assert_eq!(truncate_utf8_prefix(&emoji[..emoji.len() - 1]), "hi");
+
+        // WindowFlags::sanitized masks out unknown high bits; create_at rejects non-finite coords.
+        let app2 = App::init("application/x-vnd.RenkuOS-Test2").unwrap();
+        assert_eq!(
+            WindowFlags(WindowFlags::DESKBAR.0 | 0xffff_ff00).sanitized(),
+            WindowFlags::DESKBAR
+        );
+        assert!(Window::create_at(&app2, "nan", f32::NAN, 0.0, 100, 100, WindowFlags::TITLED).is_err());
+        assert!(
+            Window::create_at(&app2, "inf", 0.0, f32::INFINITY, 100, 100, WindowFlags::TITLED)
+                .is_err()
+        );
+        assert_eq!(SystemAppearanceMode::try_from(0), Ok(SystemAppearanceMode::Light));
+        assert_eq!(SystemAppearanceMode::try_from(1), Ok(SystemAppearanceMode::Dark));
+        assert_eq!(SystemAppearanceMode::try_from(2), Ok(SystemAppearanceMode::Auto));
+        assert!(SystemAppearanceMode::try_from(9).is_err());
     }
 }

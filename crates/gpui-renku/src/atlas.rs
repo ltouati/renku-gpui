@@ -156,9 +156,15 @@ impl AtlasStorage {
         }
         if let Some(idx) = best_idx {
             let (rx, ry, rw, rh) = self.free_rects.swap_remove(idx);
-            if rw > w + TILE_PAD + 32 {
-                self.free_rects
-                    .push((rx + w + TILE_PAD, ry, rw - w - TILE_PAD, rh));
+            if self.free_rects.len() < 512 {
+                if rw > w + TILE_PAD + 32 {
+                    self.free_rects
+                        .push((rx + w + TILE_PAD, ry, rw - w - TILE_PAD, h));
+                }
+                if rh > h + TILE_PAD + 32 {
+                    self.free_rects
+                        .push((rx, ry + h + TILE_PAD, rw, rh - h - TILE_PAD));
+                }
             }
             return Ok((rx, ry));
         }
@@ -222,6 +228,10 @@ impl AtlasStorage {
             if len > 0 && dst_off + len <= self.pixels.len() {
                 self.pixels[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
             }
+            // Zero-fill any uncopied tail bytes so reused slots never leak stale pixels.
+            if len < clamped_row_bytes && dst_off + clamped_row_bytes <= self.pixels.len() {
+                self.pixels[dst_off + len..dst_off + clamped_row_bytes].fill(0);
+            }
             if pad_right {
                 let pad_off = dst_off + clamped_row_bytes;
                 if pad_off + bpp <= self.pixels.len() {
@@ -273,12 +283,24 @@ impl RenkuAtlas {
     }
 
     /// If the monochrome glyph atlas was modified, invokes `upload` with the
+    /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM` R8 buffer,
+    /// clearing dirtiness only when `upload` returns `true`.
+    pub fn upload_dirty_region_checked<F: FnOnce(DirtyRect, &[u8]) -> bool>(&self, upload: F) {
+        let mut st = self.mono.lock();
+        if let Some(rect) = st.dirty_rect
+            && upload(rect, &st.pixels)
+        {
+            st.dirty_rect = None;
+        }
+    }
+
+    /// If the monochrome glyph atlas was modified, invokes `upload` with the
     /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM` R8 buffer.
     pub fn upload_dirty_region<F: FnOnce(DirtyRect, &[u8])>(&self, upload: F) {
-        let mut st = self.mono.lock();
-        if let Some(rect) = st.dirty_rect.take() {
-            upload(rect, &st.pixels);
-        }
+        self.upload_dirty_region_checked(|rect, pixels| {
+            upload(rect, pixels);
+            true
+        });
     }
 
     /// Invokes `upload(page_idx, dirty_rect, pixels)` for each polychrome atlas
@@ -374,6 +396,10 @@ impl PlatformAtlas for RenkuAtlas {
                 st.blit(x, y, w, h, bytes.as_ref());
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let sanitized_size = Size {
+                width: DevicePixels(w as i32),
+                height: DevicePixels(h as i32),
+            };
             let tile = AtlasTile {
                 texture_id: AtlasTextureId { index: 0, kind },
                 tile_id: TileId(id),
@@ -383,7 +409,7 @@ impl PlatformAtlas for RenkuAtlas {
                         x: DevicePixels(x as i32),
                         y: DevicePixels(y as i32),
                     },
-                    size,
+                    size: sanitized_size,
                 },
             };
             st.tiles.insert(key, tile);
@@ -437,6 +463,10 @@ impl PlatformAtlas for RenkuAtlas {
             st.blit(x, y, w, h, bytes.as_ref());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sanitized_size = Size {
+            width: DevicePixels(w as i32),
+            height: DevicePixels(h as i32),
+        };
         let tile = AtlasTile {
             texture_id: AtlasTextureId {
                 index: page_idx as u32,
@@ -449,7 +479,7 @@ impl PlatformAtlas for RenkuAtlas {
                     x: DevicePixels(x as i32),
                     y: DevicePixels(y as i32),
                 },
-                size,
+                size: sanitized_size,
             },
         };
         st.tiles.insert(key, tile);
@@ -486,43 +516,46 @@ impl PlatformAtlas for RenkuAtlas {
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        // Snapshot keys under locks, evaluate user `predicate` outside all atlas
+        // mutexes (eliminating re-entrancy / lock-inversion deadlocks), then
+        // remove matched entries under lock.
+        let mono_keys: Vec<AtlasKey> = self.mono.lock().tiles.keys().cloned().collect();
+        let mono_drop: Vec<AtlasKey> = mono_keys.into_iter().filter(|k| predicate(k)).collect();
+
+        let poly_keys: Vec<AtlasKey> = {
+            let pages = self.poly.lock();
+            pages
+                .iter()
+                .flat_map(|st| st.tiles.keys().cloned())
+                .collect()
+        };
+        let poly_drop: Vec<AtlasKey> = poly_keys.into_iter().filter(|k| predicate(k)).collect();
+
         let mut changed = false;
-        {
+        if !mono_drop.is_empty() {
             let mut st = self.mono.lock();
-            let mut freed = Vec::new();
-            st.tiles.retain(|k, tile| {
-                if predicate(k) {
-                    freed.push(*tile);
-                    false
-                } else {
-                    true
-                }
-            });
-            if !freed.is_empty() {
-                changed = true;
-                for tile in freed {
+            for key in &mono_drop {
+                if let Some(tile) = st.tiles.remove(key) {
                     st.record_freed(tile);
+                    changed = true;
                 }
+            }
+            if changed {
                 st.reclaim_tail();
             }
         }
-        {
+        if !poly_drop.is_empty() {
             let mut pages = self.poly.lock();
             for st in pages.iter_mut() {
-                let mut freed = Vec::new();
-                st.tiles.retain(|k, tile| {
-                    if predicate(k) {
-                        freed.push(*tile);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if !freed.is_empty() {
-                    changed = true;
-                    for tile in freed {
+                let mut page_changed = false;
+                for key in &poly_drop {
+                    if let Some(tile) = st.tiles.remove(key) {
                         st.record_freed(tile);
+                        page_changed = true;
+                        changed = true;
                     }
+                }
+                if page_changed {
                     st.reclaim_tail();
                 }
             }

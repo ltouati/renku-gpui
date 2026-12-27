@@ -501,7 +501,13 @@ impl SliderState {
     }
 
     pub fn with_limits(value: f32, min: f32, max: f32) -> Self {
-        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let clean_min = if min.is_finite() { min } else { 0.0 };
+        let clean_max = if max.is_finite() { max } else { clean_min };
+        let (lo, hi) = if clean_min <= clean_max {
+            (clean_min, clean_max)
+        } else {
+            (clean_max, clean_min)
+        };
         let clamped = if value.is_finite() {
             value.clamp(lo, hi)
         } else {
@@ -560,9 +566,17 @@ impl SliderState {
         track_width: f32,
         thumb_width: f32,
     ) -> f32 {
-        self.track_left = track_left;
-        self.track_width = track_width.max(1.0);
-        self.thumb_width = thumb_width.clamp(0.0, self.track_width);
+        self.track_left = if track_left.is_finite() { track_left } else { 0.0 };
+        self.track_width = if track_width.is_finite() {
+            track_width.max(1.0)
+        } else {
+            1.0
+        };
+        self.thumb_width = if thumb_width.is_finite() {
+            thumb_width.clamp(0.0, self.track_width)
+        } else {
+            0.0
+        };
         self.dragging = true;
         if mouse_x.is_finite() {
             let frac = self.fraction_for_x(mouse_x);
@@ -693,54 +707,66 @@ pub fn renku_slider_full(
     } else {
         [0xc8c8c8, 0x5c5c5c, 0xb6b6b6, 0xc6c6c6, 0x6e6e6e, 0xe5e5e5]
     };
-    let bar_w_u32 = (width_px.max(6.0)) as u32;
-    let split_x = (2.0 + (width_px - 3.0).max(0.0) * frac).floor();
-    let fill_spec = fill_color.map(|fc| {
+    let bar_w_u32 = (width_px.clamp(6.0, 4096.0)) as u32;
+    let split_x = (2.0 + (width_px - 3.0).max(0.0) * frac).floor().clamp(0.0, width_px);
+    let panel_bg = theme.panel_bg;
+    // Cache only the static unfilled groove (1 atlas sprite per width/theme)
+    // and, when `fill_color` is set, a single static 100%-filled groove clipped
+    // to `split_x` via GPUI `overflow_hidden`, eliminating per-drag-pixel GPU
+    // atlas sprite churn.
+    let unfilled_key = aa_cache_key(0x534c_4944, &(bar_w_u32, state.enabled, panel_bg));
+    let unfilled_sprite = cached_aa_image(unfilled_key, move || {
+        let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
+        c.draw_slider_pill_bar(bar_rows, None);
+        c
+    });
+    let mut bar_groove = div()
+        .absolute()
+        .top(px(4.0))
+        .left(px(0.0))
+        .w(px(width_px))
+        .h(px(6.0))
+        .child(img(unfilled_sprite).w(px(width_px)).h(px(6.0)));
+
+    if let Some(fc) = fill_color
+        && split_x > 0.0
+    {
         let fc_eff = if state.enabled {
             fc
         } else {
-            lerp_color(fc, theme.panel_bg, 0.60)
+            lerp_color(fc, panel_bg, 0.60)
         };
         let fill_top = tint_color(fc_eff, if state.enabled { 1.10 } else { 1.05 });
         let fill_bot = tint_color(fc_eff, if state.enabled { 0.80 } else { 0.90 });
         let fill_grad = haiku_vertical_gradient(&[(fill_top, 0.0), (fill_bot, 255.0)], 2);
         let fill_r0 = fill_grad.first().copied().unwrap_or(fill_top);
         let fill_r1 = fill_grad.get(1).copied().unwrap_or(fill_bot);
-        (
-            [
-                bar_rows[0],
-                tint_color(fc_eff, if state.enabled { 1.50 } else { 1.25 }),
-                fill_r0,
-                fill_r1,
-                tint_color(fc_eff, if state.enabled { 1.40 } else { 1.20 }),
-                bar_rows[5],
-            ],
-            split_x,
-        )
-    });
-    let bar_key = aa_cache_key(
-        0x534c_4944,
-        &(
-            bar_w_u32,
-            state.enabled,
-            fill_color,
-            fill_spec.map(|(_, fx)| fx as u32),
-            theme.panel_bg,
-        ),
-    );
-    let panel_bg = theme.panel_bg;
-    let bar_sprite = cached_aa_image(bar_key, move || {
-        let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
-        c.draw_slider_pill_bar(bar_rows, fill_spec);
-        c
-    });
-    let bar_groove = div()
-        .absolute()
-        .top(px(4.0))
-        .left(px(0.0))
-        .w(px(width_px))
-        .h(px(6.0))
-        .child(img(bar_sprite).w(px(width_px)).h(px(6.0)));
+        let fill_rows = [
+            bar_rows[0],
+            tint_color(fc_eff, if state.enabled { 1.50 } else { 1.25 }),
+            fill_r0,
+            fill_r1,
+            tint_color(fc_eff, if state.enabled { 1.40 } else { 1.20 }),
+            bar_rows[5],
+        ];
+        let filled_key = aa_cache_key(0x534c_4946, &(bar_w_u32, state.enabled, fc, panel_bg));
+        let filled_sprite = cached_aa_image(filled_key, move || {
+            let mut c = AaCanvas::new(bar_w_u32, 6, panel_bg, 255);
+            c.draw_slider_pill_bar(bar_rows, Some((fill_rows, bar_w_u32 as f32 + 1.0)));
+            c
+        });
+        let clip_w = if frac >= 0.999 { width_px } else { split_x };
+        bar_groove = bar_groove.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w(px(clip_w))
+                .h(px(6.0))
+                .overflow_hidden()
+                .child(img(filled_sprite).w(px(width_px)).h(px(6.0))),
+        );
+    }
 
     let thumb = match thumb_style {
         SliderThumbStyle::Block => {
