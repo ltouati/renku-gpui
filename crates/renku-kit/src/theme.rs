@@ -605,6 +605,40 @@ impl IconCache {
     }
 }
 
+/// Owned, bounded GPUI `Global` cache for native Haiku system HVIF icons
+/// (prefer over the process-global `load_system_icon` helper).
+#[derive(Default)]
+pub struct SystemIconCache {
+    cache: IconCacheMap,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl gpui::Global for SystemIconCache {}
+
+impl SystemIconCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&mut self, name: &str, size: u32) -> Option<Arc<RenderImage>> {
+        let key = (name.to_string(), size);
+        if let Some(entry) = self.cache.get(&key) {
+            return entry.clone();
+        }
+        let loaded = load_native_system_icon(name, size);
+        if self.cache.len() >= MAX_SYSTEM_ICON_CACHE_ENTRIES {
+            self.evicted
+                .extend(self.cache.drain().filter_map(|(_, v)| v));
+        }
+        self.cache.insert(key, loaded.clone());
+        loaded
+    }
+
+    pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
+}
+
 /// Load and cache a native Haiku system HVIF icon by name (e.g. `"dialog-warning"`,
 /// `"dialog-information"`, `"dialog-idea"`, `"dialog-error"`) via `BIconUtils::GetSystemIcon`.
 pub fn load_system_icon(name: &str, size: u32) -> Option<Arc<RenderImage>> {

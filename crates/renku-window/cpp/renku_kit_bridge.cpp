@@ -430,6 +430,7 @@ renku_clipboard_set_text(const char* text, uint32_t len)
 extern "C" int32_t
 renku_clipboard_get_text(char* out_buf, uint32_t out_cap, uint32_t* out_len)
 {
+	static constexpr uint32_t kMaxClipboardReadBytes = 4U * 1024U * 1024U;
 	if (out_len != nullptr)
 		*out_len = 0;
 	if (be_app == nullptr || be_clipboard == nullptr || out_buf == nullptr
@@ -446,12 +447,15 @@ renku_clipboard_get_text(char* out_buf, uint32_t out_cap, uint32_t* out_len)
 		ssize_t size = 0;
 		if (clip->FindData("text/plain", B_MIME_TYPE, &data, &size) == B_OK
 			&& data != nullptr && size >= 0) {
-			uint32_t copyLen = static_cast<uint32_t>(
-				size > static_cast<ssize_t>(out_cap) ? out_cap : size);
+			uint32_t totalLen = static_cast<uint32_t>(
+				size > static_cast<ssize_t>(kMaxClipboardReadBytes)
+					? kMaxClipboardReadBytes
+					: size);
+			uint32_t copyLen = totalLen > out_cap ? out_cap : totalLen;
 			if (copyLen > 0)
 				std::memcpy(out_buf, data, copyLen);
-			*out_len = copyLen;
-			rc = 0;
+			*out_len = totalLen;
+			rc = (totalLen > out_cap) ? 1 : 0;
 		}
 	}
 	be_clipboard->Unlock();

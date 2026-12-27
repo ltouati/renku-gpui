@@ -28,6 +28,7 @@ pub mod list_view;
 pub mod menu;
 pub mod menu_bar;
 pub mod option_popup;
+pub mod os_util;
 pub mod outline_list;
 pub mod scroll_view;
 pub mod scrollbar;
@@ -39,7 +40,9 @@ pub mod text_control;
 pub mod text_view;
 pub mod theme;
 
-pub use aa::{AaCanvas, MAX_AA_CACHE_ENTRIES, MAX_AA_CANVAS_DIM, aa_cache_key, cached_aa_image};
+pub use aa::{
+    AaCanvas, AaImageCache, MAX_AA_CACHE_ENTRIES, MAX_AA_CANVAS_DIM, aa_cache_key, cached_aa_image,
+};
 pub use about_window::{AboutInfo, renku_about_window};
 pub use alert::{AlertState, AlertType, renku_alert_modal};
 pub use button::{
@@ -74,6 +77,10 @@ pub use menu::{
 };
 pub use menu_bar::{MenuBarState, TopMenu, renku_menu_bar};
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
+pub use os_util::{
+    atomic_write_private, create_private_dir_all, read_bounded_file_nofollow, safe_locale_code,
+    user_home_dir,
+};
 pub use outline_list::{OutlineListState, OutlineNode, renku_outline_list};
 pub use scroll_view::{BorderStyle, renku_scroll_view};
 pub use scrollbar::{ScrollBarState, renku_horizontal_scrollbar, renku_vertical_scrollbar};
@@ -86,7 +93,7 @@ pub use text_view::{TextViewState, renku_text_view};
 pub use theme::{
     AccentPreset, AppearanceMode, AutoSchedule, B_DARKEN_1_TINT, B_DARKEN_2_TINT, B_DARKEN_3_TINT,
     B_DARKEN_4_TINT, B_DARKEN_MAX_TINT, B_LIGHTEN_1_TINT, B_LIGHTEN_2_TINT, B_LIGHTEN_MAX_TINT,
-    ControlLookMetrics, ControlState, HaikuTheme, IconCache, MAX_ICON_SIZE,
+    ControlLookMetrics, ControlState, HaikuTheme, IconCache, MAX_ICON_SIZE, SystemIconCache,
     apply_system_appearance, relative_luminance, resolve_appearance_theme, tint_color,
     validated_icon_buf_len, wcag_contrast_ratio,
 };

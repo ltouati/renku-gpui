@@ -503,6 +503,51 @@ pub fn aa_cache_key<T: Hash>(tag: u32, payload: &T) -> u64 {
     hasher.finish()
 }
 
+/// Owned, bounded GPUI `Global` cache for antialiased widget sprites. Prefer
+/// storing this as a GPUI `Global` (`cx.global_mut::<AaImageCache>()`) or on a
+/// view rather than using process-global mutexes, and flush `take_evicted()`
+/// through `window.drop_image(...)` to reclaim atlas tiles cleanly.
+#[derive(Default)]
+pub struct AaImageCache {
+    entries: HashMap<u64, Arc<RenderImage>>,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl gpui::Global for AaImageCache {}
+
+impl AaImageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_build<F>(&mut self, key: u64, build: F) -> Arc<RenderImage>
+    where
+        F: FnOnce() -> AaCanvas,
+    {
+        if let Some(img) = self.entries.get(&key) {
+            return img.clone();
+        }
+        let img = build().into_render_image();
+        if self.entries.len() >= MAX_AA_CACHE_ENTRIES {
+            self.evicted.extend(self.entries.drain().map(|(_, v)| v));
+        }
+        self.entries.insert(key, img.clone());
+        img
+    }
+
+    pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 fn aa_cache() -> &'static Mutex<HashMap<u64, Arc<RenderImage>>> {
     static CACHE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))

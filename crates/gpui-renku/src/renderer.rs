@@ -202,8 +202,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (max_b > 0.0 && q.border_rgba.a > 0.0) {
         let inner_half = max(half_size - vec2<f32>(max_b, max_b), vec2<f32>(0.0, 0.0));
         let d_inner = sdf_rounded_rect(p, inner_half, max(r - max_b, 0.0));
-        let border_mix = clamp(d_inner + 0.5, 0.0, 1.0);
-        color = mix(color, q.border_rgba, border_mix * q.border_rgba.a);
+        let edge_cov = clamp(d_inner + 0.5, 0.0, 1.0);
+        if (edge_cov > 0.0) {
+            // Porter-Duff SRC_OVER of border over background (straight alpha).
+            let src_a = q.border_rgba.a * edge_cov;
+            let dst_a = color.a;
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            if (out_a > 0.0001) {
+                let rgb_num = q.border_rgba.rgb * src_a + color.rgb * (dst_a * (1.0 - src_a));
+                color = vec4<f32>(rgb_num / out_a, out_a);
+            } else {
+                color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+        }
     }
 
     return vec4<f32>(color.rgb, color.a * alpha_outer);
@@ -774,7 +785,13 @@ pub fn poly_sprite_to_gpu(sprite: &PolychromeSprite) -> GpuSprite {
 }
 
 fn align_up(v: u32, align: u32) -> u32 {
-    (v + align - 1) & !(align - 1)
+    if align <= 1 || !align.is_power_of_two() {
+        return v;
+    }
+    match v.checked_add(align - 1) {
+        Some(sum) => sum & !(align - 1),
+        None => !(align - 1),
+    }
 }
 
 /// Defers destruction of previously-presented scanout buffers across window
@@ -871,6 +888,10 @@ pub struct RenkuBladeRenderer {
     height: u32,
     bytes_per_row: u32,
     text_config: TextRenderConfig,
+    /// Tracks an in-flight GPU submission if `wait_for` timed out so we never
+    /// overwrite or destroy live GPU buffers/textures concurrently with the GPU.
+    last_sync_point: Option<gpu::SyncPoint>,
+    device_lost: bool,
 }
 
 /// Returns `true` when `quad` is an opaque, borderless, unrounded rectangle
@@ -1185,7 +1206,24 @@ impl RenkuBladeRenderer {
             height: h,
             bytes_per_row,
             text_config: TextRenderConfig::default(),
+            last_sync_point: None,
+            device_lost: false,
         })
+    }
+
+    fn ensure_gpu_idle(&mut self, timeout_ms: u32) -> bool {
+        if self.device_lost {
+            return false;
+        }
+        if let Some(sp) = self.last_sync_point.take() {
+            if self.context.wait_for(&sp, timeout_ms) {
+                return true;
+            }
+            self.last_sync_point = Some(sp);
+            self.device_lost = true;
+            return false;
+        }
+        true
     }
 
     fn create_poly_page(context: &gpu::Context) -> PolyAtlasGpuPage {
@@ -1404,6 +1442,9 @@ impl RenkuBladeRenderer {
         if w == self.width && h == self.height {
             return;
         }
+        if !self.ensure_gpu_idle(5000) {
+            return;
+        }
         if let Some(old_slots) = self.scanout_slots.take()
             && let Some(immediate) = self
                 .retired_scanout_slots
@@ -1445,6 +1486,9 @@ impl RenkuBladeRenderer {
     /// (used only on rare transition frames where an active underlay is declined,
     /// e.g. dragging a window partially off-screen).
     pub fn readback_target(&mut self) -> &[u8] {
+        if !self.ensure_gpu_idle(5000) {
+            return self.cached_readback_bytes();
+        }
         self.encoder.start();
         {
             let mut transfer = self.encoder.transfer("gpui-renku-ondemand-readback");
@@ -1468,8 +1512,10 @@ impl RenkuBladeRenderer {
             );
         }
         let sp = self.context.submit(&mut self.encoder);
-        let ok = self.context.wait_for(&sp, 5000);
-        assert!(ok, "GPUI Blade on-demand readback timed out");
+        if !self.context.wait_for(&sp, 5000) {
+            eprintln!("  [gpui-renku] error: Blade on-demand readback timed out; keeping sync point");
+            self.last_sync_point = Some(sp);
+        }
         self.cached_readback_bytes()
     }
 
@@ -1484,6 +1530,9 @@ impl RenkuBladeRenderer {
         atlas: &RenkuAtlas,
         skip_readback: bool,
     ) -> (Option<u32>, bool) {
+        if !self.ensure_gpu_idle(5000) {
+            return (None, false);
+        }
         let t_enc0 = std::time::Instant::now();
         let mut order_and_quad: Vec<(u32, GpuQuad)> = scene
             .quads
@@ -1569,7 +1618,13 @@ impl RenkuBladeRenderer {
 
         let mut poly_uploads: Vec<(usize, AtlasSubrectUpload)> = Vec::new();
         let poly_cap = (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
-        atlas.upload_polychrome_dirty_regions(|page_idx, rect, pixels| {
+        atlas.upload_polychrome_dirty_regions_checked(|page_idx, rect, pixels| {
+            if page_idx >= MAX_POLY_PAGES {
+                return false;
+            }
+            while self.poly_pages.len() <= page_idx {
+                self.poly_pages.push(Self::create_poly_page(&self.context));
+            }
             if let Some(gpu_page) = self.poly_pages.get(page_idx)
                 && let Some(up) = stage_atlas_subrect(
                     &self.context,
@@ -1581,6 +1636,9 @@ impl RenkuBladeRenderer {
                 )
             {
                 poly_uploads.push((page_idx, up));
+                true
+            } else {
+                false
             }
         });
 
@@ -1789,7 +1847,8 @@ impl RenkuBladeRenderer {
         }
         let t_done = std::time::Instant::now();
         if !ok {
-            eprintln!("  [gpui-renku] error: Blade frame wait timed out after 10s; skipping frame");
+            eprintln!("  [gpui-renku] error: Blade frame wait timed out after 10s; deferring GPU reuse");
+            self.last_sync_point = Some(sp);
             return (None, false);
         }
         if self.trace_gpu {
@@ -1928,6 +1987,14 @@ impl WindowRenderer {
 
 impl Drop for RenkuBladeRenderer {
     fn drop(&mut self) {
+        if let Some(sp) = self.last_sync_point.take()
+            && !self.context.wait_for(&sp, 5000)
+        {
+            // GPU submission is still live; do not destroy in-flight Vulkan
+            // resources under the driver (process exit reclaims cleanly).
+            eprintln!("  [gpui-renku] error: GPU still busy on Drop; skipping resource destroy to avoid UAF");
+            return;
+        }
         self.destroy_scanout_slots();
         self.context.destroy_texture_view(self.target_view);
         self.context.destroy_texture(self.target);

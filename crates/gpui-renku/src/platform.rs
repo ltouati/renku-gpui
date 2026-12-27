@@ -1,7 +1,7 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::dispatcher::RenkuDispatcher;
+use crate::dispatcher::{MainLoopInbox, RenkuDispatcher};
 use crate::text_system::RenkuTextSystem;
 use crate::window::{RenkuDisplay, RenkuWindow, RenkuWindowState};
 use anyhow::{Result, anyhow};
@@ -35,7 +35,7 @@ impl PlatformKeyboardLayout for RenkuKeyboardLayout {
 }
 
 pub struct RenkuPlatform {
-    dispatcher: Arc<RenkuDispatcher>,
+    inbox: RefCell<MainLoopInbox>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -48,7 +48,8 @@ pub struct RenkuPlatform {
     native_app: Option<RenkuApp>,
     headless_frames: Option<u32>,
     use_software_renderer: bool,
-    clipboard: Mutex<Option<ClipboardItem>>,
+    clipboard: RefCell<Option<ClipboardItem>>,
+    on_quit_cb: RefCell<Option<Box<dyn FnMut() -> bool>>>,
     next_window_flags: Cell<u32>,
     quit_requested: Cell<bool>,
 }
@@ -80,11 +81,11 @@ impl RenkuPlatform {
         headless_frames: Option<u32>,
         use_software_renderer: bool,
     ) -> Rc<Self> {
-        let dispatcher = Arc::new(RenkuDispatcher::new());
+        let (dispatcher, inbox) = RenkuDispatcher::with_inbox();
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         Rc::new(Self {
-            dispatcher,
+            inbox: RefCell::new(inbox),
             background_executor,
             foreground_executor,
             text_system: Arc::new(RenkuTextSystem::new()),
@@ -94,7 +95,8 @@ impl RenkuPlatform {
             use_software_renderer,
             windows: RefCell::new(Vec::new()),
             shared_gpu_context: RefCell::new(None),
-            clipboard: Mutex::new(None),
+            clipboard: RefCell::new(None),
+            on_quit_cb: RefCell::new(None),
             next_window_flags: Cell::new(0),
             quit_requested: Cell::new(false),
         })
@@ -108,6 +110,21 @@ impl RenkuPlatform {
     /// `AVOID_FOCUS`) consumed once by the next `open_window()` call.
     pub fn set_next_window_flags(&self, flags: WindowFlags) {
         self.next_window_flags.set(flags.0);
+    }
+
+    /// Opens a GPUI window with explicit native `WindowFlags` scoped strictly
+    /// to this open call (prefer over ambient `set_next_window_flags`).
+    pub fn open_window_with_flags<V: 'static + gpui::Render>(
+        &self,
+        flags: WindowFlags,
+        options: gpui::WindowOptions,
+        cx: &mut gpui::App,
+        build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V> + 'static,
+    ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<V>>> {
+        let prev = self.next_window_flags.replace(flags.0);
+        let res = cx.open_window(options, build);
+        self.next_window_flags.set(prev);
+        res
     }
 
     fn find_window(&self, handle: AnyWindowHandle) -> Option<Rc<RenkuWindow>> {
@@ -189,15 +206,27 @@ impl Platform for RenkuPlatform {
 
         loop {
             let tick_start = Instant::now();
-            self.dispatcher.drain_main_thread();
+            self.inbox.borrow_mut().drain_main_thread();
             if self.quit_requested.get()
                 || self
                     .native_app
                     .as_ref()
                     .is_some_and(|app| app.quit_requested())
             {
-                self.quit_requested.set(true);
-                break;
+                let allow_quit = {
+                    let mut cb = self.on_quit_cb.borrow_mut().take();
+                    let ok = cb.as_mut().is_none_or(|f| f());
+                    let mut slot = self.on_quit_cb.borrow_mut();
+                    if slot.is_none() {
+                        *slot = cb;
+                    }
+                    ok
+                };
+                if allow_quit {
+                    self.quit_requested.set(true);
+                    break;
+                }
+                self.quit_requested.set(false);
             }
 
             let windows: Vec<Rc<RenkuWindow>> = self.windows.borrow().clone();
@@ -205,13 +234,13 @@ impl Platform for RenkuPlatform {
                 break;
             }
 
-            let mut any_alive = false;
             let force_headless = self.headless_frames.is_some();
             for w in &windows {
+                w.flush_pending_resize();
                 if w.poll_and_dispatch_events() {
-                    any_alive = true;
+                    w.flush_pending_resize();
                     if !w.is_hidden() {
-                        if force_headless {
+                        if force_headless || w.has_pending_reveal() {
                             w.request_frame_forced();
                         } else {
                             w.request_frame();
@@ -220,12 +249,12 @@ impl Platform for RenkuPlatform {
                 }
             }
             self.windows.borrow_mut().retain(|w| !w.is_closed());
-            if !any_alive {
+            if self.windows.borrow().is_empty() {
                 self.quit_requested.set(true);
                 break;
             }
 
-            self.dispatcher.drain_main_thread();
+            self.inbox.borrow_mut().drain_main_thread();
             frame_idx += 1;
 
             if let Some(limit) = self.headless_frames {
@@ -251,7 +280,7 @@ impl Platform for RenkuPlatform {
             } else if let Some(mut rem) =
                 Duration::from_millis(16).checked_sub(tick_start.elapsed())
             {
-                if let Some(deadline) = self.dispatcher.next_timer_deadline() {
+                if let Some(deadline) = self.inbox.borrow_mut().next_timer_deadline() {
                     let until = deadline.saturating_duration_since(Instant::now());
                     rem = rem.min(until);
                 }
@@ -261,11 +290,20 @@ impl Platform for RenkuPlatform {
             }
         }
 
-        // Destroy all native BWindows immediately before returning so BApplication can exit cleanly.
-        for w in self.windows.borrow().iter() {
-            w.close_native();
+        // Batch-close all native BWindows cleanly with a single shared VSync wait
+        // for any active 3D underlays, firing close callbacks before BApplication exits.
+        let closing: Vec<Rc<RenkuWindow>> = self.windows.borrow_mut().drain(..).collect();
+        let mut any_underlay = false;
+        for w in &closing {
+            any_underlay |= w.hide_for_batch_close();
         }
-        self.windows.borrow_mut().clear();
+        if any_underlay {
+            std::thread::sleep(Duration::from_millis(34));
+        }
+        for w in &closing {
+            w.finish_batch_close();
+            w.invoke_close_callback();
+        }
     }
 
     fn quit(&self) {
@@ -289,9 +327,11 @@ impl Platform for RenkuPlatform {
     fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.windows
-            .borrow()
-            .first()
+        let windows = self.windows.borrow();
+        windows
+            .iter()
+            .find(|w| w.state.lock().active)
+            .or_else(|| windows.first())
             .map(|w| w.state.lock().handle)
     }
 
@@ -356,7 +396,9 @@ impl Platform for RenkuPlatform {
 
     fn reveal_path(&self, _path: &Path) {}
     fn open_with_system(&self, _path: &Path) {}
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        *self.on_quit_cb.borrow_mut() = Some(callback);
+    }
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
     fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
     fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
@@ -397,14 +439,14 @@ impl Platform for RenkuPlatform {
         if let Some(text) = renku_window::clipboard_get_text() {
             return Some(ClipboardItem::new_string(text));
         }
-        self.clipboard.lock().clone()
+        self.clipboard.borrow().clone()
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
         if let Some(text) = item.text() {
             let _ = renku_window::clipboard_set_text(&text);
         }
-        *self.clipboard.lock() = Some(item);
+        *self.clipboard.borrow_mut() = Some(item);
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -472,11 +514,10 @@ impl PlatformWindow for WindowProxy {
         self.0.content_size()
     }
     fn resize(&mut self, size: gpui::Size<gpui::Pixels>) {
-        let mut st = self.0.state.lock();
-        st.bounds.size = size;
-        let w = f32::from(size.width).max(1.0) as u32;
-        let h = f32::from(size.height).max(1.0) as u32;
-        st.renderer.resize(w, h);
+        let origin = self.0.state.lock().bounds.origin;
+        let w = f32::from(size.width).round().max(1.0) as u32;
+        let h = f32::from(size.height).round().max(1.0) as u32;
+        self.0.set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
     }
     fn scale_factor(&self) -> f32 {
         self.0.scale_factor()

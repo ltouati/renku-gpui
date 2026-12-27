@@ -163,12 +163,17 @@ impl AtlasStorage {
             return Ok((rx, ry));
         }
 
+        let max_tile = ATLAS_DIM.saturating_sub(2 * TILE_PAD);
+        if w > max_tile || h > max_tile {
+            return Err(anyhow!("RenkuAtlas tile ({w}x{h}) exceeds ATLAS_DIM"));
+        }
+
         if self.cursor_x + w + TILE_PAD > ATLAS_DIM {
             self.cursor_x = TILE_PAD;
             self.cursor_y += self.shelf_h + TILE_PAD;
             self.shelf_h = 0;
         }
-        if self.cursor_y + h + TILE_PAD > ATLAS_DIM {
+        if self.cursor_x + w + TILE_PAD > ATLAS_DIM || self.cursor_y + h + TILE_PAD > ATLAS_DIM {
             return Err(anyhow!("RenkuAtlas texture full"));
         }
         let pos = (self.cursor_x, self.cursor_y);
@@ -199,7 +204,9 @@ impl AtlasStorage {
         }
 
         let pad_left = x > gx0;
-        let pad_right = x + w < ATLAS_DIM;
+        let max_row_bytes = (ATLAS_DIM.saturating_sub(x) as usize) * bpp;
+        let clamped_row_bytes = row_bytes.min(max_row_bytes);
+        let pad_right = x.saturating_add(w) < ATLAS_DIM;
         for row in 0..h {
             let row_y = y + row;
             if row_y >= ATLAS_DIM {
@@ -211,12 +218,12 @@ impl AtlasStorage {
                 self.pixels[left_off..left_off + bpp].fill(0);
             }
             let src_off = (row as usize) * row_bytes;
-            let len = row_bytes.min(src.len().saturating_sub(src_off));
+            let len = clamped_row_bytes.min(src.len().saturating_sub(src_off));
             if len > 0 && dst_off + len <= self.pixels.len() {
                 self.pixels[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
             }
             if pad_right {
-                let pad_off = dst_off + row_bytes;
+                let pad_off = dst_off + clamped_row_bytes;
                 if pad_off + bpp <= self.pixels.len() {
                     self.pixels[pad_off..pad_off + bpp].fill(0);
                 }
@@ -275,17 +282,32 @@ impl RenkuAtlas {
     }
 
     /// Invokes `upload(page_idx, dirty_rect, pixels)` for each polychrome atlas
-    /// page that has pending pixel updates.
-    pub fn upload_polychrome_dirty_regions<F: FnMut(usize, DirtyRect, &[u8])>(
+    /// page that has pending pixel updates, preserving dirtiness if the upload
+    /// callback returns `false`.
+    pub fn upload_polychrome_dirty_regions_checked<F: FnMut(usize, DirtyRect, &[u8]) -> bool>(
         &self,
         mut upload: F,
     ) {
         let mut pages = self.poly.lock();
         for (idx, st) in pages.iter_mut().enumerate() {
-            if let Some(rect) = st.dirty_rect.take() {
-                upload(idx, rect, &st.pixels);
+            if let Some(rect) = st.dirty_rect
+                && upload(idx, rect, &st.pixels)
+            {
+                st.dirty_rect = None;
             }
         }
+    }
+
+    /// Invokes `upload(page_idx, dirty_rect, pixels)` for each polychrome atlas
+    /// page that has pending pixel updates.
+    pub fn upload_polychrome_dirty_regions<F: FnMut(usize, DirtyRect, &[u8])>(
+        &self,
+        mut upload: F,
+    ) {
+        self.upload_polychrome_dirty_regions_checked(|idx, rect, pixels| {
+            upload(idx, rect, pixels);
+            true
+        });
     }
 
     /// If polychrome atlas page 0 was modified, invokes `upload` with the
@@ -331,13 +353,20 @@ impl PlatformAtlas for RenkuAtlas {
     ) -> Result<Option<AtlasTile>> {
         let kind = key.texture_kind();
         if kind == AtlasTextureKind::Monochrome {
+            {
+                let st = self.mono.lock();
+                if let Some(tile) = st.tiles.get(&key) {
+                    return Ok(Some(*tile));
+                }
+            }
+            // Invoke `build()` outside the atlas mutex to avoid re-entrancy deadlocks.
+            let Some((size, bytes)) = build()? else {
+                return Ok(None);
+            };
             let mut st = self.mono.lock();
             if let Some(tile) = st.tiles.get(&key) {
                 return Ok(Some(*tile));
             }
-            let Some((size, bytes)) = build()? else {
-                return Ok(None);
-            };
             let w = size.width.0.max(0) as u32;
             let h = size.height.0.max(0) as u32;
             let (x, y) = st.allocate(w, h)?;
@@ -361,15 +390,23 @@ impl PlatformAtlas for RenkuAtlas {
             return Ok(Some(tile));
         }
 
+        {
+            let pages = self.poly.lock();
+            for st in pages.iter() {
+                if let Some(tile) = st.tiles.get(&key) {
+                    return Ok(Some(*tile));
+                }
+            }
+        }
+        let Some((size, bytes)) = build()? else {
+            return Ok(None);
+        };
         let mut pages = self.poly.lock();
         for st in pages.iter() {
             if let Some(tile) = st.tiles.get(&key) {
                 return Ok(Some(*tile));
             }
         }
-        let Some((size, bytes)) = build()? else {
-            return Ok(None);
-        };
         let w = size.width.0.max(0) as u32;
         let h = size.height.0.max(0) as u32;
         if w > ATLAS_DIM.saturating_sub(2 * TILE_PAD)
@@ -1040,5 +1077,29 @@ mod tests {
             .unwrap();
         assert_eq!(t3.texture_id.index, t1.texture_id.index);
         assert_eq!(atlas.poly_page_count(), 2);
+    }
+
+    #[test]
+    fn monochrome_atlas_rejects_oversized_tiles_instead_of_smashing_scanlines() {
+        let atlas = RenkuAtlas::new();
+        let key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(1),
+            font_size: gpui::px(2000.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let oversized = Size {
+            width: DevicePixels(ATLAS_DIM as i32),
+            height: DevicePixels(8),
+        };
+        let bytes = vec![0xFFu8; (ATLAS_DIM as usize) * 8];
+        let res = atlas.get_or_insert_with(key, &mut || {
+            Ok(Some((oversized, Cow::Borrowed(&bytes))))
+        });
+        assert!(res.is_err());
     }
 }

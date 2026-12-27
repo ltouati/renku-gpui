@@ -5,10 +5,14 @@ use gpui::{PlatformDispatcher, Priority, RunnableVariant};
 use parking_lot::Mutex;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
+
+/// Upper bound on main-thread runnables drained in a single tick so event
+/// polling, quit checks, and rendering cannot be starved by self-requeueing tasks.
+const MAX_MAIN_RUNNABLES_PER_TICK: usize = 256;
 
 struct ScheduledTimer {
     deadline: Instant,
@@ -38,74 +42,121 @@ impl Ord for ScheduledTimer {
     }
 }
 
-pub struct RenkuDispatcher {
-    main_thread: ThreadId,
-    main_queue: Arc<Mutex<VecDeque<RunnableVariant>>>,
-    timers: Mutex<BinaryHeap<Reverse<ScheduledTimer>>>,
-    next_timer_seq: AtomicU64,
+enum MainCommand {
+    Run(RunnableVariant),
+    After(ScheduledTimer),
 }
 
-impl Default for RenkuDispatcher {
-    fn default() -> Self {
-        Self::new()
+/// Exclusively main-thread-owned inbox and timer wheel (zero locks on the
+/// timer heap or pending queue).
+pub struct MainLoopInbox {
+    rx: mpsc::Receiver<MainCommand>,
+    ready: VecDeque<RunnableVariant>,
+    timers: BinaryHeap<Reverse<ScheduledTimer>>,
+}
+
+impl MainLoopInbox {
+    fn ingest_incoming(&mut self) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                MainCommand::Run(r) => self.ready.push_back(r),
+                MainCommand::After(t) => self.timers.push(Reverse(t)),
+            }
+        }
     }
-}
 
-impl RenkuDispatcher {
-    pub fn new() -> Self {
-        Self {
-            main_thread: thread::current().id(),
-            main_queue: Arc::new(Mutex::new(VecDeque::new())),
-            timers: Mutex::new(BinaryHeap::new()),
-            next_timer_seq: AtomicU64::new(0),
+    fn promote_due_timers(&mut self) {
+        let now = Instant::now();
+        while let Some(top) = self.timers.peek() {
+            if top.0.deadline <= now {
+                if let Some(Reverse(entry)) = self.timers.pop() {
+                    self.ready.push_back(entry.runnable);
+                }
+            } else {
+                break;
+            }
         }
     }
 
     /// Returns the earliest pending timer deadline, if any, so the main loop
     /// can clamp its idle sleep without spawning per-timer OS threads.
-    pub fn next_timer_deadline(&self) -> Option<Instant> {
-        self.timers.lock().peek().map(|entry| entry.0.deadline)
+    pub fn next_timer_deadline(&mut self) -> Option<Instant> {
+        self.ingest_incoming();
+        self.timers.peek().map(|entry| entry.0.deadline)
     }
 
-    pub fn pending_timer_count(&self) -> usize {
-        self.timers.lock().len()
+    pub fn pending_timer_count(&mut self) -> usize {
+        self.ingest_incoming();
+        self.timers.len()
     }
 
-    fn promote_due_timers(&self) {
-        let now = Instant::now();
-        let mut ready = Vec::new();
-        {
-            let mut heap = self.timers.lock();
-            while let Some(top) = heap.peek() {
-                if top.0.deadline <= now {
-                    if let Some(Reverse(entry)) = heap.pop() {
-                        ready.push(entry.runnable);
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        if !ready.is_empty() {
-            let mut queue = self.main_queue.lock();
-            queue.extend(ready);
-        }
-    }
-
-    pub fn drain_main_thread(&self) -> usize {
+    /// Drains due timers and queued main-thread runnables up to a per-tick
+    /// budget so event polling and quit checks always progress.
+    pub fn drain_main_thread(&mut self) -> usize {
         let mut ran = 0;
-        loop {
+        while ran < MAX_MAIN_RUNNABLES_PER_TICK {
+            self.ingest_incoming();
             self.promote_due_timers();
-            let next = { self.main_queue.lock().pop_front() };
-            match next {
-                Some(runnable) => {
-                    runnable.run();
-                    ran += 1;
-                }
-                None => break,
-            }
+            let Some(runnable) = self.ready.pop_front() else {
+                break;
+            };
+            runnable.run();
+            ran += 1;
         }
         ran
+    }
+}
+
+pub struct RenkuDispatcher {
+    main_thread: ThreadId,
+    main_tx: Mutex<mpsc::Sender<MainCommand>>,
+    bg_tx: Mutex<mpsc::Sender<RunnableVariant>>,
+    next_timer_seq: AtomicU64,
+}
+
+impl RenkuDispatcher {
+    pub fn with_inbox() -> (Arc<Self>, MainLoopInbox) {
+        let (main_tx, main_rx) = mpsc::channel::<MainCommand>();
+        let (bg_tx, bg_rx) = mpsc::channel::<RunnableVariant>();
+        let bg_rx = Arc::new(Mutex::new(bg_rx));
+
+        // Bounded background worker pool so bursts never exhaust Haiku's OS thread cap.
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        for idx in 0..workers {
+            let rx = Arc::clone(&bg_rx);
+            let _ = thread::Builder::new()
+                .name(format!("gpui-bg-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let guard = rx.lock();
+                            guard.recv()
+                        };
+                        match task {
+                            Ok(runnable) => {
+                                let _ = runnable.run();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+
+        let disp = Arc::new(Self {
+            main_thread: thread::current().id(),
+            main_tx: Mutex::new(main_tx),
+            bg_tx: Mutex::new(bg_tx),
+            next_timer_seq: AtomicU64::new(0),
+        });
+        let inbox = MainLoopInbox {
+            rx: main_rx,
+            ready: VecDeque::new(),
+            timers: BinaryHeap::new(),
+        };
+        (disp, inbox)
     }
 }
 
@@ -115,23 +166,23 @@ impl PlatformDispatcher for RenkuDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
-        thread::spawn(move || {
-            runnable.run();
-        });
+        let _ = self.bg_tx.lock().send(runnable);
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        self.main_queue.lock().push_back(runnable);
+        let _ = self.main_tx.lock().send(MainCommand::Run(runnable));
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         if duration.is_zero() {
-            self.main_queue.lock().push_back(runnable);
+            let _ = self.main_tx.lock().send(MainCommand::Run(runnable));
             return;
         }
+        let Some(deadline) = Instant::now().checked_add(duration) else {
+            return;
+        };
         let seq = self.next_timer_seq.fetch_add(1, AtomicOrdering::Relaxed);
-        let deadline = Instant::now() + duration;
-        self.timers.lock().push(Reverse(ScheduledTimer {
+        let _ = self.main_tx.lock().send(MainCommand::After(ScheduledTimer {
             deadline,
             seq,
             runnable,
@@ -139,7 +190,9 @@ impl PlatformDispatcher for RenkuDispatcher {
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        thread::spawn(f);
+        let _ = thread::Builder::new()
+            .name("gpui-rt".into())
+            .spawn(f);
     }
 }
 
@@ -150,7 +203,7 @@ mod tests {
 
     #[test]
     fn is_main_thread_distinguishes_creator_and_worker_threads() {
-        let disp = Arc::new(RenkuDispatcher::default());
+        let (disp, _inbox) = RenkuDispatcher::with_inbox();
         assert!(disp.is_main_thread());
 
         let disp_bg = Arc::clone(&disp);
@@ -162,9 +215,9 @@ mod tests {
 
     #[test]
     fn drain_main_thread_returns_zero_when_queue_empty_and_spawn_realtime_runs() {
-        let disp = RenkuDispatcher::new();
-        assert_eq!(disp.drain_main_thread(), 0);
-        assert!(disp.next_timer_deadline().is_none());
+        let (disp, mut inbox) = RenkuDispatcher::with_inbox();
+        assert_eq!(inbox.drain_main_thread(), 0);
+        assert!(inbox.next_timer_deadline().is_none());
 
         let ran = Arc::new(AtomicBool::new(false));
         let ran_bg = Arc::clone(&ran);
@@ -185,7 +238,7 @@ mod tests {
         use gpui::BackgroundExecutor;
         use std::sync::Mutex as StdMutex;
 
-        let disp = Arc::new(RenkuDispatcher::new());
+        let (disp, mut inbox) = RenkuDispatcher::with_inbox();
         let bg = BackgroundExecutor::new(disp.clone());
         let order = Arc::new(StdMutex::new(Vec::<u32>::new()));
 
@@ -203,24 +256,38 @@ mod tests {
         });
 
         for _ in 0..50 {
-            if disp.pending_timer_count() >= 2 {
+            if inbox.pending_timer_count() >= 2 {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(disp.pending_timer_count(), 2);
-        assert!(disp.next_timer_deadline().is_some());
+        assert_eq!(inbox.pending_timer_count(), 2);
+        assert!(inbox.next_timer_deadline().is_some());
 
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(150) {
-            disp.drain_main_thread();
+            inbox.drain_main_thread();
             if order.lock().unwrap().len() == 2 {
                 break;
             }
             thread::sleep(Duration::from_millis(4));
         }
         assert_eq!(*order.lock().unwrap(), vec![1, 2]);
-        assert_eq!(disp.pending_timer_count(), 0);
-        assert!(disp.next_timer_deadline().is_none());
+        assert_eq!(inbox.pending_timer_count(), 0);
+        assert!(inbox.next_timer_deadline().is_none());
+    }
+
+    #[test]
+    fn dispatch_after_huge_duration_does_not_panic() {
+        use gpui::BackgroundExecutor;
+
+        let (disp, mut inbox) = RenkuDispatcher::with_inbox();
+        let bg = BackgroundExecutor::new(disp);
+        let bg2 = bg.clone();
+        let _t = bg.spawn(async move {
+            bg2.timer(Duration::MAX).await;
+        });
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(inbox.drain_main_thread(), 0);
     }
 }

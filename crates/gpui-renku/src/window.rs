@@ -124,12 +124,13 @@ pub struct RenkuWindowState {
     pub frames_drawn: u32,
     pub hidden: bool,
     pub pending_reveal: bool,
+    pub pending_resize: Option<(Size<Pixels>, f32)>,
     pub closed: bool,
 }
 
 pub struct RenkuWindow {
     pub(crate) state: Arc<Mutex<RenkuWindowState>>,
-    pub(crate) callbacks: Rc<RefCell<WindowCallbacks>>,
+    pub(crate) callbacks: RefCell<WindowCallbacks>,
     display: Rc<RenkuDisplay>,
 }
 
@@ -242,6 +243,7 @@ impl RenkuWindow {
             frames_drawn: 0,
             hidden: false,
             pending_reveal: false,
+            pending_resize: None,
             closed: false,
         };
 
@@ -251,7 +253,7 @@ impl RenkuWindow {
         let state = Arc::new(Mutex::new(state));
         Ok(Self {
             state,
-            callbacks: Rc::new(RefCell::new(WindowCallbacks::default())),
+            callbacks: RefCell::new(WindowCallbacks::default()),
             display,
         })
     }
@@ -298,46 +300,86 @@ impl RenkuWindow {
         }
     }
 
+    /// Phase 1 of batch multi-window teardown: hides the native window and
+    /// reports whether it had an active 3D underlay so the caller can sleep
+    /// once across all closing windows instead of `34 * N` ms.
+    pub fn hide_for_batch_close(&self) -> bool {
+        let mut st = self.state.lock();
+        st.closed = true;
+        let had_underlay = st.present.is_underlay_active();
+        if let Some(native) = st.native.as_mut() {
+            native.set_visible(false);
+        }
+        had_underlay
+    }
+
+    /// Phase 2 of batch multi-window teardown (after a single shared VSync wait).
+    pub fn finish_batch_close(&self) {
+        let mut st = self.state.lock();
+        st.closed = true;
+        if let Some(mut native) = st.native.take() {
+            let mut sink = NativeSink(&mut native);
+            st.present.clear_underlay(&mut sink);
+        }
+    }
+
+    pub fn invoke_close_callback(&self) {
+        let close_cb = self.callbacks.borrow_mut().close.take();
+        if let Some(cb) = close_cb {
+            cb();
+        }
+    }
+
     pub fn set_frame(&self, x: f32, y: f32, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !x.is_finite() || !y.is_finite() {
             return;
         }
-        let (logical, scale, size_changed) = {
-            let mut st = self.state.lock();
-            let s = st.scale_factor;
-            let phys_w = (width as f32 * s).round().max(1.0) as u32;
-            let phys_h = (height as f32 * s).round().max(1.0) as u32;
-            let logical = size(px(width as f32), px(height as f32));
-            let next_bounds = Bounds {
-                origin: point(px(x), px(y)),
-                size: logical,
-            };
-            let pos_changed = (f32::from(st.bounds.origin.x) - x).abs() >= 0.5
-                || (f32::from(st.bounds.origin.y) - y).abs() >= 0.5;
-            let size_changed = phys_w != st.renderer.width()
-                || phys_h != st.renderer.height()
-                || st.bounds.size != logical;
-            if !pos_changed && !size_changed {
-                return;
-            }
-            st.bounds = next_bounds;
-            // Resize the native BWindow BEFORE reallocating scanout targets so
-            // app_server immediately updates bounds smoothly.
-            if let Some(native) = st.native.as_mut() {
-                native.set_frame(x * s, y * s, phys_w, phys_h);
-            }
-            if size_changed {
-                st.renderer.resize(phys_w, phys_h);
-            }
-            (logical, s, size_changed)
+        let mut st = self.state.lock();
+        let s = st.scale_factor;
+        let phys_w = (width as f32 * s).round().max(1.0) as u32;
+        let phys_h = (height as f32 * s).round().max(1.0) as u32;
+        let logical = size(px(width as f32), px(height as f32));
+        let next_bounds = Bounds {
+            origin: point(px(x), px(y)),
+            size: logical,
         };
+        let pos_changed = (f32::from(st.bounds.origin.x) - x).abs() >= 0.5
+            || (f32::from(st.bounds.origin.y) - y).abs() >= 0.5;
+        let size_changed = phys_w != st.renderer.width()
+            || phys_h != st.renderer.height()
+            || st.bounds.size != logical;
+        if !pos_changed && !size_changed {
+            return;
+        }
+        st.bounds = next_bounds;
+        // Resize the native BWindow BEFORE reallocating scanout targets so
+        // app_server immediately updates bounds smoothly.
+        if let Some(native) = st.native.as_mut() {
+            native.set_frame(x * s, y * s, phys_w, phys_h);
+        }
         if size_changed {
+            st.renderer.resize(phys_w, phys_h);
+            // Defer GPUI's `callbacks.resize` until the outer event loop tick
+            // (outside any `&mut App` borrow) so `AppCell::try_borrow_mut()`
+            // never fails with `BorrowMutError`.
+            st.pending_resize = Some((logical, s));
+        }
+    }
+
+    pub fn flush_pending_resize(&self) {
+        let pending = self.state.lock().pending_resize.take();
+        if let Some((logical, scale)) = pending {
             invoke_callback(
                 &self.callbacks,
                 |c| &mut c.resize,
                 |cb| cb(logical, scale),
             );
         }
+    }
+
+    pub fn has_pending_reveal(&self) -> bool {
+        let st = self.state.lock();
+        !st.hidden && st.pending_reveal
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -425,11 +467,17 @@ impl RenkuWindow {
         for ev in events {
             match ev {
                 RenkuEvent::Quit => {
-                    self.close_native();
-                    let close_cb = self.callbacks.borrow_mut().close.take();
-                    if let Some(cb) = close_cb {
-                        cb();
+                    let allow_close = invoke_callback(
+                        &self.callbacks,
+                        |c| &mut c.should_close,
+                        |cb| cb(),
+                    )
+                    .unwrap_or(true);
+                    if !allow_close {
+                        continue;
                     }
+                    self.close_native();
+                    self.invoke_close_callback();
                     return false;
                 }
                 RenkuEvent::Resized { width, height } => {
@@ -505,15 +553,18 @@ impl RenkuWindow {
                     y,
                     buttons,
                     click_count,
+                    modifiers,
                 } => {
                     let button = decode_haiku_mouse_button(buttons);
-                    let (pos, mods) = {
+                    let mods = decode_haiku_modifiers(modifiers);
+                    let pos = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let p = Point::new(px(x / s), px(y / s));
                         st.mouse_position = p;
                         st.pressed_button = Some(button);
-                        (p, st.modifiers)
+                        st.modifiers = mods;
+                        p
                     };
                     invoke_callback(
                         &self.callbacks,
@@ -529,12 +580,14 @@ impl RenkuWindow {
                         },
                     );
                 }
-                RenkuEvent::MouseUp { x, y } => {
-                    let (pos, mods, button) = {
+                RenkuEvent::MouseUp { x, y, modifiers } => {
+                    let mods = decode_haiku_modifiers(modifiers);
+                    let (pos, button) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
                         let btn = st.pressed_button.take().unwrap_or(MouseButton::Left);
-                        (Point::new(px(x / s), px(y / s)), st.modifiers, btn)
+                        st.modifiers = mods;
+                        (Point::new(px(x / s), px(y / s)), btn)
                     };
                     invoke_callback(
                         &self.callbacks,
@@ -725,11 +778,10 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut st = self.state.lock();
-        st.bounds.size = size;
-        let w = f32::from(size.width).max(1.0) as u32;
-        let h = f32::from(size.height).max(1.0) as u32;
-        st.renderer.resize(w, h);
+        let origin = self.state.lock().bounds.origin;
+        let w = f32::from(size.width).round().max(1.0) as u32;
+        let h = f32::from(size.height).round().max(1.0) as u32;
+        self.set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1295,6 +1347,7 @@ mod tests {
                 y: 25.0,
                 buttons: 1,
                 click_count: 1,
+                modifiers: 0,
             },
             RenkuEvent::Resized {
                 width: 1200,
@@ -1315,7 +1368,8 @@ mod tests {
                 x,
                 y,
                 buttons: 1,
-                click_count: 1
+                click_count: 1,
+                modifiers: 0,
             } if x == 20.0 && y == 25.0
         ));
         assert!(matches!(
@@ -1566,9 +1620,12 @@ mod tests {
                     }));
                     // Move only (same 240x220 size) -> must NOT invoke resize callback!
                     plat_inner.set_window_frame(any, 300.0, 400.0, 240, 220);
+                    win.flush_pending_resize();
                     assert_eq!(calls_inner.get(), 0, "move-only set_frame must not trigger resize");
-                    // Change size (324x430) -> MUST invoke resize callback once!
+                    // Change size (324x430) -> MUST defer and invoke resize callback once!
                     plat_inner.set_window_frame(any, 300.0, 400.0, 324, 430);
+                    assert_eq!(calls_inner.get(), 0, "set_frame must defer resize outside App borrow");
+                    win.flush_pending_resize();
                     assert_eq!(calls_inner.get(), 1, "size-changing set_frame must trigger resize");
                 }
             })

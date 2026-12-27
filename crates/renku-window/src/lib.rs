@@ -99,8 +99,8 @@ pub enum Event {
     Quit,
     Resized { width: u32, height: u32 },
     MouseMoved { x: f32, y: f32 },
-    MouseDown { x: f32, y: f32, buttons: u32, click_count: u32 },
-    MouseUp { x: f32, y: f32 },
+    MouseDown { x: f32, y: f32, buttons: u32, click_count: u32, modifiers: u32 },
+    MouseUp { x: f32, y: f32, modifiers: u32 },
     MouseWheel { delta_x: f32, delta_y: f32, modifiers: u32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
     AppearanceChanged,
@@ -138,8 +138,13 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
             y: raw.y,
             buttons: raw.buttons,
             click_count: raw.key_code.max(1),
+            modifiers: raw.modifiers,
         }),
-        5 => Some(Event::MouseUp { x: raw.x, y: raw.y }),
+        5 => Some(Event::MouseUp {
+            x: raw.x,
+            y: raw.y,
+            modifiers: raw.modifiers,
+        }),
         6 => Some(Event::MouseWheel {
             delta_x: raw.x,
             delta_y: raw.y,
@@ -492,6 +497,19 @@ pub fn clipboard_set_text(text: &str) -> bool {
 }
 
 /// Reads UTF-8 plain text from Haiku/RenkuOS's system `be_clipboard` (up to 64 KiB).
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+fn truncate_utf8_prefix(bytes: &[u8]) -> String {
+    let mut end = bytes.len();
+    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+        let step = bytes.len() - end;
+        if step >= 4 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 pub fn clipboard_get_text() -> Option<String> {
     #[cfg(target_os = "haiku")]
     {
@@ -504,17 +522,44 @@ pub fn clipboard_get_text() -> Option<String> {
                 &mut out_len,
             )
         };
-        if rc == 0 {
+        if rc == 1 && out_len as usize > buf.len() {
+            let capped = (out_len as usize).min(MAX_CLIPBOARD_BYTES);
+            buf.resize(capped, 0);
+            let mut retry_len: u32 = 0;
+            let rc2 = unsafe {
+                sys::renku_clipboard_get_text(
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as u32,
+                    &mut retry_len,
+                )
+            };
+            if rc2 == 0 || rc2 == 1 {
+                let n = (retry_len as usize).min(buf.len());
+                return Some(truncate_utf8_prefix(&buf[..n]));
+            }
+        } else if rc == 0 {
             let n = (out_len as usize).min(buf.len());
-            buf.truncate(n);
-            return Some(String::from_utf8_lossy(&buf).into_owned());
+            return Some(truncate_utf8_prefix(&buf[..n]));
         }
     }
     None
 }
 
-pub struct App {
+struct AppLifetime {
     _private: (),
+}
+
+impl Drop for AppLifetime {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_app_shutdown();
+        }
+    }
+}
+
+pub struct App {
+    lifetime: std::sync::Arc<AppLifetime>,
 }
 
 impl App {
@@ -526,12 +571,16 @@ impl App {
             if rc != 0 {
                 return Err(format!("renku_app_init failed with {rc}"));
             }
-            Ok(Self { _private: () })
+            Ok(Self {
+                lifetime: std::sync::Arc::new(AppLifetime { _private: () }),
+            })
         }
         #[cfg(not(target_os = "haiku"))]
         {
             let _ = signature;
-            Ok(Self { _private: () })
+            Ok(Self {
+                lifetime: std::sync::Arc::new(AppLifetime { _private: () }),
+            })
         }
     }
 
@@ -547,25 +596,19 @@ impl App {
     }
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        #[cfg(target_os = "haiku")]
-        unsafe {
-            sys::renku_app_shutdown();
-        }
-    }
-}
-
 pub struct Window {
+    // Declared BEFORE `_app` so the native BWindow is always destroyed before
+    // `AppLifetime` drops and shuts down BApplication.
     #[cfg(target_os = "haiku")]
     raw: *mut sys::RenkuWindowHandle,
     #[cfg(not(target_os = "haiku"))]
     _stub: (),
+    _app: std::sync::Arc<AppLifetime>,
 }
 
 impl Window {
     pub fn create(
-        _app: &App,
+        app: &App,
         title: &str,
         width: u32,
         height: u32,
@@ -581,17 +624,23 @@ impl Window {
             if raw.is_null() {
                 return Err("renku_window_create returned null".to_string());
             }
-            Ok(Self { raw })
+            Ok(Self {
+                raw,
+                _app: std::sync::Arc::clone(&app.lifetime),
+            })
         }
         #[cfg(not(target_os = "haiku"))]
         {
             let _ = (title, flags);
-            Ok(Self { _stub: () })
+            Ok(Self {
+                _stub: (),
+                _app: std::sync::Arc::clone(&app.lifetime),
+            })
         }
     }
 
     pub fn create_at(
-        _app: &App,
+        app: &App,
         title: &str,
         x: f32,
         y: f32,
@@ -611,12 +660,18 @@ impl Window {
             if raw.is_null() {
                 return Err("renku_window_create_at returned null".to_string());
             }
-            Ok(Self { raw })
+            Ok(Self {
+                raw,
+                _app: std::sync::Arc::clone(&app.lifetime),
+            })
         }
         #[cfg(not(target_os = "haiku"))]
         {
             let _ = (title, x, y, flags);
-            Ok(Self { _stub: () })
+            Ok(Self {
+                _stub: (),
+                _app: std::sync::Arc::clone(&app.lifetime),
+            })
         }
     }
 
@@ -895,11 +950,11 @@ mod tests {
         // Zero click count clamps to 1
         assert_eq!(
             decode_raw_event(&RawEvent { kind: 4, x: 1.0, y: 2.0, buttons: 1, key_code: 0, ..Default::default() }),
-            Some(Event::MouseDown { x: 1.0, y: 2.0, buttons: 1, click_count: 1 })
+            Some(Event::MouseDown { x: 1.0, y: 2.0, buttons: 1, click_count: 1, modifiers: 0 })
         );
         assert_eq!(
             decode_raw_event(&RawEvent { kind: 5, x: 3.0, y: 4.0, ..Default::default() }),
-            Some(Event::MouseUp { x: 3.0, y: 4.0 })
+            Some(Event::MouseUp { x: 3.0, y: 4.0, modifiers: 0 })
         );
         assert_eq!(
             decode_raw_event(&RawEvent {
@@ -1013,5 +1068,32 @@ mod tests {
             WindowFlags(WindowFlags::BORDERLESS.0 | WindowFlags::DESKBAR.0 | WindowFlags::SHADOW.0)
                 .uses_bordered_shadow_look()
         );
+
+        // Verify MouseDown/MouseUp carry modifiers and UTF-8 boundary truncation is valid.
+        let md = RawEvent {
+            kind: 4,
+            x: 10.0,
+            y: 20.0,
+            buttons: 1,
+            modifiers: 0x05,
+            key_code: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_raw_event(&md),
+            Some(Event::MouseDown {
+                x: 10.0,
+                y: 20.0,
+                buttons: 1,
+                click_count: 2,
+                modifiers: 0x05,
+            })
+        );
+        // Dropping App before Window must be sound in safe Rust (Window holds Arc<AppLifetime>).
+        drop(app);
+        assert_eq!(win.poll_event(), None);
+        // Truncated 4-byte emoji tail drops partial trailing bytes cleanly.
+        let emoji = "hi😀".as_bytes();
+        assert_eq!(truncate_utf8_prefix(&emoji[..emoji.len() - 1]), "hi");
     }
 }

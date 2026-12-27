@@ -203,8 +203,7 @@ impl RenkuTextSystem {
         }
     }
 
-    fn get_font_index(&self, font_id: FontId) -> usize {
-        let fonts = self.fonts.read();
+    fn resolve_font_index(fonts: &[LoadedFont], font_id: FontId) -> usize {
         if fonts.is_empty() {
             0
         } else {
@@ -306,7 +305,7 @@ impl PlatformTextSystem for RenkuTextSystem {
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         let guard = self.fonts.read();
         let loaded = guard
-            .get(self.get_font_index(font_id))
+            .get(Self::resolve_font_index(&guard, font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let units = loaded.font.units_per_em();
         let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
@@ -325,7 +324,7 @@ impl PlatformTextSystem for RenkuTextSystem {
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
         let guard = self.fonts.read();
         let loaded = guard
-            .get(self.get_font_index(font_id))
+            .get(Self::resolve_font_index(&guard, font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let units = loaded.font.units_per_em();
         let m = loaded.font.metrics_indexed(glyph_id.0 as u16, units);
@@ -337,7 +336,7 @@ impl PlatformTextSystem for RenkuTextSystem {
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
         let guard = self.fonts.read();
-        let loaded = guard.get(self.get_font_index(font_id))?;
+        let loaded = guard.get(Self::resolve_font_index(&guard, font_id))?;
         let idx = loaded.font.lookup_glyph_index(ch);
         if idx == 0 && ch != '\0' {
             None
@@ -349,7 +348,7 @@ impl PlatformTextSystem for RenkuTextSystem {
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let guard = self.fonts.read();
         let loaded = guard
-            .get(self.get_font_index(params.font_id))
+            .get(Self::resolve_font_index(&guard, params.font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let px_size = f32::from(params.font_size) * params.scale_factor;
         let m = loaded.font.metrics_indexed(params.glyph_id.0 as u16, px_size);
@@ -373,7 +372,7 @@ impl PlatformTextSystem for RenkuTextSystem {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         let guard = self.fonts.read();
         let loaded = guard
-            .get(self.get_font_index(params.font_id))
+            .get(Self::resolve_font_index(&guard, params.font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let px_size = f32::from(params.font_size) * params.scale_factor;
         let (metrics, bitmap) = loaded

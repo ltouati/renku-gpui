@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
@@ -31,8 +32,10 @@ namespace {
 
 static constexpr uint32_t kMaxSurfaceDim = 16384;
 static constexpr size_t kMaxEventQueueSize = 256;
+static constexpr int32 kMaxDroppedRefsPerMessage = 64;
 
 static BLocker sAppInitLock("renku_gpui_app_init");
+static uint32_t sAppRefCount = 0;
 static std::atomic<BApplication*> sApp{nullptr};
 static thread_id sAppThread = -1;
 static sem_id sAppReadySem = -1;
@@ -63,6 +66,9 @@ public:
 struct RenkuEventQueue {
 	std::deque<RenkuEvent> events;
 	std::deque<std::string> droppedPaths;
+	std::atomic<bool> quitPending{false};
+	bool hasPendingResize{false};
+	RenkuEvent pendingResize{};
 	BLocker lock;
 
 	void PushDroppedPath(const char* path)
@@ -82,10 +88,17 @@ struct RenkuEventQueue {
 			return false;
 		bool got = false;
 		if (lock.Lock()) {
-			if (!droppedPaths.empty()) {
-				strlcpy(out, droppedPaths.front().c_str(), cap);
+			while (!droppedPaths.empty()) {
+				const std::string& front = droppedPaths.front();
+				if (front.size() >= cap) {
+					// Never silently truncate a dropped path to a prefix.
+					droppedPaths.pop_front();
+					continue;
+				}
+				std::memcpy(out, front.c_str(), front.size() + 1);
 				droppedPaths.pop_front();
 				got = true;
+				break;
 			}
 			lock.Unlock();
 		}
@@ -94,14 +107,38 @@ struct RenkuEventQueue {
 
 	void Push(const RenkuEvent& ev)
 	{
+		if (ev.kind == RENKU_EVENT_QUIT) {
+			quitPending.store(true, std::memory_order_release);
+			return;
+		}
 		if (lock.Lock()) {
+			if (ev.kind == RENKU_EVENT_RESIZED) {
+				pendingResize = ev;
+				hasPendingResize = true;
+				lock.Unlock();
+				return;
+			}
 			if (!events.empty()
-				&& (ev.kind == RENKU_EVENT_RESIZED
-					|| ev.kind == RENKU_EVENT_MOUSE_MOVED
+				&& (ev.kind == RENKU_EVENT_MOUSE_MOVED
 					|| ev.kind == RENKU_EVENT_DISPLAY_BOUNDARY)
 				&& events.back().kind == ev.kind) {
 				events.back() = ev;
-			} else if (events.size() < kMaxEventQueueSize) {
+			} else {
+				if (events.size() >= kMaxEventQueueSize) {
+					// Evict an obsolete mouse-move before dropping lifecycle/input events.
+					auto it = std::find_if(events.begin(), events.end(),
+						[](const RenkuEvent& e) {
+							return e.kind == RENKU_EVENT_MOUSE_MOVED;
+						});
+					if (it != events.end()) {
+						events.erase(it);
+					} else if (ev.kind == RENKU_EVENT_MOUSE_MOVED) {
+						lock.Unlock();
+						return;
+					} else {
+						events.pop_front();
+					}
+				}
 				events.push_back(ev);
 			}
 			lock.Unlock();
@@ -112,9 +149,18 @@ struct RenkuEventQueue {
 	{
 		if (out == nullptr)
 			return false;
+		if (quitPending.exchange(false, std::memory_order_acq_rel)) {
+			*out = {};
+			out->kind = RENKU_EVENT_QUIT;
+			return true;
+		}
 		bool got = false;
 		if (lock.Lock()) {
-			if (!events.empty()) {
+			if (hasPendingResize) {
+				*out = pendingResize;
+				hasPendingResize = false;
+				got = true;
+			} else if (!events.empty()) {
 				*out = events.front();
 				events.pop_front();
 				got = true;
@@ -272,10 +318,16 @@ public:
 
 	void FrameResized(float newWidth, float newHeight) override
 	{
+		float cw = std::isfinite(newWidth)
+			? std::clamp(newWidth + 1.0f, 1.0f, static_cast<float>(kMaxSurfaceDim))
+			: 1.0f;
+		float ch = std::isfinite(newHeight)
+			? std::clamp(newHeight + 1.0f, 1.0f, static_cast<float>(kMaxSurfaceDim))
+			: 1.0f;
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_RESIZED;
-		ev.width = static_cast<uint32_t>(std::max(1.0f, newWidth + 1.0f));
-		ev.height = static_cast<uint32_t>(std::max(1.0f, newHeight + 1.0f));
+		ev.width = static_cast<uint32_t>(cw);
+		ev.height = static_cast<uint32_t>(ch);
 		_PushEvent(ev);
 	}
 
@@ -285,19 +337,23 @@ public:
 			float dx = 0.0f;
 			float dy = 0.0f;
 			message->FindFloat("be:wheel_delta_x", &dx);
-			message->FindFloat("be:wheel_delta_y", &dy);
+			float dySafe = 0.0f;
+			message->FindFloat("be:wheel_delta_y", &dySafe);
+			dy = dySafe;
 			RenkuEvent ev = {};
 			ev.kind = RENKU_EVENT_MOUSE_WHEEL;
-			ev.x = dx;
-			ev.y = dy;
+			ev.x = std::isfinite(dx) ? dx : 0.0f;
+			ev.y = std::isfinite(dy) ? dy : 0.0f;
 			ev.modifiers = static_cast<uint32_t>(modifiers());
 			_PushEvent(ev);
 			return;
 		}
 		if (message->what == B_SIMPLE_DATA || message->what == B_REFS_RECEIVED) {
 			entry_ref ref;
-			for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; ++i) {
-				BEntry entry(&ref, true);
+			for (int32 i = 0; i < kMaxDroppedRefsPerMessage
+				&& message->FindRef("refs", i, &ref) == B_OK; ++i) {
+				// Do not traverse untrusted symlinks on the BWindow looper thread.
+				BEntry entry(&ref, false);
 				BPath path;
 				if (entry.InitCheck() == B_OK && entry.GetPath(&path) == B_OK
 					&& fQueue != nullptr) {
@@ -422,10 +478,14 @@ public:
 			fDragMode = 0;
 			return;
 		}
+		int32 mods = 0;
+		if (Window() != nullptr && Window()->CurrentMessage() != nullptr)
+			Window()->CurrentMessage()->FindInt32("modifiers", &mods);
 		RenkuEvent ev = {};
 		ev.kind = RENKU_EVENT_MOUSE_UP;
 		ev.x = where.x;
 		ev.y = where.y;
+		ev.modifiers = static_cast<uint32_t>(mods);
 		_PushEvent(ev);
 	}
 
@@ -467,15 +527,28 @@ private:
 	BRect fDragStartFrame;
 };
 
+class RenkuHostWindow;
+
+// Shared lifetime box ensuring RenkuWindowHandle never dereferences a BWindow
+// that was destroyed by BApplication::_QuitAllWindows or its own looper.
+// Lock order is strictly: BWindow::Lock() (via BMessenger::LockTarget) -> alive->lock.
+struct WindowAliveBox {
+	BLocker lock{"renku_win_alive"};
+	BMessenger messenger;
+	RenkuHostWindow* window{nullptr};
+};
+
 class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
 		window_feel feel, uint32 winFlags, uint32 workspaces,
 		bool borderless, bool allowBorderlessDrag, bool avoidFocus,
-		bool matchScreen, std::shared_ptr<RenkuEventQueue> queue)
+		bool matchScreen, std::shared_ptr<RenkuEventQueue> queue,
+		std::shared_ptr<WindowAliveBox> alive)
 		:
 		BWindow(frame, title, look, feel, winFlags, workspaces),
 		fQueue(std::move(queue)),
+		fAlive(std::move(alive)),
 		fScreenFrame(0, 0, -1, -1),
 		fWasFullyOnScreen(true),
 		fFullscreen(false),
@@ -485,6 +558,11 @@ public:
 		fSavedFrame(frame),
 		fSavedLook(look)
 	{
+		if (fAlive != nullptr && fAlive->lock.Lock()) {
+			fAlive->window = this;
+			fAlive->messenger = BMessenger(this);
+			fAlive->lock.Unlock();
+		}
 		BScreen screen(this);
 		if (screen.IsValid()) {
 			fScreenFrame = screen.Frame();
@@ -496,6 +574,15 @@ public:
 			AddChild(fView);
 			if (!fAvoidFocus)
 				fView->MakeFocus(true);
+		}
+	}
+
+	~RenkuHostWindow() override
+	{
+		if (fAlive != nullptr && fAlive->lock.Lock()) {
+			if (fAlive->window == this)
+				fAlive->window = nullptr;
+			fAlive->lock.Unlock();
 		}
 	}
 
@@ -657,6 +744,7 @@ private:
 
 	RenkuSurfaceView* fView;
 	std::shared_ptr<RenkuEventQueue> fQueue;
+	std::shared_ptr<WindowAliveBox> fAlive;
 	BRect fScreenFrame;
 	bool fWasFullyOnScreen;
 	bool fFullscreen;
@@ -670,9 +758,74 @@ private:
 } // namespace
 
 struct RenkuWindowHandle {
-	RenkuHostWindow*                 window;
+	std::shared_ptr<WindowAliveBox>  alive;
 	std::shared_ptr<RenkuEventQueue> queue;
 };
+
+namespace {
+
+class LockedWindow {
+public:
+	explicit LockedWindow(RenkuWindowHandle* handle)
+		:
+		fWin(nullptr)
+	{
+		if (handle == nullptr || handle->alive == nullptr)
+			return;
+		BMessenger msg;
+		RenkuHostWindow* candidate = nullptr;
+		if (handle->alive->lock.Lock()) {
+			candidate = handle->alive->window;
+			msg = handle->alive->messenger;
+			handle->alive->lock.Unlock();
+		}
+		if (candidate == nullptr || !msg.IsValid())
+			return;
+		if (!msg.LockTarget())
+			return;
+		// Re-verify pointer under BWindow::Lock() -> alive->lock order.
+		bool stillAlive = false;
+		if (handle->alive->lock.Lock()) {
+			stillAlive = (handle->alive->window == candidate);
+			handle->alive->lock.Unlock();
+		}
+		if (!stillAlive) {
+			// Target looper was somehow replaced; unlock defensively via msg target.
+			BLooper* looper = nullptr;
+			msg.Target(&looper);
+			if (looper != nullptr)
+				looper->Unlock();
+			return;
+		}
+		fWin = candidate;
+	}
+
+	~LockedWindow()
+	{
+		if (fWin != nullptr)
+			fWin->Unlock();
+	}
+
+	LockedWindow(const LockedWindow&) = delete;
+	LockedWindow& operator=(const LockedWindow&) = delete;
+
+	RenkuHostWindow* Get() const { return fWin; }
+	explicit operator bool() const { return fWin != nullptr; }
+
+	void QuitAndRelease()
+	{
+		if (fWin != nullptr) {
+			RenkuHostWindow* w = fWin;
+			fWin = nullptr;
+			w->Quit();
+		}
+	}
+
+private:
+	RenkuHostWindow* fWin;
+};
+
+} // namespace
 
 extern "C" {
 
@@ -683,6 +836,7 @@ renku_app_init(const char* signature)
 		return -1;
 
 	if (sApp.load(std::memory_order_acquire) != nullptr) {
+		sAppRefCount++;
 		sAppInitLock.Unlock();
 		return 0;
 	}
@@ -703,14 +857,23 @@ renku_app_init(const char* signature)
 		sAppInitLock.Unlock();
 		return -1;
 	}
-	resume_thread(sAppThread);
-	acquire_sem(sAppReadySem);
+	if (resume_thread(sAppThread) != B_OK) {
+		kill_thread(sAppThread);
+		sAppThread = -1;
+		delete_sem(sAppReadySem);
+		sAppReadySem = -1;
+		sAppInitLock.Unlock();
+		return -1;
+	}
+	while (acquire_sem(sAppReadySem) == B_INTERRUPTED) {}
 	delete_sem(sAppReadySem);
 	sAppReadySem = -1;
 	int32_t rc = (sApp.load(std::memory_order_acquire) != nullptr) ? 0 : -1;
-	if (rc != 0 && sAppThread >= 0) {
+	if (rc == 0) {
+		sAppRefCount = 1;
+	} else if (sAppThread >= 0) {
 		status_t exitCode = 0;
-		wait_for_thread(sAppThread, &exitCode);
+		while (wait_for_thread(sAppThread, &exitCode) == B_INTERRUPTED) {}
 		sAppThread = -1;
 	}
 	sAppInitLock.Unlock();
@@ -728,17 +891,26 @@ renku_app_shutdown(void)
 {
 	if (!sAppInitLock.Lock())
 		return;
+	if (sAppRefCount > 1) {
+		sAppRefCount--;
+		sAppInitLock.Unlock();
+		return;
+	}
+	sAppRefCount = 0;
 	if (sAppThread < 0) {
 		sAppQuitRequested.store(false, std::memory_order_release);
 		sAppInitLock.Unlock();
 		return;
 	}
 	sAppQuitting.store(true, std::memory_order_release);
-	BApplication* app = sApp.load(std::memory_order_acquire);
-	if (app != nullptr)
-		app->PostMessage(B_QUIT_REQUESTED);
+	// Use kernel-port-backed be_app_messenger instead of dereferencing sApp
+	// directly so shutdown cannot race app_looper_entry's `delete app;`.
+	if (be_app_messenger.IsValid()) {
+		BMessage quit(B_QUIT_REQUESTED);
+		be_app_messenger.SendMessage(&quit, static_cast<BHandler*>(nullptr), 250000);
+	}
 	status_t exitCode = 0;
-	wait_for_thread(sAppThread, &exitCode);
+	while (wait_for_thread(sAppThread, &exitCode) == B_INTERRUPTED) {}
 	sAppThread = -1;
 	sAppQuitting.store(false, std::memory_order_release);
 	sAppQuitRequested.store(false, std::memory_order_release);
@@ -749,16 +921,19 @@ static RenkuWindowHandle*
 create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	uint32_t width, uint32_t height, uint32_t flags)
 {
-	if (width == 0 || height == 0 || width > kMaxSurfaceDim
+	if (sApp.load(std::memory_order_acquire) == nullptr
+		|| width == 0 || height == 0 || width > kMaxSurfaceDim
 		|| height > kMaxSurfaceDim) {
 		return nullptr;
 	}
 
 	auto queue = std::make_shared<RenkuEventQueue>();
+	auto alive = std::make_shared<WindowAliveBox>();
 	RenkuWindowHandle* handle = new (std::nothrow) RenkuWindowHandle();
 	if (handle == nullptr)
 		return nullptr;
 	handle->queue = queue;
+	handle->alive = alive;
 
 	bool borderless = (flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0;
 	bool hasShadow = (flags & RENKU_WINDOW_FLAG_SHADOW) != 0;
@@ -809,19 +984,19 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 
 	BRect frame(left, top, left + static_cast<float>(width) - 1.0f,
 		top + static_cast<float>(height) - 1.0f);
-	handle->window = new (std::nothrow) RenkuHostWindow(frame,
+	RenkuHostWindow* win = new (std::nothrow) RenkuHostWindow(frame,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel, winFlags,
 		workspaces, borderless, allowBorderlessDrag, avoidFocus, matchScreen,
-		queue);
-	if (handle->window == nullptr || handle->window->SurfaceView() == nullptr) {
-		if (handle->window != nullptr && handle->window->Lock())
-			handle->window->Quit();
+		queue, alive);
+	if (win == nullptr || win->SurfaceView() == nullptr) {
+		if (win != nullptr && win->Lock())
+			win->Quit();
 		delete handle;
 		return nullptr;
 	}
 	// Start the window looper while keeping the window hidden until Frame 1
 	// is presented via PresentBGRA / Set3DOverlay (eliminates activation flash).
-	handle->window->Run();
+	win->Run();
 	return handle;
 }
 
@@ -842,76 +1017,72 @@ renku_window_create_at(const char* title, float x, float y, uint32_t width,
 void
 renku_window_set_position(RenkuWindowHandle* handle, float x, float y)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	if (!std::isfinite(x) || !std::isfinite(y))
 		return;
-	if (handle->window->Lock()) {
-		BRect frame = handle->window->Frame();
-		float w = frame.Width() + 1.0f;
-		float h = frame.Height() + 1.0f;
-		BScreen screen(B_MAIN_SCREEN_ID);
-		if (screen.IsValid()) {
-			BRect sf = screen.Frame();
-			float max_x = std::max(sf.left, sf.right - w + 1.0f);
-			float max_y = std::max(sf.top, sf.bottom - h + 1.0f);
-			x = std::max(sf.left, std::min(x, max_x));
-			y = std::max(sf.top, std::min(y, max_y));
-		}
-		handle->window->MoveTo(x, y);
-		handle->window->Unlock();
+	LockedWindow lw(handle);
+	if (!lw)
+		return;
+	BRect frame = lw.Get()->Frame();
+	float w = frame.Width() + 1.0f;
+	float h = frame.Height() + 1.0f;
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (screen.IsValid()) {
+		BRect sf = screen.Frame();
+		float max_x = std::max(sf.left, sf.right - w + 1.0f);
+		float max_y = std::max(sf.top, sf.bottom - h + 1.0f);
+		x = std::max(sf.left, std::min(x, max_x));
+		y = std::max(sf.top, std::min(y, max_y));
 	}
+	lw.Get()->MoveTo(x, y);
 }
 
 void
 renku_window_set_frame(RenkuWindowHandle* handle, float x, float y,
 	uint32_t width, uint32_t height)
 {
-	if (handle == nullptr || handle->window == nullptr
+	if (!std::isfinite(x) || !std::isfinite(y)
 		|| width == 0 || height == 0
 		|| width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
 		return;
 	}
-	if (handle->window->Lock()) {
-		BScreen screen(B_MAIN_SCREEN_ID);
-		if (screen.IsValid()) {
-			BRect sf = screen.Frame();
-			float max_x = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
-			float max_y = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
-			x = std::max(sf.left, std::min(x, max_x));
-			y = std::max(sf.top, std::min(y, max_y));
-		}
-		BRect desired(x, y, x + static_cast<float>(width) - 1.0f,
-			y + static_cast<float>(height) - 1.0f);
-		if (handle->window->Frame() != desired) {
-			handle->window->MoveTo(x, y);
-			handle->window->ResizeTo(static_cast<float>(width) - 1.0f,
-				static_cast<float>(height) - 1.0f);
-		}
-		handle->window->Unlock();
+	LockedWindow lw(handle);
+	if (!lw)
+		return;
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (screen.IsValid()) {
+		BRect sf = screen.Frame();
+		float max_x = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
+		float max_y = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
+		x = std::max(sf.left, std::min(x, max_x));
+		y = std::max(sf.top, std::min(y, max_y));
+	}
+	BRect desired(x, y, x + static_cast<float>(width) - 1.0f,
+		y + static_cast<float>(height) - 1.0f);
+	if (lw.Get()->Frame() != desired) {
+		lw.Get()->MoveTo(x, y);
+		lw.Get()->ResizeTo(static_cast<float>(width) - 1.0f,
+			static_cast<float>(height) - 1.0f);
 	}
 }
 
 void
 renku_window_set_visible(RenkuWindowHandle* handle, int32_t visible)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	LockedWindow lw(handle);
+	if (!lw)
 		return;
-	if (handle->window->Lock()) {
-		handle->window->SetVisible(visible != 0);
-		handle->window->Unlock();
-	}
+	lw.Get()->SetVisible(visible != 0);
 }
 
 void
 renku_window_set_always_on_top(RenkuWindowHandle* handle, int32_t on_top)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	LockedWindow lw(handle);
+	if (!lw)
 		return;
-	if (handle->window->Lock()) {
-		handle->window->SetFeel(on_top != 0
-			? B_FLOATING_ALL_WINDOW_FEEL
-			: B_NORMAL_WINDOW_FEEL);
-		handle->window->Unlock();
-	}
+	lw.Get()->SetFeel(on_top != 0
+		? B_FLOATING_ALL_WINDOW_FEEL
+		: B_NORMAL_WINDOW_FEEL);
 }
 
 int32_t
@@ -928,9 +1099,10 @@ renku_window_destroy(RenkuWindowHandle* handle)
 {
 	if (handle == nullptr)
 		return;
-	if (handle->window != nullptr && handle->window->Lock()) {
-		handle->window->Quit();
-		handle->window = nullptr;
+	{
+		LockedWindow lw(handle);
+		if (lw)
+			lw.QuitAndRelease();
 	}
 	delete handle;
 }
@@ -938,54 +1110,46 @@ renku_window_destroy(RenkuWindowHandle* handle)
 void
 renku_window_set_title(RenkuWindowHandle* handle, const char* title)
 {
-	if (handle == nullptr || handle->window == nullptr || title == nullptr)
+	if (title == nullptr)
 		return;
-	if (handle->window->Lock()) {
-		handle->window->SetTitle(title);
-		handle->window->Unlock();
-	}
+	LockedWindow lw(handle);
+	if (!lw)
+		return;
+	lw.Get()->SetTitle(title);
 }
 
 int32_t
 renku_window_set_fullscreen(RenkuWindowHandle* handle, int32_t fullscreen)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	LockedWindow lw(handle);
+	if (!lw)
 		return -1;
-	if (!handle->window->Lock())
-		return -1;
-	handle->window->SetFullscreen(fullscreen != 0);
-	bool actual = handle->window->IsFullscreen();
-	handle->window->Unlock();
-	return actual ? 1 : 0;
+	lw.Get()->SetFullscreen(fullscreen != 0);
+	return lw.Get()->IsFullscreen() ? 1 : 0;
 }
 
 int32_t
 renku_window_is_fullscreen(RenkuWindowHandle* handle)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	LockedWindow lw(handle);
+	if (!lw)
 		return 0;
-	if (!handle->window->Lock())
-		return 0;
-	bool actual = handle->window->IsFullscreen();
-	handle->window->Unlock();
-	return actual ? 1 : 0;
+	return lw.Get()->IsFullscreen() ? 1 : 0;
 }
 
 int32_t
 renku_window_present_bgra(RenkuWindowHandle* handle, const uint8_t* pixels,
 	uint32_t width, uint32_t height, uint32_t row_stride_bytes)
 {
-	if (handle == nullptr || handle->window == nullptr)
+	LockedWindow lw(handle);
+	if (!lw)
 		return -1;
-	if (!handle->window->Lock())
-		return -1;
-	RenkuSurfaceView* view = handle->window->SurfaceView();
+	RenkuSurfaceView* view = lw.Get()->SurfaceView();
 	status_t st = (view != nullptr)
 		? view->PresentBGRA(pixels, width, height, row_stride_bytes)
 		: B_ERROR;
 	if (st == B_OK)
-		handle->window->EnsureShown();
-	handle->window->Unlock();
+		lw.Get()->EnsureShown();
 	return st == B_OK ? 0 : -1;
 }
 
@@ -995,25 +1159,26 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 {
 	if (out_active != nullptr)
 		*out_active = 0;
-	if (handle == nullptr || handle->window == nullptr)
-		return -1;
 
 	using TokenFn = int32 (*)(BWindow*);
 	using OverlayFn = status_t (*)(int32, uint32, uint32, uint32, uint32,
 		float, float, float, float, bool*);
 
-	static TokenFn sTokenFn = reinterpret_cast<TokenFn>(
+	static const TokenFn sTokenFn = reinterpret_cast<TokenFn>(
 		dlsym(RTLD_DEFAULT, "_renku_get_window_token"));
-	static OverlayFn sOverlayFn = reinterpret_cast<OverlayFn>(
+	static const OverlayFn sOverlayFn = reinterpret_cast<OverlayFn>(
 		dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay"));
 
 	if (sTokenFn == nullptr || sOverlayFn == nullptr)
 		return 0;
 
-	if (!handle->window->Lock())
-		return -1;
-	int32 winToken = sTokenFn(handle->window);
-	handle->window->Unlock();
+	int32 winToken = -1;
+	{
+		LockedWindow lw(handle);
+		if (!lw)
+			return -1;
+		winToken = sTokenFn(lw.Get());
+	}
 
 	if (winToken < 0)
 		return -1;
@@ -1027,19 +1192,15 @@ renku_window_set_3d_overlay(RenkuWindowHandle* handle, uint32_t scanout_token,
 	if (st != B_OK)
 		return -1;
 	if (active) {
-		RenkuSurfaceView* view = handle->window->SurfaceView();
-		bool needShow = !handle->window->HasBeenShown();
-		bool needRelease = (view != nullptr && view->HasFallbackBitmap());
-		if ((needShow || needRelease) && handle->window->Lock()) {
+		LockedWindow lw(handle);
+		if (lw) {
+			RenkuSurfaceView* view = lw.Get()->SurfaceView();
 			if (view != nullptr)
 				view->MarkUnderlayPresented();
-			if (needShow)
-				handle->window->EnsureShown();
-			if (needRelease && view != nullptr)
+			if (!lw.Get()->HasBeenShown())
+				lw.Get()->EnsureShown();
+			if (view != nullptr && view->HasFallbackBitmap())
 				view->ReleaseFallbackBitmap();
-			handle->window->Unlock();
-		} else if (view != nullptr) {
-			view->MarkUnderlayPresented();
 		}
 	}
 	if (out_active != nullptr)
@@ -1059,20 +1220,16 @@ int32_t
 renku_window_query_mouse_screen(RenkuWindowHandle* handle,
 	float* out_x, float* out_y, uint32_t* out_buttons)
 {
-	if (handle == nullptr || handle->window == nullptr)
-		return -1;
-	if (!handle->window->Lock())
+	LockedWindow lw(handle);
+	if (!lw)
 		return -2;
-	RenkuSurfaceView* view = handle->window->SurfaceView();
-	if (view == nullptr) {
-		handle->window->Unlock();
+	RenkuSurfaceView* view = lw.Get()->SurfaceView();
+	if (view == nullptr)
 		return -3;
-	}
 	BPoint where(0.0f, 0.0f);
 	uint32 buttons = 0;
 	view->GetMouse(&where, &buttons, false);
 	BPoint screenPt = view->ConvertToScreen(where);
-	handle->window->Unlock();
 	if (out_x != nullptr)
 		*out_x = screenPt.x;
 	if (out_y != nullptr)

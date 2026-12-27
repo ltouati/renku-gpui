@@ -27,10 +27,32 @@ fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Bit-exact division by 255 for `0..=65025` with zero hardware division.
+/// Bit-exact rounded division by 255 for `0..=65025` with zero hardware division.
 #[inline]
 fn div255(v: u32) -> u8 {
-    ((v + 1 + (v >> 8)) >> 8) as u8
+    let t = v + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Standard Porter-Duff `SRC_OVER` straight-alpha compositing of `src` over `dst`.
+#[inline]
+fn composite_src_over(dst: [f32; 4], src: [f32; 4], coverage: f32) -> [f32; 4] {
+    let sa = (src[3] * coverage).clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return dst;
+    }
+    let da = dst[3].clamp(0.0, 1.0);
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-4 {
+        return [0.0; 4];
+    }
+    let inv = da * (1.0 - sa);
+    [
+        (src[0] * sa + dst[0] * inv) / out_a,
+        (src[1] * sa + dst[1] * inv) / out_a,
+        (src[2] * sa + dst[2] * inv) / out_a,
+        out_a,
+    ]
 }
 
 #[inline]
@@ -92,6 +114,9 @@ fn sdf_rounded_rect(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
 
 #[inline]
 fn clip_bounds(bounds: [f32; 4], clip: [f32; 4], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if !bounds.iter().chain(clip.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
     let min_x = bounds[0].max(clip[0]).max(0.0);
     let min_y = bounds[1].max(clip[1]).max(0.0);
     let max_x = (bounds[0] + bounds[2])
@@ -100,6 +125,9 @@ fn clip_bounds(bounds: [f32; 4], clip: [f32; 4], w: u32, h: u32) -> Option<(u32,
     let max_y = (bounds[1] + bounds[3])
         .min(clip[1] + clip[3])
         .min(h as f32);
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
     if min_x >= max_x || min_y >= max_y {
         return None;
     }
@@ -389,12 +417,13 @@ fn draw_quad(pixels: &mut [u8], w: u32, h: u32, stride: usize, q: &GpuQuad) {
         let br = q.borders[1].max(0.0);
         let bb = q.borders[2].max(0.0);
         let bl = q.borders[3].max(0.0);
-        let ba = q.border_rgba[3].clamp(0.0, 1.0);
-        let bdr_r = q.bg_rgba[0] + (q.border_rgba[0] - q.bg_rgba[0]) * ba;
-        let bdr_g = q.bg_rgba[1] + (q.border_rgba[1] - q.bg_rgba[1]) * ba;
-        let bdr_b = q.bg_rgba[2] + (q.border_rgba[2] - q.bg_rgba[2]) * ba;
-        let bdr_a = q.bg_rgba[3].max(ba);
-        let bdr = [to_u8(bdr_b), to_u8(bdr_g), to_u8(bdr_r), to_u8(bdr_a)];
+        let bdr_c = composite_src_over(q.bg_rgba, q.border_rgba, 1.0);
+        let bdr = [
+            to_u8(bdr_c[2]),
+            to_u8(bdr_c[1]),
+            to_u8(bdr_c[0]),
+            to_u8(bdr_c[3]),
+        ];
 
         let qx0 = q.bounds[0];
         let qy0 = q.bounds[1];
@@ -466,27 +495,25 @@ fn draw_quad(pixels: &mut [u8], w: u32, h: u32, stride: usize, q: &GpuQuad) {
             if alpha_outer <= 0.001 {
                 return;
             }
-            let (mut cr, mut cg, mut cb, mut ca) = (
-                q.bg_rgba[0],
-                q.bg_rgba[1],
-                q.bg_rgba[2],
-                q.bg_rgba[3],
-            );
+            let mut col = q.bg_rgba;
             if border_active {
                 let ihx = (hx - max_b).max(0.0);
                 let ihy = (hy - max_b).max(0.0);
                 let d_inner = sdf_rounded_rect(px, py, ihx, ihy, (r - max_b).max(0.0));
-                let bm = (d_inner + 0.5).clamp(0.0, 1.0) * q.border_rgba[3];
-                if bm > 0.0 {
-                    cr += (q.border_rgba[0] - cr) * bm;
-                    cg += (q.border_rgba[1] - cg) * bm;
-                    cb += (q.border_rgba[2] - cb) * bm;
-                    ca += (q.border_rgba[3] - ca) * bm;
+                let edge_cov = (d_inner + 0.5).clamp(0.0, 1.0);
+                if edge_cov > 0.0 {
+                    col = composite_src_over(col, q.border_rgba, edge_cov);
                 }
             }
-            let out_a = to_u8(ca * alpha_outer);
+            let out_a = to_u8(col[3] * alpha_outer);
             let off = x as usize * 4;
-            blend_pixel_bgra(&mut row[off..off + 4], to_u8(cb), to_u8(cg), to_u8(cr), out_a);
+            blend_pixel_bgra(
+                &mut row[off..off + 4],
+                to_u8(col[2]),
+                to_u8(col[1]),
+                to_u8(col[0]),
+                out_a,
+            );
         };
 
         if flat_x1 > flat_x0 {
@@ -517,7 +544,11 @@ fn draw_mono_sprite(
     gamma_light: f32,
     gamma_cache: &mut GammaLutCache,
 ) {
-    if s.bounds[2] <= 0.0 || s.bounds[3] <= 0.0 || s.color_rgba[3] <= 0.001 {
+    if !s.uv_bounds.iter().all(|v| v.is_finite())
+        || s.bounds[2] <= 0.0
+        || s.bounds[3] <= 0.0
+        || s.color_rgba[3] <= 0.001
+    {
         return;
     }
     let Some((x0, y0, x1, y1)) = clip_bounds(s.bounds, s.clip, w, h) else {
@@ -537,20 +568,20 @@ fn draw_mono_sprite(
         (s.bounds[2] - s.uv_bounds[2]).abs() < 0.01 && (s.bounds[3] - s.uv_bounds[3]).abs() < 0.01;
 
     if is_one_to_one {
-        let bx0 = s.bounds[0].round() as i32;
-        let by0 = s.bounds[1].round() as i32;
-        let ux0 = s.uv_bounds[0].round() as i32;
-        let uy0 = s.uv_bounds[1].round() as i32;
+        let bx0 = s.bounds[0].round() as i64;
+        let by0 = s.bounds[1].round() as i64;
+        let ux0 = s.uv_bounds[0].round() as i64;
+        let uy0 = s.uv_bounds[1].round() as i64;
         for y in y0..y1 {
-            let ay = uy0 + (y as i32 - by0);
-            if ay < 0 || ay >= ATLAS_DIM as i32 {
+            let ay = uy0.saturating_add(i64::from(y).saturating_sub(by0));
+            if ay < 0 || ay >= i64::from(ATLAS_DIM) {
                 continue;
             }
             let a_row = &atlas_r8[ay as usize * atlas_dim..];
             let dst_row = &mut pixels[y as usize * stride..(y as usize + 1) * stride];
             for x in x0..x1 {
-                let ax = ux0 + (x as i32 - bx0);
-                if ax < 0 || ax >= ATLAS_DIM as i32 {
+                let ax = ux0.saturating_add(i64::from(x).saturating_sub(bx0));
+                if ax < 0 || ax >= i64::from(ATLAS_DIM) {
                     continue;
                 }
                 let cov = a_row[ax as usize];
@@ -594,8 +625,16 @@ fn draw_poly_sprite(
     s: &GpuSprite,
     atlas_bgra: &[u8],
 ) {
-    let opacity = s.color_rgba[3].clamp(0.0, 1.0);
-    if s.bounds[2] <= 0.0 || s.bounds[3] <= 0.0 || opacity <= 0.002 {
+    let opacity = if s.color_rgba[3].is_finite() {
+        s.color_rgba[3].clamp(0.0, 1.0)
+    } else {
+        return;
+    };
+    if !s.uv_bounds.iter().all(|v| v.is_finite())
+        || s.bounds[2] <= 0.0
+        || s.bounds[3] <= 0.0
+        || opacity <= 0.002
+    {
         return;
     }
     let Some((x0, y0, x1, y1)) = clip_bounds(s.bounds, s.clip, w, h) else {
@@ -607,20 +646,20 @@ fn draw_poly_sprite(
         (s.bounds[2] - s.uv_bounds[2]).abs() < 0.01 && (s.bounds[3] - s.uv_bounds[3]).abs() < 0.01;
 
     if is_one_to_one {
-        let bx0 = s.bounds[0].round() as i32;
-        let by0 = s.bounds[1].round() as i32;
-        let ux0 = s.uv_bounds[0].round() as i32;
-        let uy0 = s.uv_bounds[1].round() as i32;
+        let bx0 = s.bounds[0].round() as i64;
+        let by0 = s.bounds[1].round() as i64;
+        let ux0 = s.uv_bounds[0].round() as i64;
+        let uy0 = s.uv_bounds[1].round() as i64;
         for y in y0..y1 {
-            let ay = uy0 + (y as i32 - by0);
-            if ay < 0 || ay >= ATLAS_DIM as i32 {
+            let ay = uy0.saturating_add(i64::from(y).saturating_sub(by0));
+            if ay < 0 || ay >= i64::from(ATLAS_DIM) {
                 continue;
             }
             let src_row = &atlas_bgra[ay as usize * atlas_stride..];
             let dst_row = &mut pixels[y as usize * stride..(y as usize + 1) * stride];
             for x in x0..x1 {
-                let ax = ux0 + (x as i32 - bx0);
-                if ax < 0 || ax >= ATLAS_DIM as i32 {
+                let ax = ux0.saturating_add(i64::from(x).saturating_sub(bx0));
+                if ax < 0 || ax >= i64::from(ATLAS_DIM) {
                     continue;
                 }
                 let so = ax as usize * 4;
@@ -990,5 +1029,34 @@ mod tests {
         let (tok, did_rb) = r.draw_scene_for_present(&scene, &atlas, true);
         assert_eq!(tok, None);
         assert!(did_rb);
+    }
+
+    #[test]
+    fn handles_nan_uv_and_extreme_scroll_offsets_and_exact_div255_rounding() {
+        for v in 0..=65025u32 {
+            let expected = ((v + 127) / 255) as u8;
+            assert_eq!(div255(v), expected, "mismatch for v={v}");
+        }
+        // Semi-transparent white border over transparent background must preserve RGB=1.0
+        let c = composite_src_over([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.25], 1.0);
+        assert!((c[0] - 1.0).abs() < 1e-4 && (c[3] - 0.25).abs() < 1e-4);
+
+        let mut pixels = vec![0u8; 16 * 16 * 4];
+        let atlas_bgra = vec![255u8; (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4];
+        let nan_sprite = GpuSprite {
+            bounds: [0.0, 0.0, 8.0, 8.0],
+            clip: [0.0, 0.0, 16.0, 16.0],
+            uv_bounds: [f32::NAN, 0.0, 4.0, 4.0],
+            color_rgba: [1.0, 1.0, 1.0, 1.0],
+        };
+        draw_poly_sprite(&mut pixels, 16, 16, 64, &nan_sprite, &atlas_bgra);
+
+        let extreme_sprite = GpuSprite {
+            bounds: [0.0, i32::MIN as f32, 8.0, 8.0],
+            clip: [0.0, 0.0, 16.0, 16.0],
+            uv_bounds: [0.0, 0.0, 8.0, 8.0],
+            color_rgba: [1.0, 1.0, 1.0, 1.0],
+        };
+        draw_poly_sprite(&mut pixels, 16, 16, 64, &extreme_sprite, &atlas_bgra);
     }
 }
