@@ -158,6 +158,18 @@ impl RenkuDispatcher {
         };
         (disp, inbox)
     }
+
+    fn send_main_command(&self, cmd: MainCommand) {
+        if let Err(err) = self.main_tx.lock().send(cmd) {
+            // MainLoopInbox was dropped during app shutdown. Never drop a
+            // main-thread-affine RunnableVariant on a worker thread:
+            // gpui_scheduler asserts drop-thread affinity and async_task aborts
+            // the process on panic-during-drop.
+            if !self.is_main_thread() {
+                std::mem::forget(err.0);
+            }
+        }
+    }
 }
 
 impl PlatformDispatcher for RenkuDispatcher {
@@ -170,19 +182,22 @@ impl PlatformDispatcher for RenkuDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let _ = self.main_tx.lock().send(MainCommand::Run(runnable));
+        self.send_main_command(MainCommand::Run(runnable));
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         if duration.is_zero() {
-            let _ = self.main_tx.lock().send(MainCommand::Run(runnable));
+            self.send_main_command(MainCommand::Run(runnable));
             return;
         }
         let Some(deadline) = Instant::now().checked_add(duration) else {
+            if !self.is_main_thread() {
+                std::mem::forget(runnable);
+            }
             return;
         };
         let seq = self.next_timer_seq.fetch_add(1, AtomicOrdering::Relaxed);
-        let _ = self.main_tx.lock().send(MainCommand::After(ScheduledTimer {
+        self.send_main_command(MainCommand::After(ScheduledTimer {
             deadline,
             seq,
             runnable,
@@ -289,5 +304,52 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(10));
         assert_eq!(inbox.drain_main_thread(), 0);
+    }
+
+    #[test]
+    fn background_wake_after_main_inbox_drop_does_not_panic_worker_thread() {
+        use gpui::{BackgroundExecutor, ForegroundExecutor};
+        use std::sync::mpsc as std_mpsc;
+
+        let (disp, mut inbox) = RenkuDispatcher::with_inbox();
+        let fg = ForegroundExecutor::new(disp.clone());
+        let bg = BackgroundExecutor::new(disp);
+
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
+
+        let bg_for_fg = bg.clone();
+        fg.spawn(async move {
+            let work = bg_for_fg.spawn(async move {
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+            });
+            work.await;
+        })
+        .detach();
+
+        // Drive the foreground task once so it suspends on `work.await`.
+        assert!(inbox.drain_main_thread() >= 1);
+
+        // Simulate app shutdown: drop `MainLoopInbox` on the main thread while
+        // the background worker is still in flight.
+        drop(inbox);
+
+        // Release the background worker; waking the local foreground task must
+        // NOT panic or abort the worker thread by dropping a main-thread Runnable on it.
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background task finished");
+        // Verify background workers remain alive and healthy after waking.
+        let (ping_tx, ping_rx) = std_mpsc::channel::<()>();
+        bg.spawn(async move {
+            let _ = ping_tx.send(());
+        })
+        .detach();
+        ping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker pool remained healthy after post-shutdown wake");
+        thread::sleep(Duration::from_millis(50));
     }
 }

@@ -173,15 +173,27 @@ impl RenkuWindow {
             WindowRenderer::Software(Box::new(RenkuSoftwareRenderer::new(width, height)))
         } else {
             let reused_ctx = shared_gpu_context.is_some();
-            let blade = match shared_gpu_context {
-                Some(ctx) => RenkuBladeRenderer::new_with_context(ctx, width, height)
-                    .map_err(anyhow::Error::msg)?,
-                None => RenkuBladeRenderer::new(width, height).map_err(anyhow::Error::msg)?,
+            let blade_res = match shared_gpu_context {
+                Some(ctx) => RenkuBladeRenderer::new_with_context(ctx, width, height),
+                None => RenkuBladeRenderer::new(width, height),
             };
-            if !reused_ctx {
-                println!("  [gpui-renku] Blade GPU initialized: {}", blade.device_name());
+            match blade_res {
+                Ok(blade) => {
+                    if !reused_ctx {
+                        println!(
+                            "  [gpui-renku] Blade GPU initialized: {}",
+                            blade.device_name()
+                        );
+                    }
+                    WindowRenderer::Blade(Box::new(blade))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "  [gpui-renku] Blade GPU unavailable ({err}); falling back to software renderer"
+                    );
+                    WindowRenderer::Software(Box::new(RenkuSoftwareRenderer::new(width, height)))
+                }
             }
-            WindowRenderer::Blade(Box::new(blade))
         };
 
         let native = if let Some(app) = native_app {
