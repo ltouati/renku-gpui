@@ -61,6 +61,15 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
 5. **Progressive Disclosure & Empty States:**
    - Never ship fake/built-in sample documents; launch Haiku's native `/boot/system/bin/filepanel` when opened with no file.
    - Show tab bars only when 2+ documents are open (with per-tab `×` close); auto-open sidebars only for multi-page documents.
+6. **Zero-Reflow Text Editing, Selection & Copy/Paste:**
+   - **Never render a caret or selection highlight inline as a flex/flow sibling between split text spans** — doing so shifts text by 2 px and reflows wrapped lines on every arrow key.
+   - Instead, soft-wrap logical lines into `VisualRow`s, shape visible rows via GPUI `window.text_system().shape_line(...)`, map pointer coordinates with `closest_index_for_x(...)` / `x_for_index(...)`, and draw selection highlights and the caret as zero-width `.absolute()` overlays on unsplit row text.
+   - Ship complete clipboard & selection support from `v0.1.0`: click-to-place, double-click word select, mouse-drag selection, `Shift+Arrows/Home/End/PageUp/PageDown`, `Alt+A` Select All, `Alt+X` Cut, `Alt+C` Copy, and `Alt+V` Paste replacing selection.
+   - Make **rendered/preview panes selectable and copyable too** (clickable blocks highlighted on selection + `Alt+C` copying clean plain text; when in Preview-only mode, ignore hidden editor selection). Route all clipboard reads and writes through multiline ANSI/BiDi sanitization.
+7. **Native Right-Click Contextual Menus & Clean Surface Chrome:**
+   - Provide native right-click context menus (`renku_kit::renku_popup_menu_items`) on every primary content surface (editor, preview/viewer, sidebar/list cards) dispatched through the same `AppCmd` enum as the top menu bar.
+   - Mount the dismiss backdrop as `.absolute().inset_0().occlude()` stopping propagation on `Left`, `Right`, and `Middle` mouse buttons, guard non-finite pointer coordinates, and clear transient menu/selection/drag state on view or document switches.
+   - Keep list cards and chrome human-readable: strip raw markup (`**`, `` ` ``, `#`) from card titles/snippets, display relative `folder / file` names instead of full `/boot/home/...` paths in status bars, handle singular/plural counts (`1 note` vs `2 notes`), and expose an unobtrusive formatting bar for markup editors so shortcuts don't have to be memorized.
 
 ## 3. Icons, Resources (`.rdef`), MIME & 5-Locale Localization
 
@@ -96,11 +105,13 @@ Run every step in order before committing or releasing:
    VERSION=0.1.<NEXT>~dev1 bash scripts/build-hpkg.sh
    ```
    *(Never run `build-hpkg.sh` without running `cargo build` first — it packages the prebuilt binary.)*
-3. **Install & Live E2E Test on Hardware:**
+3. **Install, Interactive Live E2E & `/dont-make-me-think` Audit (Before `v0.1.0`):**
    - **Always use a `~dev<N>` prerelease suffix** for local pre-push test builds (`VERSION=<next-ci-version>~dev1`, `~dev2`, …; never bump plain release numbers ahead of CI tags). Haiku sorts `0.1.12~dev1 < 0.1.12~dev2 < 0.1.12`, so `package_daemon` cleanly remounts each iteration AND `renku-auto-update` / `pkgman` still upgrades automatically to the official CI release once pushed.
    - Install via `pkgman install -y /tmp/<pkg>.hpkg` (never `cp` over the same `.hpkg` filename or `package_daemon` won't remount the binary).
-   - Run automated interaction + screenshot E2E tests across Light/Dark themes and non-English locales (`--dark --locale fr`), then visually inspect every screenshot before declaring done.
-4. **Review, Commit, GitHub Repo, Full CI Release & Auto-Update:**
+   - **Test real interactive workflows, not just launch screenshots:** drive cursor navigation (verifying zero text reflow), text selection + `Alt+C`/`Alt+V` clipboard round-trips (verified against Haiku `be_clipboard`), preview copy, and right-click context menus (opening and backdrop dismissal) across Light/EN and Dark/FR (`--dark --locale fr`), then visually inspect every screenshot before declaring done.
+   - **Run `/dont-make-me-think` on every live E2E screenshot before releasing `v0.1.0`** to eliminate raw syntax leaks, clipped labels, hidden actions, and confusing paths upfront.
+4. **Review, Commit, GitHub Repo, Full CI Release & Mandatory `renku-auto-update` Sync:**
    - Before committing/pushing any new C++/`libbe` FFI bridge, persistent file/network I/O, or major feature, run `/strict-code-reviewer` and `/security-reviewer` and add TDD regression tests for all Critical/High/Medium findings.
    - Commit with `subsystem: short imperative summary` (`<= 72` chars), `git commit -s`, and `Assisted-by: Antigravity`.
-   - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 3 jobs: `test-and-lint`, `package-renku-x86_64`, `publish-release`), push `main`, wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release, and register the component in `renku-auto-update`.
+   - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 3 jobs: `test-and-lint`, `package-renku-x86_64`, `publish-release`), push `main`, and wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release.
+   - **Sync `renku-auto-update` before considering the app shipped:** add the new repo to `COMPONENT_SPECS` (and `launch_roster restart` if it ships a daemon) in `ltouati/RenkuShell` (`packaging/renku-auto-update` + `tests/test_renku_auto_update.sh`), push/release `RenkuShell`, and verify `renku-auto-update --check --with-rsl` on hardware.

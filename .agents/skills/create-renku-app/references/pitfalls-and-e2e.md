@@ -20,6 +20,9 @@
 | Crash/UAF during app exit while a print/file dialog runs on a worker thread | C++ FFI worker touched `be_app` after main-thread teardown started | Retain `be_app` across worker calls (`renku_app_try_retain()` / `renku_app_release()`) and abort via `Arc<AtomicBool>` on window close |
 | Rotated/flipped image or PDF redactions/annotations burn into the wrong spot | Stored or burned annotations in post-transform view coordinates | Store markup in canonical source-page coordinates (`source_to_view_rect` / `view_to_source_rect`) and burn redactions in source space *before* flip/rotate (test all 16 dihedral orientations) |
 | Rust compile error (`reached recursion limit`) or clipped `ja` menu items in cascading submenus | Generic recursive `render_popup_menu<F>` monomorphization or ASCII-only width estimate | Factor a non-generic `render_popup_menu_impl` taking `Rc<dyn Fn(...)>` and weight CJK glyphs in `menu_dropdown_width` |
+| Arrow keys shift or reflow text in a GPUI editor | Rendered `[before][2px caret][after]` as inline flex children | Shape each soft-wrapped `VisualRow` via `window.text_system().shape_line(...)` and render selection highlights + caret as `.absolute()` overlays using `x_for_index` / `closest_index_for_x` |
+| Right-click context menu leaks clicks underneath or stays open on mode switch | Dismiss backdrop omitted `.occlude()` / `cx.stop_propagation()` or transient UI state wasn't reset | Add `.occlude()` + `cx.stop_propagation()` on `Left`/`Right`/`Middle` backdrop handlers, guard `x.is_finite() && y.is_finite()`, and call `clear_transient_state()` on note/mode changes |
+| New `.hpkg` app never updates via `renku-auto-update` | Repo wasn't registered in `RenkuShell`'s `COMPONENT_SPECS` | Add `<id>\|<owner/repo>\|<pkg_prefix>\|<DisplayName>\|<group>` to `renku-shell/packaging/renku-auto-update`, add regression coverage in `tests/test_renku_auto_update.sh`, and release `RenkuShell` |
 
 ## Live Hardware E2E Testing Recipe (Haiku / `shredder`)
 
@@ -35,3 +38,5 @@
    - Dark theme + non-English locale (`--dark --locale fr`) to catch contrast inversions and text truncation
    - Multi-document / active-tool / modal error states
    - Mid-animation + settled states for interactive transitions
+   - Interactive editing & clipboard check: arrow-key movement with zero line shift, selection + `Alt+C`/`Alt+V` verified via `be_clipboard`, preview block copy, and right-click context menus + outside-click dismissal
+   - Mandatory `/dont-make-me-think` 11-point rubric pass on captured screenshots before tagging `v0.1.0`
