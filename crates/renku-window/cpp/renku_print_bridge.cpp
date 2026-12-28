@@ -43,13 +43,23 @@ struct RenkuPrintJobHandle {
 namespace {
 
 bool
+is_print_server_ready()
+{
+	BMessenger psrv(kPrintServerSignature);
+	if (!psrv.IsValid())
+		return false;
+	BMessage query('pgcp');
+	BMessage reply;
+	return psrv.SendMessage(&query, &reply, 500000, 500000) == B_OK;
+}
+
+bool
 ensure_print_server_running()
 {
 	if (be_app == nullptr)
 		return false;
 
-	BMessenger psrv(kPrintServerSignature);
-	if (psrv.IsValid())
+	if (is_print_server_ready())
 		return true;
 
 	if (be_roster != nullptr) {
@@ -60,8 +70,7 @@ ensure_print_server_running()
 
 	for (int attempt = 0; attempt < 30; ++attempt) {
 		usleep(50000);
-		BMessenger retry(kPrintServerSignature);
-		if (retry.IsValid())
+		if (is_print_server_ready())
 			return true;
 	}
 	return false;
@@ -122,10 +131,8 @@ public:
 		SetHighColor(255, 255, 255, 255);
 		FillRect(Bounds());
 		if (fSource != nullptr && fSource->IsValid()) {
-			SetDrawingMode(B_OP_ALPHA);
-			SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
-			DrawBitmap(fSource, fSource->Bounds(), fDestRect,
-				B_FILTER_BITMAP_BILINEAR);
+			SetDrawingMode(B_OP_COPY);
+			DrawBitmap(fSource, fSource->Bounds(), fDestRect);
 		}
 	}
 
@@ -297,15 +304,20 @@ renku_print_job_spool_rgba(RenkuPrintJobHandle* handle,
 	if (dstStride < static_cast<int32>(width * 4U))
 		return -6;
 
-	// Convert RGBA8888 to Haiku little-endian B_RGBA32 (BGRA byte order).
+	// Convert RGBA8888 (pre-composited onto white paper) to Haiku little-endian B_RGBA32 (BGRA).
 	for (uint32_t y = 0; y < height; ++y) {
 		const uint8_t* srcRow = rgba + static_cast<size_t>(y) * width * 4U;
 		uint8_t* dstRow = dstBase + static_cast<size_t>(y) * static_cast<size_t>(dstStride);
 		for (uint32_t x = 0; x < width; ++x) {
-			dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
-			dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
-			dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
-			dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+			uint32_t a = srcRow[x * 4 + 3];
+			uint32_t inv = 255U - a;
+			uint8_t r = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[x * 4 + 0]) * a + 255U * inv + 127U) / 255U);
+			uint8_t g = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[x * 4 + 1]) * a + 255U * inv + 127U) / 255U);
+			uint8_t b = static_cast<uint8_t>((static_cast<uint32_t>(srcRow[x * 4 + 2]) * a + 255U * inv + 127U) / 255U);
+			dstRow[x * 4 + 0] = b;
+			dstRow[x * 4 + 1] = g;
+			dstRow[x * 4 + 2] = r;
+			dstRow[x * 4 + 3] = 255U;
 		}
 	}
 
