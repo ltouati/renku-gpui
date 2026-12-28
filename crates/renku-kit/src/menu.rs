@@ -5,14 +5,31 @@
 //! `HaikuControlLook::DrawMenuFieldBackground`, `DrawMenuBackground`, and
 //! `DrawMenuItemBackground`.
 
+use crate::aa::{AaCanvas, aa_cache_key, cached_aa_image};
 use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
 use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, lerp_color, tint_color};
 use gpui::{
     Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
-    div, px, rgb,
+    div, img, px, rgb,
 };
+
+/// Pure-Rust 4×4 supersampled antialiased menu checkmark (zero font-glyph dependency,
+/// preventing missing-glyph tofu boxes on Haiku Noto Sans).
+fn renku_menu_checkmark(color: u32) -> Div {
+    let key = aa_cache_key(0x4d4e_5543, &color);
+    let sprite = cached_aa_image(key, || {
+        let mut c = AaCanvas::new(14, 14, 0x000000, 0);
+        c.stroke_line(2.6, 7.2, 5.6, 10.4, 2.0, color);
+        c.stroke_line(5.6, 10.4, 11.4, 3.6, 2.0, color);
+        c
+    });
+    div()
+        .w(px(14.0))
+        .h(px(14.0))
+        .child(img(sprite).w(px(14.0)).h(px(14.0)))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuItem {
@@ -465,10 +482,11 @@ where
                             .child(
                                 div()
                                     .w(px(14.0))
-                                    .pb(px(1.0))
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(mark_fg))
-                                    .child(if show_mark { "✓" } else { "" }),
+                                    .h(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .children(show_mark.then(|| renku_menu_checkmark(mark_fg))),
                             )
                             .child(
                                 div()
