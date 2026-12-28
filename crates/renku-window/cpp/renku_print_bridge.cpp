@@ -428,12 +428,12 @@ renku_print_job_spool_rgba(RenkuPrintJobHandle* handle,
 
 	uint8_t* dstBase = static_cast<uint8_t*>(srcBitmap.Bits());
 	int32 dstStride = srcBitmap.BytesPerRow();
-	if (dstStride < static_cast<int32>(width * 4U)
-		|| srcBitmap.BitsLength()
-			< static_cast<int32>(static_cast<size_t>(height)
-				* static_cast<size_t>(dstStride))) {
+	if (dstStride < static_cast<int32>(width * 4U))
 		return -6;
-	}
+	size_t minBits = static_cast<size_t>(height)
+		* static_cast<size_t>(dstStride);
+	if (static_cast<size_t>(srcBitmap.BitsLength()) < minBits)
+		return -6;
 
 	// Convert RGBA8888 (pre-composited onto white) to little-endian B_RGBA32.
 	for (uint32_t y = 0; y < height; ++y) {
