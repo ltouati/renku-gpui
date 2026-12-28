@@ -8,7 +8,7 @@
 use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
-use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, tint_color};
+use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, lerp_color, tint_color};
 use gpui::{
     Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
     div, px, rgb,
@@ -16,7 +16,12 @@ use gpui::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuItem {
-    Action { label: String, enabled: bool },
+    Action {
+        label: String,
+        enabled: bool,
+        shortcut: Option<String>,
+        checked: bool,
+    },
     Separator,
 }
 
@@ -25,6 +30,8 @@ impl MenuItem {
         Self::Action {
             label: label.into(),
             enabled: true,
+            shortcut: None,
+            checked: false,
         }
     }
 
@@ -32,8 +39,68 @@ impl MenuItem {
         Self::Action {
             label: label.into(),
             enabled: false,
+            shortcut: None,
+            checked: false,
         }
     }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        if let Self::Action {
+            enabled: ref mut e, ..
+        } = self
+        {
+            *e = enabled;
+        }
+        self
+    }
+
+    pub fn with_shortcut(mut self, shortcut: impl Into<String>) -> Self {
+        if let Self::Action {
+            shortcut: ref mut s,
+            ..
+        } = self
+        {
+            let val = shortcut.into();
+            *s = (!val.is_empty()).then_some(val);
+        }
+        self
+    }
+
+    pub fn with_checked(mut self, checked: bool) -> Self {
+        if let Self::Action {
+            checked: ref mut c, ..
+        } = self
+        {
+            *c = checked;
+        }
+        self
+    }
+}
+
+/// Computes a comfortable dropdown width in pixels that fits the longest label
+/// and optional keyboard shortcut without clipping in any locale.
+pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px: f32) -> f32 {
+    let m = theme.metrics();
+    let char_w = (m.plain_font * 0.62).max(6.5);
+    let mut best = min_width_px.max(160.0);
+    for item in items {
+        if let MenuItem::Action {
+            label, shortcut, ..
+        } = item
+        {
+            let label_px = label.chars().count() as f32 * char_w;
+            let sc_px = shortcut
+                .as_ref()
+                .map(|s| s.chars().count() as f32 * (char_w * 0.9) + 24.0)
+                .unwrap_or(0.0);
+            // 16px checkmark + 6px gap + 16px horizontal padding + 16px breathing room
+            let row_px = (54.0 + label_px + sc_px).ceil();
+            if row_px > best {
+                best = row_px;
+            }
+        }
+    }
+    best.min(440.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,14 +391,18 @@ where
     let menu_border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
     let bevel_hi = tint_color(menu_bg, 0.60);
     let sep_col = tint_color(menu_bg, 1.20);
+    let disabled_fg = lerp_color(theme.panel_text, menu_bg, 0.55);
+    let shortcut_fg = lerp_color(theme.panel_text, menu_bg, 0.42);
     let item_h = (m.plain_font + 10.0).ceil();
+    let final_w = menu_dropdown_width(theme, items, width_px);
 
     let mut list = div()
-        .w(px(width_px))
+        .w(px(final_w))
         .bg(rgb(menu_bg))
         .border_1()
         .border_color(rgb(menu_border))
-        .rounded(px(2.0))
+        .rounded(px(3.0))
+        .shadow_md()
         .child(
             div()
                 .w_full()
@@ -347,19 +418,39 @@ where
                         .py(px(3.0))
                         .px(px(6.0))
                         .child(div().w_full().h(px(1.0)).bg(rgb(sep_col))),
-                    MenuItem::Action { label, enabled } => {
+                    MenuItem::Action {
+                        label,
+                        enabled,
+                        shortcut,
+                        checked,
+                    } => {
                         let is_selected = selected == Some(idx);
+                        let show_mark = *checked || is_selected;
                         let bg = if is_selected {
                             theme.list_selected_bg
                         } else {
                             menu_bg
                         };
                         let fg = if !enabled {
-                            tint_color(theme.panel_text, 0.45)
+                            disabled_fg
                         } else if is_selected {
                             theme.list_selected_text
                         } else {
                             theme.panel_text
+                        };
+                        let mark_fg = if !enabled {
+                            disabled_fg
+                        } else if is_selected {
+                            theme.list_selected_text
+                        } else {
+                            theme.control_mark
+                        };
+                        let sc_fg = if !enabled {
+                            disabled_fg
+                        } else if is_selected {
+                            theme.list_selected_text
+                        } else {
+                            shortcut_fg
                         };
                         let cb = on_select.clone();
                         let row = div()
@@ -374,26 +465,42 @@ where
                             .child(
                                 div()
                                     .w(px(14.0))
-                                    .pb(px(2.0))
+                                    .pb(px(1.0))
                                     .text_size(px(m.sub_font))
-                                    .text_color(rgb(theme.control_mark))
-                                    .child(if is_selected { "*" } else { "" }),
+                                    .text_color(rgb(mark_fg))
+                                    .child(if show_mark { "✓" } else { "" }),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .pb(px(2.0))
+                                    .pb(px(1.0))
                                     .text_size(px(m.plain_font))
                                     .text_color(rgb(fg))
                                     .whitespace_nowrap()
                                     .child(label.clone()),
-                            );
+                            )
+                            .children(shortcut.as_ref().map(|sc| {
+                                div()
+                                    .ml(px(16.0))
+                                    .pb(px(1.0))
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(sc_fg))
+                                    .whitespace_nowrap()
+                                    .child(sc.clone())
+                            }));
                         if *enabled {
-                            row.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                cb(idx, ev, window, cx);
-                            })
+                            let sel_bg = theme.list_selected_bg;
+                            let sel_fg = theme.list_selected_text;
+                            row.cursor_pointer()
+                                .hover(move |s| s.bg(rgb(sel_bg)).text_color(rgb(sel_fg)))
+                                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                    cx.stop_propagation();
+                                    cb(idx, ev, window, cx);
+                                })
                         } else {
-                            row
+                            row.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                         }
                     }
                 })),
@@ -441,8 +548,9 @@ where
     } else {
         0.0
     };
-    let menu = renku_popup_menu_items(theme, items, selected, width_px, on_select);
-    div().w(px(width_px)).child(menu.with_appear_transition(
+    let final_w = menu_dropdown_width(theme, items, width_px);
+    let menu = renku_popup_menu_items(theme, items, selected, final_w, on_select);
+    div().w(px(final_w)).child(menu.with_appear_transition(
         id,
         Transition::move_edge(Edge::Top, 6.0).combined(Transition::opacity()),
         Motion::ease_out(ms(120)),
@@ -515,5 +623,35 @@ mod tests {
             );
         }
         let _ = renku_menu_field(&t, None, &mf, 160.0, |_, _, _| {}, |_, _, _, _| {});
+    }
+
+    #[test]
+    fn menu_item_builders_and_dropdown_width_scale_for_shortcuts() {
+        let item = MenuItem::action("Export as PNG…")
+            .with_shortcut("Shift+Alt+E")
+            .with_checked(true)
+            .with_enabled(false);
+        assert_eq!(
+            item,
+            MenuItem::Action {
+                label: "Export as PNG…".into(),
+                enabled: false,
+                shortcut: Some("Shift+Alt+E".into()),
+                checked: true,
+            }
+        );
+
+        let light = HaikuTheme::light();
+        let dark = HaikuTheme::dark();
+        let items = vec![
+            MenuItem::action("Open…").with_shortcut("Alt+O"),
+            MenuItem::action("Export as WebP Image…").with_shortcut("Shift+Alt+W"),
+            MenuItem::Separator,
+            MenuItem::disabled("Delete Page").with_checked(false),
+        ];
+        let w = menu_dropdown_width(&light, &items, 180.0);
+        assert!(w > 180.0 && w <= 440.0);
+        let _ = renku_popup_menu_items(&light, &items, None, 180.0, |_, _, _, _| {});
+        let _ = renku_popup_menu_items(&dark, &items, None, 180.0, |_, _, _, _| {});
     }
 }

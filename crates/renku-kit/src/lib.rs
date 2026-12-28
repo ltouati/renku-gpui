@@ -85,10 +85,14 @@ pub use layout::{
 };
 pub use list_view::{ListItem, ListSelectionMode, ListViewState, StringItem, renku_list_view};
 pub use menu::{
-    MenuFieldState, MenuItem, renku_menu_field, renku_menu_field_with_state, renku_popup_menu,
-    renku_popup_menu_animated, renku_popup_menu_items, renku_popup_menu_items_animated,
+    MenuFieldState, MenuItem, menu_dropdown_width, renku_menu_field, renku_menu_field_with_state,
+    renku_popup_menu, renku_popup_menu_animated, renku_popup_menu_items,
+    renku_popup_menu_items_animated,
 };
-pub use menu_bar::{MenuBarState, TopMenu, renku_menu_bar};
+pub use menu_bar::{
+    MenuBarState, TopMenu, renku_menu_bar, renku_menu_bar_backdrop, renku_menu_bar_height,
+    renku_menu_bar_interactive,
+};
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
 pub use os_util::{
     atomic_write_private, create_private_dir_all, create_private_new_file,
