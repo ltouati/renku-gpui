@@ -1026,6 +1026,16 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 			left = std::max(0.0f, sf.left + (sw - static_cast<float>(width)) * 0.5f);
 			top = std::max(0.0f, sf.top + sh * 0.21f);
 		}
+	} else if (screen.IsValid()) {
+		BRect sf = screen.Frame();
+		float sw = sf.Width() + 1.0f;
+		float sh = sf.Height() + 1.0f;
+		float max_left = std::max(sf.left + 8.0f, sf.right - static_cast<float>(width) - 8.0f);
+		float max_top = std::max(sf.top + 28.0f, sf.bottom - static_cast<float>(height) - 52.0f);
+		if (left > max_left)
+			left = std::max(sf.left + 8.0f, sf.left + (sw - static_cast<float>(width)) * 0.5f);
+		if (top > max_top)
+			top = std::max(sf.top + 28.0f, sf.top + (sh - static_cast<float>(height) - 44.0f) * 0.5f);
 	}
 
 	BRect frame(left, top, left + static_cast<float>(width) - 1.0f,
