@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 typedef struct RenkuWindowHandle RenkuWindowHandle;
+typedef struct RenkuPrintJobHandle RenkuPrintJobHandle;
 
 enum RenkuWindowFlags {
 	RENKU_WINDOW_FLAG_TITLED         = 0,
@@ -88,6 +89,15 @@ typedef struct RenkuDesktopLayoutRaw {
 	uint32_t deskbar_expanded;
 } RenkuDesktopLayoutRaw;
 
+typedef struct RenkuPrintConfigOut {
+	int32_t  first_page;
+	int32_t  last_page;
+	float    printable_width_pt;
+	float    printable_height_pt;
+	uint32_t x_dpi;
+	uint32_t y_dpi;
+} RenkuPrintConfigOut;
+
 #ifdef __cplusplus
 static_assert(sizeof(RenkuEvent) == 40, "RenkuEvent ABI size mismatch");
 static_assert(alignof(RenkuEvent) == 4, "RenkuEvent ABI align mismatch");
@@ -103,6 +113,10 @@ static_assert(sizeof(RenkuDesktopLayoutRaw) == 32, "RenkuDesktopLayoutRaw ABI si
 static_assert(alignof(RenkuDesktopLayoutRaw) == 4, "RenkuDesktopLayoutRaw ABI align mismatch");
 static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_location) == 8, "RenkuDesktopLayoutRaw::deskbar_location offset mismatch");
 static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_expanded) == 28, "RenkuDesktopLayoutRaw::deskbar_expanded offset mismatch");
+static_assert(sizeof(RenkuPrintConfigOut) == 24, "RenkuPrintConfigOut ABI size mismatch");
+static_assert(alignof(RenkuPrintConfigOut) == 4, "RenkuPrintConfigOut ABI align mismatch");
+static_assert(offsetof(RenkuPrintConfigOut, printable_width_pt) == 8, "RenkuPrintConfigOut::printable_width_pt offset mismatch");
+static_assert(offsetof(RenkuPrintConfigOut, x_dpi) == 16, "RenkuPrintConfigOut::x_dpi offset mismatch");
 #endif
 
 int32_t renku_app_init(const char* signature);
@@ -143,6 +157,28 @@ int32_t renku_window_query_mouse_screen(RenkuWindowHandle* handle,
 int32_t renku_window_query_system_font(int32_t kind,
 	char* out_family, uint32_t family_cap,
 	char* out_style, uint32_t style_cap);
+
+int32_t renku_print_config_page(const char* job_name,
+	const uint8_t* settings_in, uint32_t settings_in_len,
+	uint8_t* settings_out, uint32_t settings_out_cap,
+	uint32_t* settings_out_len);
+
+int32_t renku_print_job_configure(const char* job_name,
+	const uint8_t* settings_in, uint32_t settings_in_len,
+	uint8_t* settings_out, uint32_t settings_out_cap,
+	uint32_t* settings_out_len,
+	RenkuPrintConfigOut* out_config,
+	RenkuPrintJobHandle** out_handle);
+
+int32_t renku_print_job_begin(RenkuPrintJobHandle* handle);
+
+int32_t renku_print_job_spool_rgba(RenkuPrintJobHandle* handle,
+	const uint8_t* rgba, uint32_t width, uint32_t height,
+	float dest_left, float dest_top, float dest_right, float dest_bottom);
+
+int32_t renku_print_job_commit(RenkuPrintJobHandle* handle);
+
+void    renku_print_job_destroy(RenkuPrintJobHandle* handle);
 
 #ifdef __cplusplus
 }

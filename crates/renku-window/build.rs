@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.h");
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/renku_kit_bridge.cpp");
+    println!("cargo:rerun-if-changed=cpp/renku_print_bridge.cpp");
     println!("cargo:rerun-if-env-changed=RENKU_CROSS_TOOLS");
     println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
@@ -72,6 +73,7 @@ fn main() {
         .compiler(&gxx)
         .file("cpp/renku_window_shim.cpp")
         .file("cpp/renku_kit_bridge.cpp")
+        .file("cpp/renku_print_bridge.cpp")
         .include("cpp")
         .include(&headers)
         .include(format!("{headers}/os"))

@@ -10,6 +10,12 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::path::Path;
 
+pub mod print;
+pub use print::{
+    compute_print_target_px, print_page_setup, PrintJob, PrintPageInfo, MAX_PRINT_JOB_NAME_CHARS,
+    MAX_PRINT_PAGE_DIM, MAX_PRINT_SETTINGS_BYTES,
+};
+
 /// Maximum supported native HVIF icon rasterization size (`512×512` = 1 MiB BGRA).
 pub const MAX_ICON_SIZE: u32 = 512;
 
