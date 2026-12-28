@@ -4,7 +4,7 @@
 
 | Symptom | Root Cause | Fix |
 | --- | --- | --- |
-| Rebuilt app behaves identically after `scp` to `/boot/system/packages/` | Overwrote the same `.hpkg` filename via `cp`; Haiku `package_daemon` skips remounting unchanged version filenames | Bump `VERSION` and install via `pkgman install -y /tmp/<pkg>.hpkg` (or remove old `.hpkg` first) |
+| Rebuilt app behaves identically after `scp` to `/boot/system/packages/` | Overwrote the same `.hpkg` filename via `cp`; Haiku `package_daemon` skips remounting unchanged version filenames | Bump a `~dev<N>` prerelease suffix (`VERSION=<next-ci-ver>~dev1`, `~dev2`, …) and install via `pkgman install -y /tmp/<pkg>.hpkg` — sorts below the final CI release so `renku-auto-update` still upgrades cleanly |
 | Packaging succeeds with stale code | `scripts/build-hpkg.sh` packages existing `target/x86_64-unknown-haiku/release/<bin>` without invoking Cargo | Always run `HAIKU_SYSROOT=... cargo build --locked -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku` first |
 | Window opens clipped off right/bottom of 1024×768 screen | Hardcoded `1120×740 * ui_scale` or `1920×1080` fallback bounds | Query `cx.primary_display()` (backed by `renku_window::query_desktop_layout()`) and clamp `win_w`/`win_h` to display bounds minus titlebar & Deskbar |
 | Tofu boxes (`▯`) in menu checkmarks or shortcut arrows | Haiku Noto Sans lacks `✓` (U+2713) and `←`/`→` (U+2190/2192) | Use `renku-kit` `AaCanvas` vector sprites for checkmarks/arrows and ASCII shortcut strings (`Left`, `Right`) |

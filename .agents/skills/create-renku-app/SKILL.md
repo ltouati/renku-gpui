@@ -92,11 +92,12 @@ Run every step in order before committing or releasing:
    ```bash
    HAIKU_SYSROOT=/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot \
      cargo build --locked -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
-   VERSION=0.1.X bash scripts/build-hpkg.sh
+   VERSION=0.1.<NEXT>~dev1 bash scripts/build-hpkg.sh
    ```
    *(Never run `build-hpkg.sh` without running `cargo build` first — it packages the prebuilt binary.)*
 3. **Install & Live E2E Test on Hardware:**
-   - Bump `VERSION` and install via `pkgman install -y /tmp/<pkg>.hpkg` (never `cp` over the same `.hpkg` filename or `package_daemon` won't remount the binary).
+   - **Always use a `~dev<N>` prerelease suffix** for local pre-push test builds (`VERSION=<next-ci-version>~dev1`, `~dev2`, …; never bump plain release numbers ahead of CI tags). Haiku sorts `0.1.12~dev1 < 0.1.12~dev2 < 0.1.12`, so `package_daemon` cleanly remounts each iteration AND `renku-auto-update` / `pkgman` still upgrades automatically to the official CI release once pushed.
+   - Install via `pkgman install -y /tmp/<pkg>.hpkg` (never `cp` over the same `.hpkg` filename or `package_daemon` won't remount the binary).
    - Run automated interaction + screenshot E2E tests across Light/Dark themes and non-English locales (`--dark --locale fr`), then visually inspect every screenshot before declaring done.
 4. **Commit, GitHub Repo, Full CI Release & Auto-Update:**
    - Commit with `subsystem: short imperative summary` (`<= 72` chars), `git commit -s`, and `Assisted-by: Antigravity`.
