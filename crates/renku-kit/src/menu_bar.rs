@@ -5,7 +5,9 @@
 //! and `DrawMenuItemBackground`.
 
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
-use crate::menu::{MenuItem, menu_dropdown_width, renku_popup_menu_items_animated};
+use crate::menu::{
+    MenuItem, menu_dropdown_width, renku_popup_menu_items_animated_with_submenus,
+};
 use crate::theme::{HaikuTheme, tint_color};
 use gpui::{
     Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
@@ -136,6 +138,37 @@ where
     FH: Fn(usize, &mut Window, &mut gpui::App) + Clone + 'static,
     FS: Fn(usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
+    renku_menu_bar_with_submenus(
+        theme,
+        state,
+        None,
+        on_toggle_menu,
+        on_hover_menu,
+        |_, _, _| {},
+        on_select_item,
+        |_, _, _, _, _, _| {},
+    )
+}
+
+/// Interactive Haiku `BMenuBar` with cascading [`MenuItem::Submenu`] support.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_menu_bar_with_submenus<FT, FH, FHS, FS, FSS>(
+    theme: &HaikuTheme,
+    state: &MenuBarState,
+    open_submenu: Option<usize>,
+    on_toggle_menu: FT,
+    on_hover_menu: FH,
+    on_hover_submenu: FHS,
+    on_select_item: FS,
+    on_select_subitem: FSS,
+) -> Div
+where
+    FT: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+    FH: Fn(usize, &mut Window, &mut gpui::App) + Clone + 'static,
+    FHS: Fn(Option<usize>, &mut Window, &mut gpui::App) + Clone + 'static,
+    FS: Fn(usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+    FSS: Fn(usize, usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
     let m = theme.metrics();
     let base = theme.panel_bg;
     let bevel_top = tint_color(base, 0.50);
@@ -199,6 +232,8 @@ where
         let mut slot = div().h_full().relative().child(item_el);
         if is_open {
             let popup_w = menu_dropdown_width(theme, &menu.items, 180.0);
+            let sub_hover_cb = on_hover_submenu.clone();
+            let sub_select_cb = on_select_subitem.clone();
             slot = slot.child(
                 deferred(
                     div()
@@ -206,14 +241,22 @@ where
                         .top(px(bar_h))
                         .left(px(0.0))
                         .occlude()
-                        .child(renku_popup_menu_items_animated(
+                        .child(renku_popup_menu_items_animated_with_submenus(
                             ElementId::Name(format!("menubar-popup-{menu_idx}").into()),
+                            "menubar-popup",
                             theme,
                             &menu.items,
                             None,
+                            open_submenu,
                             popup_w,
                             move |item_idx, ev, window, cx| {
                                 select_cb(menu_idx, item_idx, ev, window, cx);
+                            },
+                            move |sub_idx, window, cx| {
+                                sub_hover_cb(sub_idx, window, cx);
+                            },
+                            move |item_idx, sub_idx, ev, window, cx| {
+                                sub_select_cb(menu_idx, item_idx, sub_idx, ev, window, cx);
                             },
                         )),
                 )
@@ -293,6 +336,17 @@ mod tests {
             |_, _, _, _| {},
             |_, _, _| {},
             |_, _, _, _, _| {},
+        );
+        bar.toggle(0);
+        let _ = renku_menu_bar_with_submenus(
+            &t,
+            &bar,
+            Some(0),
+            |_, _, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _, _, _| {},
+            |_, _, _, _, _, _| {},
         );
     }
 }

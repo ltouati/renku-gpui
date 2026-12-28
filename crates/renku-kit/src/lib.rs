@@ -91,7 +91,7 @@ pub use menu::{
 };
 pub use menu_bar::{
     MenuBarState, TopMenu, renku_menu_bar, renku_menu_bar_backdrop, renku_menu_bar_height,
-    renku_menu_bar_interactive,
+    renku_menu_bar_interactive, renku_menu_bar_with_submenus,
 };
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
 pub use os_util::{

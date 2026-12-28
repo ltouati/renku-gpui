@@ -11,9 +11,10 @@ use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
 use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, lerp_color, tint_color};
 use gpui::{
-    Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window,
-    div, img, px, rgb,
+    Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
 };
+use std::rc::Rc;
 
 /// Pure-Rust 4×4 supersampled antialiased menu checkmark (zero font-glyph dependency,
 /// preventing missing-glyph tofu boxes on Haiku Noto Sans).
@@ -39,6 +40,11 @@ pub enum MenuItem {
         shortcut: Option<String>,
         checked: bool,
     },
+    Submenu {
+        label: String,
+        enabled: bool,
+        items: Vec<MenuItem>,
+    },
     Separator,
 }
 
@@ -52,6 +58,14 @@ impl MenuItem {
         }
     }
 
+    pub fn submenu(label: impl Into<String>, items: Vec<MenuItem>) -> Self {
+        Self::Submenu {
+            label: label.into(),
+            enabled: true,
+            items,
+        }
+    }
+
     pub fn disabled(label: impl Into<String>) -> Self {
         Self::Action {
             label: label.into(),
@@ -62,11 +76,11 @@ impl MenuItem {
     }
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
-        if let Self::Action {
-            enabled: ref mut e, ..
-        } = self
-        {
-            *e = enabled;
+        match &mut self {
+            Self::Action { enabled: e, .. } | Self::Submenu { enabled: e, .. } => {
+                *e = enabled;
+            }
+            Self::Separator => {}
         }
         self
     }
@@ -101,20 +115,30 @@ pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px:
     let char_w = (m.plain_font * 0.62).max(6.5);
     let mut best = min_width_px.max(160.0);
     for item in items {
-        if let MenuItem::Action {
-            label, shortcut, ..
-        } = item
-        {
-            let label_px = label.chars().count() as f32 * char_w;
-            let sc_px = shortcut
-                .as_ref()
-                .map(|s| s.chars().count() as f32 * (char_w * 0.9) + 24.0)
-                .unwrap_or(0.0);
-            // 16px checkmark + 6px gap + 16px horizontal padding + 16px breathing room
-            let row_px = (54.0 + label_px + sc_px).ceil();
-            if row_px > best {
-                best = row_px;
+        match item {
+            MenuItem::Action {
+                label, shortcut, ..
+            } => {
+                let label_px = label.chars().count() as f32 * char_w;
+                let sc_px = shortcut
+                    .as_ref()
+                    .map(|s| s.chars().count() as f32 * (char_w * 0.9) + 24.0)
+                    .unwrap_or(0.0);
+                // 16px checkmark + 6px gap + 16px horizontal padding + 16px breathing room
+                let row_px = (54.0 + label_px + sc_px).ceil();
+                if row_px > best {
+                    best = row_px;
+                }
             }
+            MenuItem::Submenu { label, .. } => {
+                let label_px = label.chars().count() as f32 * char_w;
+                // 16px checkmark + 6px gap + 16px horizontal padding + 24px chevron room
+                let row_px = (62.0 + label_px).ceil();
+                if row_px > best {
+                    best = row_px;
+                }
+            }
+            MenuItem::Separator => {}
         }
     }
     best.min(440.0)
@@ -403,6 +427,71 @@ pub fn renku_popup_menu_items<FS>(
 where
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
+    renku_popup_menu_items_with_submenus(
+        "popup-root",
+        theme,
+        items,
+        selected,
+        None,
+        width_px,
+        on_select,
+        |_, _, _| {},
+        |_, _, _, _, _| {},
+    )
+}
+
+type SelectItemCb = Rc<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App)>;
+type HoverSubmenuCb = Rc<dyn Fn(Option<usize>, &mut Window, &mut gpui::App)>;
+type SelectSubitemCb = Rc<dyn Fn(usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App)>;
+
+/// Slice-backed `BPopUpMenu` renderer with cascading submenu support.
+///
+/// Hovering (or clicking) a [`MenuItem::Submenu`] row invokes
+/// `on_hover_submenu(Some(item_idx), ...)` and renders its child menu beside
+/// the parent row; hovering any non-submenu row invokes
+/// `on_hover_submenu(None, ...)` to close any open child submenu.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_popup_menu_items_with_submenus<FS, FH, FSS>(
+    id_prefix: &'static str,
+    theme: &HaikuTheme,
+    items: &[MenuItem],
+    selected: Option<usize>,
+    open_submenu: Option<usize>,
+    width_px: f32,
+    on_select: FS,
+    on_hover_submenu: FH,
+    on_select_subitem: FSS,
+) -> Div
+where
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    FH: Fn(Option<usize>, &mut Window, &mut gpui::App) + 'static,
+    FSS: Fn(usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    render_popup_menu_impl(
+        id_prefix,
+        theme,
+        items,
+        selected,
+        open_submenu,
+        width_px,
+        Rc::new(on_select),
+        Some(Rc::new(on_hover_submenu)),
+        Some(Rc::new(on_select_subitem)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_popup_menu_impl(
+    id_prefix: &'static str,
+    theme: &HaikuTheme,
+    items: &[MenuItem],
+    selected: Option<usize>,
+    open_submenu: Option<usize>,
+    width_px: f32,
+    on_select: SelectItemCb,
+    on_hover_submenu: Option<HoverSubmenuCb>,
+    on_select_subitem: Option<SelectSubitemCb>,
+) -> Div {
     let m = theme.metrics();
     let menu_bg = tint_color(theme.panel_bg, 0.92);
     let menu_border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
@@ -469,8 +558,10 @@ where
                         } else {
                             shortcut_fg
                         };
-                        let cb = on_select.clone();
+                        let cb = Rc::clone(&on_select);
+                        let hover_clear = on_hover_submenu.clone();
                         let row = div()
+                            .id(ElementId::Name(format!("{id_prefix}-item-{idx}").into()))
                             .w_full()
                             .h(px(item_h))
                             .px(px(8.0))
@@ -479,6 +570,13 @@ where
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
+                            .on_hover(move |hovered, window, cx| {
+                                if *hovered
+                                    && let Some(ref f) = hover_clear
+                                {
+                                    f(None, window, cx);
+                                }
+                            })
                             .child(
                                 div()
                                     .w(px(14.0))
@@ -506,7 +604,7 @@ where
                                     .whitespace_nowrap()
                                     .child(sc.clone())
                             }));
-                        if *enabled {
+                        let row = if *enabled {
                             let sel_bg = theme.list_selected_bg;
                             let sel_fg = theme.list_selected_text;
                             row.cursor_pointer()
@@ -519,7 +617,122 @@ where
                             row.on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
+                        };
+                        div().w_full().child(row)
+                    }
+                    MenuItem::Submenu {
+                        label,
+                        enabled,
+                        items: sub_items,
+                    } => {
+                        let is_sub_open = *enabled && open_submenu == Some(idx);
+                        let bg = if is_sub_open {
+                            theme.list_selected_bg
+                        } else {
+                            menu_bg
+                        };
+                        let fg = if !enabled {
+                            disabled_fg
+                        } else if is_sub_open {
+                            theme.list_selected_text
+                        } else {
+                            theme.panel_text
+                        };
+                        let arrow_fg = if !enabled {
+                            disabled_fg
+                        } else if is_sub_open {
+                            theme.list_selected_text
+                        } else {
+                            shortcut_fg
+                        };
+                        let hover_open = on_hover_submenu.clone();
+                        let click_open = on_hover_submenu.clone();
+                        let sel_bg = theme.list_selected_bg;
+                        let sel_fg = theme.list_selected_text;
+
+                        let row_inner = div()
+                            .id(ElementId::Name(format!("{id_prefix}-sub-{idx}").into()))
+                            .w_full()
+                            .h(px(item_h))
+                            .px(px(8.0))
+                            .bg(rgb(bg))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(14.0)).h(px(14.0)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .pb(px(1.0))
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(fg))
+                                    .whitespace_nowrap()
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .ml(px(12.0))
+                                    .w(px(10.0))
+                                    .h(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(renku_arrow(ArrowDirection::Right, arrow_fg)),
+                            );
+
+                        let row_interactive = if *enabled {
+                            row_inner
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(sel_bg)).text_color(rgb(sel_fg)))
+                                .on_hover(move |hovered, window, cx| {
+                                    if *hovered
+                                        && let Some(ref f) = hover_open
+                                    {
+                                        f(Some(idx), window, cx);
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ref f) = click_open {
+                                        f(Some(idx), window, cx);
+                                    }
+                                })
+                        } else {
+                            row_inner.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                        };
+
+                        let mut wrapper = div().w_full().relative().child(row_interactive);
+                        if is_sub_open {
+                            let sub_cb = on_select_subitem.clone();
+                            let sub_w = menu_dropdown_width(theme, sub_items, 200.0);
+                            let leaf_cb: SelectItemCb = Rc::new(move |sub_idx, ev, window, cx| {
+                                if let Some(ref f) = sub_cb {
+                                    f(idx, sub_idx, ev, window, cx);
+                                }
+                            });
+                            wrapper = wrapper.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.0))
+                                    .left(px(final_w - 2.0))
+                                    .occlude()
+                                    .child(render_popup_menu_impl(
+                                        "popup-sub",
+                                        theme,
+                                        sub_items,
+                                        None,
+                                        None,
+                                        sub_w,
+                                        leaf_cb,
+                                        None,
+                                        None,
+                                    )),
+                            );
                         }
+                        wrapper
                     }
                 })),
         );
@@ -561,13 +774,56 @@ pub fn renku_popup_menu_items_animated<FS>(
 where
     FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
+    renku_popup_menu_items_animated_with_submenus(
+        id,
+        "popup-anim",
+        theme,
+        items,
+        selected,
+        None,
+        width_px,
+        on_select,
+        |_, _, _| {},
+        |_, _, _, _, _| {},
+    )
+}
+
+/// Animated dropdown variant of [`renku_popup_menu_items_with_submenus`].
+#[allow(clippy::too_many_arguments)]
+pub fn renku_popup_menu_items_animated_with_submenus<FS, FH, FSS>(
+    id: impl Into<ElementId>,
+    id_prefix: &'static str,
+    theme: &HaikuTheme,
+    items: &[MenuItem],
+    selected: Option<usize>,
+    open_submenu: Option<usize>,
+    width_px: f32,
+    on_select: FS,
+    on_hover_submenu: FH,
+    on_select_subitem: FSS,
+) -> Div
+where
+    FS: Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+    FH: Fn(Option<usize>, &mut Window, &mut gpui::App) + Clone + 'static,
+    FSS: Fn(usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
     let width_px = if width_px.is_finite() {
         width_px.clamp(0.0, 100_000.0)
     } else {
         0.0
     };
     let final_w = menu_dropdown_width(theme, items, width_px);
-    let menu = renku_popup_menu_items(theme, items, selected, final_w, on_select);
+    let menu = renku_popup_menu_items_with_submenus(
+        id_prefix,
+        theme,
+        items,
+        selected,
+        open_submenu,
+        final_w,
+        on_select,
+        on_hover_submenu,
+        on_select_subitem,
+    );
     div().w(px(final_w)).child(menu.with_appear_transition(
         id,
         Transition::move_edge(Edge::Top, 6.0).combined(Transition::opacity()),
@@ -671,5 +927,32 @@ mod tests {
         assert!(w > 180.0 && w <= 440.0);
         let _ = renku_popup_menu_items(&light, &items, None, 180.0, |_, _, _, _| {});
         let _ = renku_popup_menu_items(&dark, &items, None, 180.0, |_, _, _, _| {});
+
+        let sub = MenuItem::submenu(
+            "Open Recent",
+            vec![
+                MenuItem::action("report.pdf"),
+                MenuItem::Separator,
+                MenuItem::action("Clear Recent"),
+            ],
+        );
+        assert!(matches!(sub, MenuItem::Submenu { enabled: true, .. }));
+        let disabled_sub = sub.clone().with_enabled(false);
+        assert!(matches!(
+            disabled_sub,
+            MenuItem::Submenu { enabled: false, .. }
+        ));
+        let with_sub = vec![MenuItem::action("Open…"), sub];
+        let _ = renku_popup_menu_items_with_submenus(
+            "test-sub",
+            &light,
+            &with_sub,
+            None,
+            Some(1),
+            180.0,
+            |_, _, _, _| {},
+            |_, _, _| {},
+            |_, _, _, _, _| {},
+        );
     }
 }
