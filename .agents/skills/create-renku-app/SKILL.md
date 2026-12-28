@@ -71,9 +71,12 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
    - Mount the dismiss backdrop as `.absolute().inset_0().occlude()` stopping propagation on `Left`, `Right`, and `Middle` mouse buttons, guard non-finite pointer coordinates, and clear transient menu/selection/drag state on view or document switches.
    - Keep list cards and chrome human-readable: strip raw markup (`**`, `` ` ``, `#`) from card titles/snippets, display relative `folder / file` names instead of full `/boot/home/...` paths in status bars, handle singular/plural counts (`1 note` vs `2 notes`), and expose an unobtrusive formatting bar for markup editors so shortcuts don't have to be memorized.
 
-## 3. Icons, Resources (`.rdef`), MIME & 5-Locale Localization
+## 3. Icons, Resources (`.rdef`), BFS Attributes, MIME & 5-Locale Localization
 
-- **HVIF Vector Icon:** Generate a Haiku-style HVIF icon in `packaging/<App>.rdef`, embed via `rc` + `xres` + `resattr` + `settype` (or `scripts/embed-rdef.py` fallback), and verify with `scripts/embed-rdef.py --verify`.
+- **HVIF Vector Icon & BFS Extended Attributes (Required for Tracker & Deskbar):**
+  - Tracker and Deskbar read app icons from **BFS extended attributes** (`BEOS:ICON`, `BEOS:TYPE`, `BEOS:APP_SIG`, `BEOS:APP_FLAGS`, `BEOS:APP_VERSION`, `BEOS:FILE_TYPES`) inside the `.hpkg` archive — **not** from the ELF resource section alone (and `/boot/system/apps/*` is mounted read-only under `packagefs`, so Haiku cannot backfill attributes at runtime).
+  - When generating HVIF polygons, always use `PATH_FLAG_CLOSED = 1<<1 (0x02)` and `PATH_FLAG_NO_CURVES = 1<<3 (0x08)` → **`0x0A`** for closed no-curve polygons (never `0x03`, which leaves `PATH_FLAG_NO_CURVES` unset and causes Haiku's `FlatIconImporter` to read 6 coords/point and fail!). Render and visually inspect the icon with Haiku's host `hvif2png` before shipping.
+  - Embed resources AND write BFS extended attributes onto the staged binary via `scripts/embed-rdef.py --require-bfs-attrs` (which validates HVIF structure via `validate_hvif` and writes BFS attributes via `libroot_build.so`'s `fs_write_attr`, working identically in local cross-builds and GitHub Actions CI containers), verify with `scripts/embed-rdef.py --verify`, and assert in `scripts/build-hpkg.sh` that `"$PACKAGE_TOOL" list -a "$HPKG_PATH"` contains `<BEOS:ICON`, `<BEOS:APP_SIG`, and `<BEOS:TYPE`.
 - **`app_flags` Choice:**
   - Document viewers/editors opened by Tracker double-click via `argv`: `B_MULTIPLE_LAUNCH | B_ARGV_ONLY`.
   - Single-instance utility/shell apps needing `BMessenger`/`hey` IPC: `B_SINGLE_LAUNCH` (without `B_ARGV_ONLY`).
