@@ -41,10 +41,11 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
 ## 2. Native Haiku UI Craft (`renku-kit`)
 
 1. **Prefer a Menu Bar over button clutter:**
-   - Use `renku_kit::{MenuBarState, TopMenu, MenuItem, renku_menu_bar_interactive, renku_menu_bar_backdrop}` for document/tool apps (compact Haiku 4-menu style: `File | Edit | View | Tools`).
+   - Use `renku_kit::{MenuBarState, TopMenu, MenuItem, renku_menu_bar_interactive, renku_menu_bar_with_submenus, renku_menu_bar_backdrop}` for document/tool apps (compact Haiku 4-menu style: `File | Edit | View | Tools`), using `MenuItem::Submenu` for cascading submenus (e.g., `File → Open Recent ▸` backed by a 10-item MRU persisted via `renku_kit::os_util`), CJK-safe width sizing, and all-button backdrop dismissal.
    - Pair every menu entry with a single command enum (`enum AppCmd`) so menu actions and keyboard shortcuts share one dispatch path (zero fragile index matching).
-   - Display Haiku `Alt+` shortcut hints (`Alt+O`, `Alt+W`, `Alt+Z`, `Alt+Q`) while accepting **both** `Alt` and `Ctrl`/`Cmd` in `on_key_down`.
+   - Display Haiku `Alt+` shortcut hints (`Alt+O`, `Alt+P`, `Alt+W`, `Alt+Z`, `Alt+Q`) while accepting **both** `Alt` and `Ctrl`/`Cmd` in `on_key_down`.
    - **Never rely on missing font glyphs (`✓`, `←`, `→`)** — Haiku's Noto Sans renders tofu (`▯`). Use `renku-kit`'s AA vector sprites (`AaCanvas`) for marks/arrows and ASCII labels (`Left`, `Right`) for navigation shortcuts.
+   - **Native Haiku Printing (`renku_window::print`):** For printable apps, wire `File → Page Setup…` and `File → Print…` (`Alt+P`) through `renku_window`'s `BPrintJob` bridge on `cx.background_executor()` with an `Arc<AtomicBool>` quit-cancellation flag and single-parse PDF spooling.
 2. **Modals, Scrollbars & Theme Contrast:**
    - Use `renku_kit::dialog::{DialogSpec, DialogAction, renku_dialog_modal_animated}` for custom modal dialogs (inputs, PIN prompts, confirmations).
    - Use `renku_kit::scrollbar::{ScrollBarState, renku_vertical_scrollbar}` for scrollable lists.
@@ -99,6 +100,7 @@ Run every step in order before committing or releasing:
    - **Always use a `~dev<N>` prerelease suffix** for local pre-push test builds (`VERSION=<next-ci-version>~dev1`, `~dev2`, …; never bump plain release numbers ahead of CI tags). Haiku sorts `0.1.12~dev1 < 0.1.12~dev2 < 0.1.12`, so `package_daemon` cleanly remounts each iteration AND `renku-auto-update` / `pkgman` still upgrades automatically to the official CI release once pushed.
    - Install via `pkgman install -y /tmp/<pkg>.hpkg` (never `cp` over the same `.hpkg` filename or `package_daemon` won't remount the binary).
    - Run automated interaction + screenshot E2E tests across Light/Dark themes and non-English locales (`--dark --locale fr`), then visually inspect every screenshot before declaring done.
-4. **Commit, GitHub Repo, Full CI Release & Auto-Update:**
+4. **Review, Commit, GitHub Repo, Full CI Release & Auto-Update:**
+   - Before committing/pushing any new C++/`libbe` FFI bridge, persistent file/network I/O, or major feature, run `/strict-code-reviewer` and `/security-reviewer` and add TDD regression tests for all Critical/High/Medium findings.
    - Commit with `subsystem: short imperative summary` (`<= 72` chars), `git commit -s`, and `Assisted-by: Antigravity`.
    - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 3 jobs: `test-and-lint`, `package-renku-x86_64`, `publish-release`), push `main`, wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release, and register the component in `renku-auto-update`.

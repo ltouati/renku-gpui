@@ -16,6 +16,10 @@
 | `killall` misses running app or `awk '{print $2}'` returns path fragment | Haiku `ps` shows `/boot/system/apps/<App> <args with spaces>` before PID column | Parse numeric PID from the right: `ps \| awk '/\/boot\/system\/apps\/<App>/ && !/awk/ {print $(NF-3)}'` |
 | Local `cargo clippy` passes but GitHub CI fails | CI runs `cargo clippy --locked --all-targets -- -D warnings` (includes `#[cfg(test)]`) | Always run with `--locked --all-targets -- -D warnings` locally |
 | `package create` fails with `License 'MIT' isn't contained in package!` or `lib:libbe` activation error | Missing `data/licenses/MIT` in staging dir or listing `lib:libbe` in `.PackageInfo` | Copy `LICENSE` to `data/licenses/MIT` and require only `haiku` (never `lib:libbe`) |
+| Heap over-read or crash unmarshalling saved `BMessage` settings (`BPrintJob`, etc.) | Called unbounded `BMessage::Unflatten(const char*)` on a byte buffer | Wrap bytes in `BMemoryIO(buf, len)` and call `msg.Unflatten(&io)` with explicit size limits |
+| Crash/UAF during app exit while a print/file dialog runs on a worker thread | C++ FFI worker touched `be_app` after main-thread teardown started | Retain `be_app` across worker calls (`renku_app_try_retain()` / `renku_app_release()`) and abort via `Arc<AtomicBool>` on window close |
+| Rotated/flipped image or PDF redactions/annotations burn into the wrong spot | Stored or burned annotations in post-transform view coordinates | Store markup in canonical source-page coordinates (`source_to_view_rect` / `view_to_source_rect`) and burn redactions in source space *before* flip/rotate (test all 16 dihedral orientations) |
+| Rust compile error (`reached recursion limit`) or clipped `ja` menu items in cascading submenus | Generic recursive `render_popup_menu<F>` monomorphization or ASCII-only width estimate | Factor a non-generic `render_popup_menu_impl` taking `Rc<dyn Fn(...)>` and weight CJK glyphs in `menu_dropdown_width` |
 
 ## Live Hardware E2E Testing Recipe (Haiku / `shredder`)
 
