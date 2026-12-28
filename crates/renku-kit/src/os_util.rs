@@ -215,6 +215,61 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens `path` privately for writing (`0600`, `O_NOFOLLOW | O_NONBLOCK`,
+/// truncating any existing regular file) inside a `0700` parent directory.
+/// Rejects symlinks, FIFOs, and non-regular files.
+pub fn open_private_file_trunc(path: &Path) -> io::Result<File> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    create_private_dir_all(parent)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(OS_O_NOFOLLOW | OS_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    if (md.mode() & 0o077) != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Creates a brand-new private regular file at `path` (`O_CREAT | O_EXCL |
+/// O_NOFOLLOW | O_NONBLOCK`, mode `0600`) inside a `0700` parent directory.
+/// Fails if `path` already exists or is a symlink.
+pub fn create_private_new_file(path: &Path) -> io::Result<File> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    create_private_dir_all(parent)?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(OS_O_NOFOLLOW | OS_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "created path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +307,18 @@ mod tests {
             std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
             assert!(create_private_dir_all(&dir_link).is_err());
             assert!(atomic_write_private(&dir_link.join("x.json"), b"nope").is_err());
+
+            let priv_log = dir.join("private.log");
+            let f = open_private_file_trunc(&priv_log).expect("open_private_file_trunc");
+            assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o600);
+            assert!(open_private_file_trunc(&link).is_err());
+
+            let exclusive = dir.join("exclusive.reg");
+            let f2 = create_private_new_file(&exclusive).expect("create_private_new_file");
+            assert_eq!(f2.metadata().unwrap().mode() & 0o777, 0o600);
+            // Second exclusive create must fail (O_EXCL)
+            assert!(create_private_new_file(&exclusive).is_err());
+            assert!(create_private_new_file(&link).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);

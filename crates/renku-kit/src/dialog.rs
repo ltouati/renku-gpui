@@ -9,7 +9,7 @@
 use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::button::{ButtonStyle, renku_button_with_state};
 use crate::theme::{
-    B_DARKEN_1_TINT, B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, ControlState, HaikuTheme, tint_color,
+    B_DARKEN_3_TINT, B_LIGHTEN_MAX_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
 };
 use gpui::{
     Div, ElementId, FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement,
@@ -114,6 +114,10 @@ fn sanitize_dialog_width(width: f32) -> f32 {
     width.clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH)
 }
 
+fn dialog_subtitle_color(theme: &HaikuTheme) -> u32 {
+    lerp_color(theme.panel_text, theme.panel_bg, 0.35)
+}
+
 fn build_dialog_card<F>(
     theme: &HaikuTheme,
     spec: &DialogSpec,
@@ -128,10 +132,7 @@ where
     let card_bg = theme.panel_bg;
     let border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
     let inner_hi = tint_color(theme.panel_bg, B_LIGHTEN_MAX_TINT);
-    let muted = tint_color(
-        theme.panel_text,
-        if dark { 0.72 } else { B_DARKEN_1_TINT * 1.45 },
-    );
+    let muted = dialog_subtitle_color(theme);
     let (err_bg, err_fg, err_border) = if dark {
         (0x3a1c20, 0xff7b84, 0xd64550)
     } else {
@@ -140,17 +141,19 @@ where
 
     let mut content = div()
         .w_full()
+        .min_w(px(0.0))
         .p(px(18.0))
         .flex()
         .flex_col()
         .gap(px(14.0));
 
     if !spec.title.is_empty() || spec.subtitle.is_some() {
-        let mut header = div().w_full().flex().flex_col().gap(px(4.0));
+        let mut header = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
         if !spec.title.is_empty() {
             header = header.child(
                 div()
                     .w_full()
+                    .min_w(px(0.0))
                     .text_size(px((m.plain_font + 2.0).max(14.0)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.panel_text))
@@ -161,6 +164,7 @@ where
             header = header.child(
                 div()
                     .w_full()
+                    .min_w(px(0.0))
                     .text_size(px(m.sub_font))
                     .text_color(rgb(muted))
                     .child(sub.clone()),
@@ -175,6 +179,7 @@ where
         content = content.child(
             div()
                 .w_full()
+                .min_w(px(0.0))
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(6.0))
@@ -220,8 +225,13 @@ where
         content = content.child(footer);
     }
 
-    let dialog_w = spec.clamped_width();
+    let font_scale = (m.plain_font / 12.0).max(1.0);
+    let dialog_w = (spec.clamped_width() * font_scale)
+        .round()
+        .clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH);
     div()
+        .max_w_full()
+        .max_h_full()
         .pb(px(4.0))
         .pr(px(4.0))
         .bg(rgba(0x0000002e))
@@ -229,6 +239,7 @@ where
         .child(
             div()
                 .w(px(dialog_w))
+                .max_w_full()
                 .bg(rgb(card_bg))
                 .border_1()
                 .border_color(rgb(border))
@@ -343,6 +354,17 @@ mod tests {
             .action(DialogAction::primary("Pair").with_enabled(false));
 
         for theme in [HaikuTheme::light(), HaikuTheme::dark()] {
+            let sub_col = dialog_subtitle_color(&theme);
+            let title_lum = crate::theme::relative_luminance(theme.panel_text);
+            let sub_lum = crate::theme::relative_luminance(sub_col);
+            let bg_lum = crate::theme::relative_luminance(theme.panel_bg);
+            // Subtitle luminance must lie strictly between title and panel background in both themes.
+            assert!(
+                (sub_lum - bg_lum).abs() < (title_lum - bg_lum).abs(),
+                "subtitle must be muted toward panel_bg (dark={})",
+                theme.is_dark()
+            );
+
             let _ = renku_dialog_modal(&theme, &spec, div().child("1 2 3 4"), |_, _, _, _| {});
             let _ = renku_dialog_modal_animated(
                 "test-pin-dialog",

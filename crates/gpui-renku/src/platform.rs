@@ -187,9 +187,13 @@ impl RenkuPlatform {
         let id = self.next_window_flag_id.get();
         self.next_window_flag_id.set(id.wrapping_add(1).max(1));
         let orig_app_id = options.app_id.take();
-        self.pending_window_flags
-            .borrow_mut()
-            .insert(id, (flags.sanitized(), orig_app_id));
+        let mut pending = self.pending_window_flags.borrow_mut();
+        if pending.len() >= 64
+            && let Some(&oldest_id) = pending.keys().min()
+        {
+            pending.remove(&oldest_id);
+        }
+        pending.insert(id, (flags.sanitized(), orig_app_id));
         options.app_id = Some(encode_window_flags_token(self.window_flags_nonce, id));
         cx.open_window(options, build)
     }
@@ -308,7 +312,7 @@ impl Platform for RenkuPlatform {
                 w.flush_pending_resize();
                 if w.poll_and_dispatch_events() {
                     w.flush_pending_resize();
-                    if !w.is_hidden() {
+                    if !w.is_hidden() && !w.is_closed() {
                         if force_headless || w.has_pending_reveal() {
                             w.request_frame_forced();
                         } else {
@@ -505,7 +509,19 @@ impl Platform for RenkuPlatform {
     }
 
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(name))
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            return Err(anyhow!("invalid auxiliary executable name"));
+        }
+        let exe = std::env::current_exe().map_err(|e| anyhow!(e))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
+        Ok(dir.join(name))
     }
 
     fn set_cursor_style(&self, _style: CursorStyle) {}
@@ -807,6 +823,11 @@ mod tests {
         });
 
         assert!(closed_after_remove.get());
+        // Auxiliary executable rejects path traversal and anchors to current_exe dir.
+        let plat2 = RenkuPlatform::new_headless(1);
+        assert!(plat2.path_for_auxiliary_executable("../sh").is_err());
+        assert!(plat2.path_for_auxiliary_executable("a/b").is_err());
+        assert!(plat2.path_for_auxiliary_executable("helper").is_ok());
     }
 
     #[test]

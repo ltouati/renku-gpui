@@ -9,7 +9,7 @@ use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{
     FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
 };
-use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, tint_color};
+use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, lerp_color, tint_color};
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, div, px, rgb,
@@ -54,7 +54,7 @@ where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let m = theme.metrics();
-    let (base, mut fg, h, pad_x, fs) = match style {
+    let (mut base, mut fg, h, pad_x, fs) = match style {
         ButtonStyle::Primary => (
             theme.control_highlight,
             0xffffff,
@@ -79,7 +79,8 @@ where
     };
 
     if !state.enabled {
-        fg = tint_color(theme.panel_bg, 1.38);
+        base = theme.control_bg;
+        fg = lerp_color(theme.control_text, theme.control_bg, 0.52);
     }
 
     let (frame_tl, frame_br) = if !state.enabled {
@@ -95,13 +96,17 @@ where
     };
 
     let bevel_top = if !state.enabled {
-        0xebebeb
+        tint_color(theme.panel_bg, 0.88)
     } else if state.pressed {
         0xb8b8b8
     } else {
         0xf8f8f8
     };
-    let bevel_bottom = if !state.enabled { 0xdedede } else { 0xc6c6c6 };
+    let bevel_bottom = if !state.enabled {
+        tint_color(theme.panel_bg, 1.06)
+    } else {
+        0xc6c6c6
+    };
 
     let (t0, t1, t2, t3) = if !state.enabled {
         (0.80, 0.875, 0.95, 1.005)

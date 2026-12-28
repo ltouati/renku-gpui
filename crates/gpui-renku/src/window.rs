@@ -560,6 +560,9 @@ impl RenkuWindow {
 
         let events = coalesce_window_events(events);
         for ev in events {
+            if self.is_closed() {
+                return false;
+            }
             match ev {
                 RenkuEvent::Quit => {
                     let allow_close = invoke_callback(
@@ -780,6 +783,9 @@ impl RenkuWindow {
                     }
                 }
             }
+        }
+        if self.is_closed() {
+            return false;
         }
         if self.needs_promotion_probe() {
             self.reconcile_underlay();
@@ -1030,7 +1036,7 @@ impl PlatformWindow for RenkuWindow {
         let mut pending_ppm_dump: Option<(&'static std::path::Path, Vec<u8>)> = None;
         {
             let mut st = self.state.lock();
-            if st.hidden {
+            if st.hidden || st.closed {
                 return;
             }
             st.last_quad_count = scene.quads.len();
