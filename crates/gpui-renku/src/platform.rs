@@ -582,6 +582,12 @@ impl raw_window_handle::HasDisplayHandle for WindowProxy {
     }
 }
 
+impl Drop for WindowProxy {
+    fn drop(&mut self) {
+        self.0.close_native();
+    }
+}
+
 impl PlatformWindow for WindowProxy {
     fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
         self.0.bounds()
@@ -753,6 +759,54 @@ mod tests {
 
         plat.quit();
         assert!(plat.quit_requested.get());
+    }
+
+    #[test]
+    fn removing_window_programmatically_closes_native_window() {
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div, point, px, size,
+        };
+
+        struct DummyView;
+        impl Render for DummyView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let plat = RenkuPlatform::new_headless_software(2);
+        let plat_for_run = plat.clone();
+        let closed_after_remove = Rc::new(Cell::new(false));
+        let closed_cb = closed_after_remove.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = gpui::Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(320.0), px(240.0)),
+            };
+            let task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_w, cx| cx.new(|_| DummyView),
+            );
+            cx.spawn(async move |cx| {
+                if let Ok(handle) = task.await {
+                    let st = plat_for_run.primary_window_state().expect("window state");
+                    assert!(!st.lock().closed);
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                    closed_cb.set(st.lock().closed);
+                }
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+
+        assert!(closed_after_remove.get());
     }
 
     #[test]
