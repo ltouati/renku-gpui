@@ -1,0 +1,103 @@
+---
+name: create-renku-app
+description: >-
+  End-to-end guide for creating, styling, securing, localizing, cross-compiling,
+  packaging (.hpkg), hosting under ltouati/ with full CI/Release workflows, and
+  live-hardware E2E testing a new native RenkuOS GPUI application built on
+  renku-gpui (renku-kit, gpui-renku, renku-window). Use when scaffolding a new
+  RenkuOS desktop app, adding native Haiku menus, dialogs, HVIF icons, MIME
+  associations, CI pipelines, or deploying/testing an app on Haiku.
+---
+
+# Create a RenkuOS GPUI Application (`create-renku-app`)
+
+Use this skill whenever creating a new native desktop application for RenkuOS using `renku-gpui` (`gpui-renku`, `renku-kit`, `renku-window`).
+
+- For detailed Haiku/GPUI gotchas, security primitives, and the live-hardware E2E harness, see [references/pitfalls-and-e2e.md](./references/pitfalls-and-e2e.md).
+- For the canonical 3-job GitHub Actions CI + `.hpkg` packaging + GitHub Release workflow template, see [references/ci-workflow-template.md](./references/ci-workflow-template.md).
+
+## 1. Repository, GitHub Hosting, Naming & Architecture Conventions
+
+- **GitHub Repository (Required):**
+  - Always create the repository under the `ltouati/` GitHub namespace as `ltouati/Renku<AppName>` (e.g. `ltouati/RenkuPreview`, `ltouati/RenkuCast`):
+    ```bash
+    gh repo create ltouati/Renku<AppName> --public --source=. --remote=origin
+    ```
+  - Always include `.github/workflows/ci.yml` from [references/ci-workflow-template.md](./references/ci-workflow-template.md) with all 3 jobs (`test-and-lint`, `package-renku-x86_64`, and `publish-release` publishing `<pkg>-<ver>-1-x86_64.hpkg` + `.sha256` GitHub Releases) and register the app in `renku-auto-update`.
+- **Naming:**
+  - Repo / crate name: `renku-<app>` (e.g. `renku-preview`, `renku-cast`)
+  - Package name: `renku_<app>` (`renku_preview-0.1.0-1-x86_64.hpkg`)
+  - User-facing binary & window title: **plain name without `"Renku"` prefix** (`Preview`, `Cast`, `Capture`, `Console`) installed in `apps/<AppName>` with CLI symlink `bin/renku-<app>` and Deskbar entry `data/deskbar/menu/Applications/<AppName>`.
+  - App signature: `application/x-vnd.RenkuOS-<AppName>`.
+- **License & Safety:**
+  - MIT license (`LICENSE` + `// SPDX-License-Identifier: MIT` at top of every source file). Never link GPL code into a Rust crate; invoke optional GPL tools as external companion binaries.
+  - `#![forbid(unsafe_code)]` at crate root (isolate any unavoidable OS/FFI calls into a tiny dedicated workspace sub-crate).
+  - Zero `Arc<Mutex<...>>` — use message channels, atomics, or GPUI single-threaded entity ownership.
+- **Toolchain & Dependencies:**
+  - Pin `rust-toolchain.toml` (`channel = "nightly-2026-11-03"`, `components = ["rust-src", "clippy"]`).
+  - Configure `.cargo/config.toml` for `[target.x86_64-unknown-haiku]` with `"--cfg", "vulkan"` and Haiku cross-sysroot linker flags.
+  - Depend on `gpui-renku`, `renku-kit`, and `renku-window` from `https://github.com/ltouati/renku-gpui` (`branch = "main"`).
+
+## 2. Native Haiku UI Craft (`renku-kit`)
+
+1. **Prefer a Menu Bar over button clutter:**
+   - Use `renku_kit::{MenuBarState, TopMenu, MenuItem, renku_menu_bar_interactive, renku_menu_bar_backdrop}` for document/tool apps (compact Haiku 4-menu style: `File | Edit | View | Tools`).
+   - Pair every menu entry with a single command enum (`enum AppCmd`) so menu actions and keyboard shortcuts share one dispatch path (zero fragile index matching).
+   - Display Haiku `Alt+` shortcut hints (`Alt+O`, `Alt+W`, `Alt+Z`, `Alt+Q`) while accepting **both** `Alt` and `Ctrl`/`Cmd` in `on_key_down`.
+   - **Never rely on missing font glyphs (`✓`, `←`, `→`)** — Haiku's Noto Sans renders tofu (`▯`). Use `renku-kit`'s AA vector sprites (`AaCanvas`) for marks/arrows and ASCII labels (`Left`, `Right`) for navigation shortcuts.
+2. **Modals, Scrollbars & Theme Contrast:**
+   - Use `renku_kit::dialog::{DialogSpec, DialogAction, renku_dialog_modal_animated}` for custom modal dialogs (inputs, PIN prompts, confirmations).
+   - Use `renku_kit::scrollbar::{ScrollBarState, renku_vertical_scrollbar}` for scrollable lists.
+   - Derive muted/disabled text colors via `renku_kit::theme::lerp_color(fg, bg, t)` (never `tint_color`), verifying both `--light` and `--dark`.
+3. **Window Bounds, Focus & Keyboard Input:**
+   - Query `cx.primary_display()` (backed by `renku_window::query_desktop_layout()`) and clamp initial window bounds inside the display minus titlebar/Deskbar so 1024×768 screens never clip.
+   - Implement `Focusable` on the root view and ensure `window.focus(&self.focus_handle, cx)` in `new()` and `render()`.
+   - Check `event.keystroke.key_char` before `event.keystroke.key` (and handle `numpad0..numpad9`) so non-US/AZERTY keyboards work reliably.
+4. **Animations & GPU Atlas Hygiene:**
+   - Use `renku_kit::animation` (`RenkuAnimateExt`, `Animated<T>`, `with_animation`, `Motion::snappy()` / `ease_out`).
+   - Always honor `cx.reduce_motion()`.
+   - When swapping dynamic `RenderImage`s (video frames, animated rotations, live previews), **always call `window.drop_image(prev)`** to reclaim GPU atlas space.
+5. **Progressive Disclosure & Empty States:**
+   - Never ship fake/built-in sample documents; launch Haiku's native `/boot/system/bin/filepanel` when opened with no file.
+   - Show tab bars only when 2+ documents are open (with per-tab `×` close); auto-open sidebars only for multi-page documents.
+
+## 3. Icons, Resources (`.rdef`), MIME & 5-Locale Localization
+
+- **HVIF Vector Icon:** Generate a Haiku-style HVIF icon in `packaging/<App>.rdef`, embed via `rc` + `xres` + `resattr` + `settype` (or `scripts/embed-rdef.py` fallback), and verify with `scripts/embed-rdef.py --verify`.
+- **`app_flags` Choice:**
+  - Document viewers/editors opened by Tracker double-click via `argv`: `B_MULTIPLE_LAUNCH | B_ARGV_ONLY`.
+  - Single-instance utility/shell apps needing `BMessenger`/`hey` IPC: `B_SINGLE_LAUNCH` (without `B_ARGV_ONLY`).
+- **MIME Associations (optional):** If the app opens file types, declare `file_types` in `.rdef` and ship a tiny C++ post-install helper calling `BMimeType::SetPreferredApp` from `boot/post-install/<pkg>_post_install.sh`.
+- **5-Locale Catalogs:** Ship synchronized `.catkeys` catalogs for `en`, `de`, `es`, `fr`, `ja` under `data/catalogs/` -> installed to `data/locale/catalogs/<app-signature>/`. Sanitize locale overrides via `renku_kit::os_util::safe_locale_code`.
+
+## 4. Security & Concurrency Checklist
+
+- Store logs, caches, and temp files in a private `0o700` user directory (`user_home_dir("/boot/home").join("config/cache/<app>")`) opened via `renku_kit::os_util::{open_private_file_trunc, create_private_new_file, atomic_write_private}` (`O_NOFOLLOW | O_NONBLOCK`, `0o600`, `O_EXCL`). Never create predictable files in `/tmp`.
+- Cap diagnostic log size (e.g. 256 KiB) and redact tokens/credentials before writing.
+- Run all blocking I/O, image/PDF decoding, subprocess spawning, and network calls on `cx.background_executor()`, paired with a monotonic `u64` generation counter so stale results/windows are dropped cleanly.
+- Strip control chars and Unicode BiDi overrides (`U+202A..=202E`, `U+2066..=2069`) from untrusted strings before rendering.
+- Close child windows in `window.on_window_should_close` and tear down background workers in `Drop`.
+
+## 5. Build, CI, Package & Verify Workflow
+
+Run every step in order before committing or releasing:
+
+1. **Host Tests, Clippy & Catalog Parity (exact CI match):**
+   ```bash
+   cargo test --locked --target x86_64-unknown-linux-gnu
+   cargo clippy --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+   ```
+   Verify all 5 `.catkeys` files have identical key lists and every `.rs` file has `SPDX-License-Identifier: MIT`.
+2. **Cross-Compile THEN Package `.hpkg`:**
+   ```bash
+   HAIKU_SYSROOT=/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot \
+     cargo build --locked -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
+   VERSION=0.1.X bash scripts/build-hpkg.sh
+   ```
+   *(Never run `build-hpkg.sh` without running `cargo build` first — it packages the prebuilt binary.)*
+3. **Install & Live E2E Test on Hardware:**
+   - Bump `VERSION` and install via `pkgman install -y /tmp/<pkg>.hpkg` (never `cp` over the same `.hpkg` filename or `package_daemon` won't remount the binary).
+   - Run automated interaction + screenshot E2E tests across Light/Dark themes and non-English locales (`--dark --locale fr`), then visually inspect every screenshot before declaring done.
+4. **Commit, GitHub Repo, Full CI Release & Auto-Update:**
+   - Commit with `subsystem: short imperative summary` (`<= 72` chars), `git commit -s`, and `Assisted-by: Antigravity`.
+   - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 3 jobs: `test-and-lint`, `package-renku-x86_64`, `publish-release`), push `main`, wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release, and register the component in `renku-auto-update`.
