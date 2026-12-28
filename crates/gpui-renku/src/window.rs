@@ -93,11 +93,20 @@ pub struct RenkuDisplay {
 
 impl RenkuDisplay {
     pub fn primary() -> Self {
+        let (w, h) = renku_window::query_desktop_layout()
+            .filter(|l| {
+                l.screen_width.is_finite()
+                    && l.screen_height.is_finite()
+                    && l.screen_width >= 320.0
+                    && l.screen_height >= 240.0
+            })
+            .map(|l| (l.screen_width, l.screen_height))
+            .unwrap_or((1920.0, 1080.0));
         Self {
             id: DisplayId::new(1),
             bounds: Bounds {
                 origin: Point::default(),
-                size: size(px(1920.0), px(1080.0)),
+                size: size(px(w), px(h)),
             },
         }
     }
