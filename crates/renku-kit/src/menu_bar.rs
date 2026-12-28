@@ -80,12 +80,15 @@ pub fn renku_menu_bar_backdrop<FD>(
     on_dismiss: FD,
 ) -> Option<Div>
 where
-    FD: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    FD: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     if !is_open {
         return None;
     }
     let bar_h = renku_menu_bar_height(theme);
+    let dismiss_left = on_dismiss.clone();
+    let dismiss_right = on_dismiss.clone();
+    let dismiss_mid = on_dismiss;
     Some(
         div()
             .absolute()
@@ -96,7 +99,15 @@ where
             .occlude()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 cx.stop_propagation();
-                on_dismiss(ev, window, cx);
+                dismiss_left(ev, window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                cx.stop_propagation();
+                dismiss_right(ev, window, cx);
+            })
+            .on_mouse_down(MouseButton::Middle, move |ev, window, cx| {
+                cx.stop_propagation();
+                dismiss_mid(ev, window, cx);
             }),
     )
 }

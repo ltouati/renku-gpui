@@ -108,21 +108,36 @@ impl MenuItem {
     }
 }
 
+/// Estimates pixel width of `text` using Haiku font metrics, weighting wide
+/// East Asian / CJK code points at ~1.05 em so Japanese/Chinese/Korean menu
+/// labels never overflow dropdown borders.
+fn estimated_menu_text_width(text: &str, font_px: f32) -> f32 {
+    let narrow = (font_px * 0.62).max(6.5);
+    let wide = (font_px * 1.05).max(11.0);
+    text.chars()
+        .map(|c| if c as u32 >= 0x1100 { wide } else { narrow })
+        .sum()
+}
+
 /// Computes a comfortable dropdown width in pixels that fits the longest label
-/// and optional keyboard shortcut without clipping in any locale.
+/// and optional keyboard shortcut without clipping in any locale (including CJK).
 pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px: f32) -> f32 {
     let m = theme.metrics();
-    let char_w = (m.plain_font * 0.62).max(6.5);
-    let mut best = min_width_px.max(160.0);
+    let min_w = if min_width_px.is_finite() {
+        min_width_px.max(160.0)
+    } else {
+        160.0
+    };
+    let mut best = min_w;
     for item in items {
         match item {
             MenuItem::Action {
                 label, shortcut, ..
             } => {
-                let label_px = label.chars().count() as f32 * char_w;
+                let label_px = estimated_menu_text_width(label, m.plain_font);
                 let sc_px = shortcut
                     .as_ref()
-                    .map(|s| s.chars().count() as f32 * (char_w * 0.9) + 24.0)
+                    .map(|s| estimated_menu_text_width(s, m.sub_font) + 24.0)
                     .unwrap_or(0.0);
                 // 16px checkmark + 6px gap + 16px horizontal padding + 16px breathing room
                 let row_px = (54.0 + label_px + sc_px).ceil();
@@ -131,7 +146,7 @@ pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px:
                 }
             }
             MenuItem::Submenu { label, .. } => {
-                let label_px = label.chars().count() as f32 * char_w;
+                let label_px = estimated_menu_text_width(label, m.plain_font);
                 // 16px checkmark + 6px gap + 16px horizontal padding + 24px chevron room
                 let row_px = (62.0 + label_px).ceil();
                 if row_px > best {
@@ -141,7 +156,7 @@ pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px:
             MenuItem::Separator => {}
         }
     }
-    best.min(440.0)
+    best.min(480.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,6 +604,8 @@ fn render_popup_menu_impl(
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .pb(px(1.0))
                                     .text_size(px(m.plain_font))
                                     .text_color(rgb(fg))
@@ -664,6 +681,8 @@ fn render_popup_menu_impl(
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .pb(px(1.0))
                                     .text_size(px(m.plain_font))
                                     .text_color(rgb(fg))
@@ -699,9 +718,18 @@ fn render_popup_menu_impl(
                                     }
                                 })
                         } else {
-                            row_inner.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
+                            let hover_clear = on_hover_submenu.clone();
+                            row_inner
+                                .on_hover(move |hovered, window, cx| {
+                                    if *hovered
+                                        && let Some(ref f) = hover_clear
+                                    {
+                                        f(None, window, cx);
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                         };
 
                         let mut wrapper = div().w_full().relative().child(row_interactive);
@@ -924,7 +952,13 @@ mod tests {
             MenuItem::disabled("Delete Page").with_checked(false),
         ];
         let w = menu_dropdown_width(&light, &items, 180.0);
-        assert!(w > 180.0 && w <= 440.0);
+        assert!(w > 180.0 && w <= 480.0);
+        // CJK wide-character width must scale above narrow Latin estimate
+        let ja_items = vec![MenuItem::disabled("最近使ったドキュメントはありません")];
+        let ja_w = menu_dropdown_width(&light, &ja_items, 200.0);
+        assert!(ja_w >= 260.0, "expected CJK menu width >= 260, got {ja_w}");
+        // Non-finite min_width_px must not poison width calculation
+        assert!(menu_dropdown_width(&light, &items, f32::NAN).is_finite());
         let _ = renku_popup_menu_items(&light, &items, None, 180.0, |_, _, _, _| {});
         let _ = renku_popup_menu_items(&dark, &items, None, 180.0, |_, _, _, _| {});
 

@@ -548,7 +548,11 @@ impl HaikuTheme {
 
     /// Exact `HaikuControlLook` spacing & sizing metrics derived from `be_plain_font->Size()`.
     pub fn metrics(&self) -> ControlLookMetrics {
-        let fs = self.plain_font_size;
+        let fs = if self.plain_font_size.is_finite() {
+            self.plain_font_size.clamp(8.0, 72.0)
+        } else {
+            12.0
+        };
         let scale = (fs / 12.0).max(1.0);
         let label_spacing = (fs / 2.0).ceil();
         let item_spacing = (fs * 0.92).round().max(11.0);

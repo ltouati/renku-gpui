@@ -111,15 +111,23 @@ static_assert(offsetof(RenkuKitThemeRaw, plain_font_size) == 60, "RenkuKitThemeR
 static_assert(offsetof(RenkuKitThemeRaw, min_knob_size) == 80, "RenkuKitThemeRaw::min_knob_size offset mismatch");
 static_assert(sizeof(RenkuDesktopLayoutRaw) == 32, "RenkuDesktopLayoutRaw ABI size mismatch");
 static_assert(alignof(RenkuDesktopLayoutRaw) == 4, "RenkuDesktopLayoutRaw ABI align mismatch");
-static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_location) == 8, "RenkuDesktopLayoutRaw::deskbar_location offset mismatch");
-static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_expanded) == 28, "RenkuDesktopLayoutRaw::deskbar_expanded offset mismatch");
-static_assert(sizeof(RenkuPrintConfigOut) == 24, "RenkuPrintConfigOut ABI size mismatch");
-static_assert(alignof(RenkuPrintConfigOut) == 4, "RenkuPrintConfigOut ABI align mismatch");
-static_assert(offsetof(RenkuPrintConfigOut, printable_width_pt) == 8, "RenkuPrintConfigOut::printable_width_pt offset mismatch");
-static_assert(offsetof(RenkuPrintConfigOut, x_dpi) == 16, "RenkuPrintConfigOut::x_dpi offset mismatch");
+static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_location) == 8,
+	"RenkuDesktopLayoutRaw::deskbar_location offset mismatch");
+static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_expanded) == 28,
+	"RenkuDesktopLayoutRaw::deskbar_expanded offset mismatch");
+static_assert(sizeof(RenkuPrintConfigOut) == 24,
+	"RenkuPrintConfigOut ABI size mismatch");
+static_assert(alignof(RenkuPrintConfigOut) == 4,
+	"RenkuPrintConfigOut ABI align mismatch");
+static_assert(offsetof(RenkuPrintConfigOut, printable_width_pt) == 8,
+	"RenkuPrintConfigOut::printable_width_pt offset mismatch");
+static_assert(offsetof(RenkuPrintConfigOut, x_dpi) == 16,
+	"RenkuPrintConfigOut::x_dpi offset mismatch");
 #endif
 
 int32_t renku_app_init(const char* signature);
+int32_t renku_app_try_retain(void);
+void    renku_app_release(void);
 int32_t renku_app_quit_requested(void);
 void    renku_app_shutdown(void);
 
@@ -173,7 +181,7 @@ int32_t renku_print_job_configure(const char* job_name,
 int32_t renku_print_job_begin(RenkuPrintJobHandle* handle);
 
 int32_t renku_print_job_spool_rgba(RenkuPrintJobHandle* handle,
-	const uint8_t* rgba, uint32_t width, uint32_t height,
+	const uint8_t* rgba, uint32_t rgba_len, uint32_t width, uint32_t height,
 	float dest_left, float dest_top, float dest_right, float dest_bottom);
 
 int32_t renku_print_job_commit(RenkuPrintJobHandle* handle);

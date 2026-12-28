@@ -19,8 +19,12 @@ pub const MAX_PRINT_SETTINGS_BYTES: usize = 64 * 1024;
 /// Maximum raster width/height per spooled page (8192x8192 = 256 MiB RGBA).
 pub const MAX_PRINT_PAGE_DIM: u32 = 8192;
 
-/// Maximum UTF-8 character count preserved for a `BPrintJob` name.
-pub const MAX_PRINT_JOB_NAME_CHARS: usize = 64;
+/// Maximum UTF-8 byte length preserved for a `BPrintJob` name (fits safely inside
+/// Haiku's 256-byte `BPrintJob::fSpoolFileName` along with printer path + `@timestamp`).
+pub const MAX_PRINT_JOB_NAME_BYTES: usize = 64;
+
+/// Deprecated alias retained for compatibility; equal to [`MAX_PRINT_JOB_NAME_BYTES`].
+pub const MAX_PRINT_JOB_NAME_CHARS: usize = MAX_PRINT_JOB_NAME_BYTES;
 
 /// Resolved print page range, printable bounds (in 72-DPI points), and printer DPI.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,6 +89,7 @@ unsafe extern "C" {
     fn renku_print_job_spool_rgba(
         handle: *mut RenkuPrintJobHandle,
         rgba: *const u8,
+        rgba_len: u32,
         width: u32,
         height: u32,
         dest_left: f32,
@@ -98,23 +103,27 @@ unsafe extern "C" {
     fn renku_print_job_destroy(handle: *mut RenkuPrintJobHandle);
 }
 
-/// Sanitizes a document title for `BPrintJob` spool filenames: strips path
-/// separators (`/` and `\`), control characters, and leading/trailing whitespace,
-/// caps length to `MAX_PRINT_JOB_NAME_CHARS`, and falls back to `"Document"`.
+/// Sanitizes a document title for `BPrintJob` spool filenames: strips leading
+/// whitespace/dots, replaces path separators (`/`, `\`, `:`), strips control
+/// characters, caps to `MAX_PRINT_JOB_NAME_BYTES` UTF-8 bytes on a char boundary,
+/// and falls back to `"Document"`.
 pub fn sanitize_print_job_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len().min(MAX_PRINT_JOB_NAME_CHARS));
-    for ch in name.trim().chars() {
-        if out.chars().count() >= MAX_PRINT_JOB_NAME_CHARS {
-            break;
-        }
+    let stripped = name
+        .trim()
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+    let mut out = String::with_capacity(stripped.len().min(MAX_PRINT_JOB_NAME_BYTES));
+    for ch in stripped.chars() {
         if ch.is_control() {
             continue;
         }
-        if ch == '/' || ch == '\\' || ch == ':' {
-            out.push('_');
-        } else {
-            out.push(ch);
+        let mapped = match ch {
+            '/' | '\\' | ':' => '_',
+            other => other,
+        };
+        if out.len() + mapped.len_utf8() > MAX_PRINT_JOB_NAME_BYTES {
+            break;
         }
+        out.push(mapped);
     }
     let trimmed = out.trim();
     if trimmed.is_empty() {
@@ -422,6 +431,7 @@ impl PrintJob {
                 renku_print_job_spool_rgba(
                     self.raw,
                     rgba.as_ptr(),
+                    rgba.len() as u32,
                     width,
                     height,
                     left,
@@ -478,15 +488,18 @@ mod tests {
         assert_eq!(sanitize_print_job_name("report.pdf"), "report.pdf");
         assert_eq!(
             sanitize_print_job_name("../../etc/passwd\0\n"),
-            ".._.._etc_passwd"
+            "_.._etc_passwd"
         );
+        assert_eq!(sanitize_print_job_name("...hidden"), "hidden");
         assert_eq!(sanitize_print_job_name("   \t\r\n  "), "Document");
         assert_eq!(sanitize_print_job_name(""), "Document");
         let long = "a".repeat(120);
-        assert_eq!(
-            sanitize_print_job_name(&long).chars().count(),
-            MAX_PRINT_JOB_NAME_CHARS
-        );
+        assert_eq!(sanitize_print_job_name(&long).len(), MAX_PRINT_JOB_NAME_BYTES);
+        // 4-byte emoji UTF-8 byte cap must never split a code point or exceed 64 bytes
+        let emoji = "😀".repeat(30);
+        let safe_emoji = sanitize_print_job_name(&emoji);
+        assert!(safe_emoji.len() <= MAX_PRINT_JOB_NAME_BYTES);
+        assert_eq!(safe_emoji.chars().count(), 16);
     }
 
     #[test]

@@ -926,6 +926,28 @@ renku_app_init(const char* signature)
 }
 
 int32_t
+renku_app_try_retain(void)
+{
+	if (!sAppInitLock.Lock())
+		return 0;
+	int32_t ok = 0;
+	if (sApp.load(std::memory_order_acquire) != nullptr
+		&& sAppRefCount > 0
+		&& !sAppQuitting.load(std::memory_order_acquire)) {
+		sAppRefCount++;
+		ok = 1;
+	}
+	sAppInitLock.Unlock();
+	return ok;
+}
+
+void
+renku_app_release(void)
+{
+	renku_app_shutdown();
+}
+
+int32_t
 renku_app_quit_requested(void)
 {
 	return sAppQuitRequested.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
