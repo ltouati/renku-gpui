@@ -22,6 +22,7 @@ pub mod color_control;
 pub mod column_list;
 pub mod control;
 pub mod controls;
+pub mod dialog;
 pub mod dragger;
 pub mod frame;
 pub mod layout;
@@ -69,6 +70,10 @@ pub use controls::{
     renku_labeled_box, renku_radio_button, renku_radio_button_with_state, renku_separator,
     renku_separator_vertical, renku_slider, renku_slider_full, renku_slider_interactive,
     renku_slider_with_state, renku_smooth_slider, renku_string_view, renku_tooltip,
+};
+pub use dialog::{
+    DIALOG_DEFAULT_WIDTH, DIALOG_MAX_WIDTH, DIALOG_MIN_WIDTH, DialogAction, DialogSpec,
+    renku_dialog_modal, renku_dialog_modal_animated,
 };
 pub use dragger::renku_dragger;
 pub use frame::{
