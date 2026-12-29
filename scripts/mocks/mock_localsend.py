@@ -486,7 +486,7 @@ def start_server(
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    ctx.verify_mode = ssl.CERT_OPTIONAL
+    ctx.verify_mode = ssl.CERT_NONE
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     state.write_report(report_path)
     return httpd, state, cert_tmp

@@ -226,7 +226,7 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                         state.pings += 1
                     state.write_report(report_path)
                     self.request.sendall(
-                        encode_cast_message(dst, src, NS_HEARTBEAT, json.dumps({"type": "PONG"}))
+                        encode_cast_message(dst, src, NS_HEARTBEAT, json.dumps({"type": "PONG"}, separators=(",", ":")))
                     )
                 elif ns == NS_RECEIVER and mtype == "GET_STATUS":
                     with state.lock:
@@ -241,7 +241,9 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                             "volume": {"level": 0.8, "muted": False},
                         },
                     }
-                    self.request.sendall(encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp)))
+                    self.request.sendall(
+                        encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp, separators=(",", ":")))
+                    )
                 elif ns == NS_RECEIVER and mtype == "LAUNCH":
                     app_id = str(payload.get("appId", "CC1AD845"))
                     app_obj = {
@@ -260,7 +262,9 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                         "requestId": req_id,
                         "status": {"applications": [app_obj]},
                     }
-                    self.request.sendall(encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp)))
+                    self.request.sendall(
+                        encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp, separators=(",", ":")))
+                    )
                 elif ns == NS_RECEIVER and mtype == "SET_VOLUME":
                     vol = payload.get("volume", {}).get("level")
                     if vol is not None:
@@ -272,7 +276,9 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                         "requestId": req_id,
                         "status": {"volume": {"level": vol if vol is not None else 0.8, "muted": False}},
                     }
-                    self.request.sendall(encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp)))
+                    self.request.sendall(
+                        encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp, separators=(",", ":")))
+                    )
                 elif ns == NS_RECEIVER and mtype == "STOP":
                     with state.lock:
                         state.stops += 1
@@ -283,7 +289,9 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                         "requestId": req_id,
                         "status": {"applications": []},
                     }
-                    self.request.sendall(encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp)))
+                    self.request.sendall(
+                        encode_cast_message("receiver-0", src, NS_RECEIVER, json.dumps(resp, separators=(",", ":")))
+                    )
                 elif ns == NS_MEDIA and mtype == "LOAD":
                     media = payload.get("media", {})
                     with state.lock:
@@ -305,7 +313,9 @@ def make_cast_handler(state: MockCastV2State, report_path: pathlib.Path | None):
                             }
                         ],
                     }
-                    self.request.sendall(encode_cast_message(dst, src, NS_MEDIA, json.dumps(resp)))
+                    self.request.sendall(
+                        encode_cast_message(dst, src, NS_MEDIA, json.dumps(resp, separators=(",", ":")))
+                    )
 
     return Handler
 
