@@ -58,3 +58,9 @@ jobs:
           chmod 755 "$tmp/bin/cargo"
           env -u LIBRARY_PATH "$tmp/bin/cargo" --version | grep -q '/boot/system/lib'
           LIBRARY_PATH=/custom/lib "$tmp/bin/cargo" check | grep -q '^LP=/custom/lib ARGS=check$'
+
+      - name: Validate shared QEMU E2E runner & service mocks
+        run: |
+          set -euo pipefail
+          bash -n scripts/run-qemu-e2e.sh
+          python3 -m unittest discover -s scripts/mocks -p 'test_*.py' -v

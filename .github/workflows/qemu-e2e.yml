@@ -1,0 +1,179 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Reusable QEMU E2E workflow called by all RenkuOS desktop app & service repos.
+# Downloads the rolling `ci-qemu-x86_64` RenkuOS image built from
+# `ltouati/Source` (`renku-reverse-venus`), installs the freshly built `.hpkg`
+# (plus optional companion releases such as `ltouati/RenkuMdns`), launches any
+# requested host service mocks, runs the app's live E2E test inside QEMU, and
+# uploads screenshots, serial logs, and mock verification reports.
+
+name: Reusable RenkuOS QEMU E2E
+
+on:
+  workflow_call:
+    inputs:
+      hpkg_artifact:
+        description: 'Name of the uploaded .hpkg artifact from the caller packaging job'
+        type: string
+        required: true
+      e2e_script:
+        description: 'Path to the guest E2E script inside the caller repo'
+        type: string
+        default: 'tests/e2e/run-e2e.sh'
+      fixtures_dir:
+        description: 'Optional fixtures directory inside the caller repo'
+        type: string
+        default: ''
+      mocks:
+        description: 'Comma-separated host mocks to start (localsend,airplay,ipp,mdns)'
+        type: string
+        default: ''
+      hostfwd:
+        description: 'Optional space-separated QEMU SLIRP hostfwd rules (e.g. tcp::15331-:53317)'
+        type: string
+        default: ''
+      companion_repos:
+        description: 'Optional space-separated GitHub repos whose latest .hpkg release is also installed (e.g. ltouati/RenkuMdns)'
+        type: string
+        default: ''
+      timeout_secs:
+        description: 'QEMU E2E timeout in seconds'
+        type: number
+        default: 300
+      image_repo:
+        description: 'GitHub repository hosting the ci-qemu-x86_64 release'
+        type: string
+        default: 'ltouati/Source'
+      image_tag:
+        description: 'Release tag for the CI QEMU image'
+        type: string
+        default: 'ci-qemu-x86_64'
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-e2e:
+    name: QEMU E2E (renku-reverse-venus)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout caller app repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: app
+          persist-credentials: false
+
+      - name: Checkout shared QEMU E2E harness & mocks (renku-gpui)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ltouati/renku-gpui
+          ref: main
+          sparse-checkout: scripts
+          path: harness
+          persist-credentials: false
+
+      - name: Download built .hpkg artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.hpkg_artifact }}
+          path: hpkgs
+
+      - name: Download companion .hpkg releases (if requested)
+        if: inputs.companion_repos != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPANIONS: ${{ inputs.companion_repos }}
+        run: |
+          set -euo pipefail
+          for repo in ${COMPANIONS}; do
+            echo "Downloading latest .hpkg from ${repo}..."
+            mkdir -p /tmp/comp_dl
+            rm -rf /tmp/comp_dl/*
+            gh release download --repo "${repo}" --pattern '*.hpkg' --pattern '*.hpkg.sha256' --dir /tmp/comp_dl
+            if compgen -G "/tmp/comp_dl/*.sha256" > /dev/null; then
+              (cd /tmp/comp_dl && sha256sum -c *.sha256)
+            fi
+            cp /tmp/comp_dl/*.hpkg hpkgs/
+          done
+
+      - name: Resolve CI QEMU base image release metadata
+        id: img_meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMG_REPO: ${{ inputs.image_repo }}
+          IMG_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          ASSET_ID="$(gh release view "${IMG_TAG}" --repo "${IMG_REPO}" \
+            --json assets --jq '.assets[] | select(.name == "renku-ci-x86_64.img.zst") | .id')"
+          if [[ -z "${ASSET_ID}" ]]; then
+            echo "::error::Missing renku-ci-x86_64.img.zst on ${IMG_REPO} release ${IMG_TAG}"
+            exit 1
+          fi
+          echo "cache_key=ci-qemu-${IMG_TAG}-${ASSET_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache CI QEMU base image
+        id: img_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ci-image
+          key: ${{ steps.img_meta.outputs.cache_key }}
+
+      - name: Download & verify CI QEMU base image (cache miss)
+        if: steps.img_cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMG_REPO: ${{ inputs.image_repo }}
+          IMG_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-image
+          gh release download "${IMG_TAG}" --repo "${IMG_REPO}" \
+            --pattern 'renku-ci-x86_64.img.zst*' --dir ci-image
+          (cd ci-image && sha256sum -c renku-ci-x86_64.img.zst.sha256)
+
+      - name: Install QEMU & FAT32 staging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 mtools dosfstools zstd openssl
+
+      - name: Run QEMU E2E suite
+        env:
+          E2E_SCRIPT: ${{ inputs.e2e_script }}
+          FIXTURES_DIR: ${{ inputs.fixtures_dir }}
+          MOCKS: ${{ inputs.mocks }}
+          HOSTFWD: ${{ inputs.hostfwd }}
+          TIMEOUT_SECS: ${{ inputs.timeout_secs }}
+        run: |
+          set -euo pipefail
+          chmod +x harness/scripts/run-qemu-e2e.sh
+          ARGS=(
+            --image ci-image/renku-ci-x86_64.img.zst
+            --script "app/${E2E_SCRIPT}"
+            --out-dir e2e-artifacts
+            --timeout "${TIMEOUT_SECS}"
+          )
+          for pkg in hpkgs/*.hpkg; do
+            [[ -f "$pkg" ]] && ARGS+=(--hpkg "$pkg")
+          done
+          if [[ -n "${FIXTURES_DIR}" && -d "app/${FIXTURES_DIR}" ]]; then
+            ARGS+=(--fixtures "app/${FIXTURES_DIR}")
+          fi
+          if [[ -n "${MOCKS}" ]]; then
+            ARGS+=(--mocks "${MOCKS}")
+          fi
+          for fwd in ${HOSTFWD}; do
+            ARGS+=(--hostfwd "${fwd}")
+          done
+          harness/scripts/run-qemu-e2e.sh "${ARGS[@]}"
+
+      - name: Upload QEMU E2E screenshots, logs & mock reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qemu-e2e-artifacts
+          path: e2e-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
