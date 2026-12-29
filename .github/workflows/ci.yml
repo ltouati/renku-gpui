@@ -49,6 +49,11 @@ jobs:
       - name: Run Clippy (-D warnings)
         run: cargo clippy --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
 
+      - name: Run C++ reveal policy tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror crates/renku-window/cpp/test_reveal_policy.cpp -o /tmp/test_reveal_policy
+          /tmp/test_reveal_policy
+
       - name: Verify SPDX headers & #![forbid(unsafe_code)]
         run: |
           set -euo pipefail

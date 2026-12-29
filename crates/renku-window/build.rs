@@ -5,6 +5,7 @@ use std::env;
 
 fn main() {
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.h");
+    println!("cargo:rerun-if-changed=cpp/reveal_policy.h");
     println!("cargo:rerun-if-changed=cpp/renku_window_shim.cpp");
     println!("cargo:rerun-if-changed=cpp/renku_kit_bridge.cpp");
     println!("cargo:rerun-if-changed=cpp/renku_print_bridge.cpp");

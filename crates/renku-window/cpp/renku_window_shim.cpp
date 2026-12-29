@@ -4,6 +4,7 @@
  */
 
 #include "renku_window_shim.h"
+#include "reveal_policy.h"
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -423,7 +424,8 @@ public:
 					SetDrawingMode(B_OP_COPY);
 				DrawBitmap(fBitmap, overlap, overlap);
 			}
-			if (!fTransparent && !bmpBounds.Contains(updateRect)) {
+			if (renku_win::should_fill_resize_margin(fTransparent, fBorderless)
+				&& !bmpBounds.Contains(updateRect)) {
 				SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 				if (updateRect.right > bmpBounds.right) {
 					FillRect(BRect(
@@ -437,7 +439,8 @@ public:
 						updateRect.bottom));
 				}
 			}
-		} else if (!fTransparent && !fHasEverPresented.load(std::memory_order_acquire)) {
+		} else if (renku_win::should_fill_panel_fallback(fTransparent, fBorderless,
+				fHasEverPresented.load(std::memory_order_acquire))) {
 			SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 			FillRect(updateRect);
 		}
@@ -701,6 +704,10 @@ public:
 			allowBorderlessDrag, transparent, fQueue);
 		if (fView != nullptr) {
 			AddChild(fView);
+			// Clear BWindow's default pure-white fTopView background so Show()
+			// or resize can never flash white pixels before GPUI presents.
+			if (BView* topView = fView->Parent())
+				topView->SetViewColor(B_TRANSPARENT_COLOR);
 			if (!fAvoidFocus)
 				fView->MakeFocus(true);
 		}
@@ -723,18 +730,35 @@ public:
 	}
 
 	// Reveal the window atomically after Frame 1 has been rendered so users
-	// never see an uninitialized grey window flash before GPUI draws.
+	// never see an uninitialized white/grey WindowBuffer flash before GPUI draws.
 	// Caller must hold this BWindow's lock; Run() must already have started.
 	void EnsureShown()
 	{
 		if (fHasBeenShown.load(std::memory_order_acquire))
 			return;
-		fHasBeenShown.store(true, std::memory_order_release);
-		Show();
-		if (!IsHidden() && fView != nullptr && fView->HasFallbackBitmap()) {
-			fView->BlitBitmapNow();
+		const bool hasFallback = (fView != nullptr && fView->HasFallbackBitmap());
+		const BRect origFrame = Frame();
+		float offX = 0.0f;
+		if (renku_win::should_offscreen_preblit_on_reveal(false, hasFallback,
+				fScreenFrame.IsValid(), fScreenFrame.right, &offX)) {
+			MoveTo(offX, origFrame.top);
+			Show();
+			if (!IsHidden() && fView != nullptr && fView->HasFallbackBitmap()) {
+				fView->BlitBitmapNow();
+				Sync();
+			}
+			MoveTo(origFrame.left, origFrame.top);
 			Sync();
+		} else {
+			Show();
+			if (!IsHidden() && hasFallback) {
+				fView->BlitBitmapNow();
+				Sync();
+			}
 		}
+		fHasBeenShown.store(true, std::memory_order_release);
+		if (fScreenFrame.IsValid())
+			fWasFullyOnScreen = fScreenFrame.Contains(Frame());
 		if (!fAvoidFocus) {
 			Activate(true);
 			if (fView != nullptr)
@@ -868,8 +892,11 @@ public:
 private:
 	void _CheckScreenBoundary()
 	{
-		if (!fScreenFrame.IsValid())
+		if (!renku_win::should_check_screen_boundary(
+				fHasBeenShown.load(std::memory_order_acquire),
+				fScreenFrame.IsValid())) {
 			return;
+		}
 		bool nowOnScreen = fScreenFrame.Contains(Frame());
 		if (nowOnScreen != fWasFullyOnScreen) {
 			fWasFullyOnScreen = nowOnScreen;
