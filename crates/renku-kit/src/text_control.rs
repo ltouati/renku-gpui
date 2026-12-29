@@ -1,21 +1,130 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Authentic `BTextControl` / `BTextView` state & widget with:
-//! - Full cursor editing (`Left`, `Right`, `Home`, `End`, `Backspace`, `Delete`, insert at cursor)
-//! - 500 ms `BTextView::Pulse()` blinking caret (resets solid on any edit/move)
+//! Authentic Haiku `BTextControl` / `BTextView` state & widgets with:
+//! - Full cursor & selection editing (`Left`, `Right`, `Home`, `End`, word jump,
+//!   `Shift` selection extension, double-click word select, triple-click select-all,
+//!   proportional-font mouse click & drag selection via `WindowTextSystem::layout_line`)
+//! - 500 ms `BTextView::Pulse()` blinking caret (solid on edit/move, hidden while
+//!   text is selected, event-driven 0 Hz idle scheduling via `ensure_caret_blink`)
+//! - Bounded Undo/Redo stack (`Alt+Z` / `Shift+Alt+Z` / `Ctrl+Z` / `Ctrl+Y`) with
+//!   full buffer zeroization in `zeroize_clear`
+//! - Native Haiku `BTextView::_ShowContextMenu` right-click dropdown
+//!   (`Undo`, `Redo`, `Cut`, `Copy`, `Paste`, `Select all`)
 //! - Exact `HaikuControlLook::DrawTextControlBorder` 2-layer inset 3D border + focus ring
 
 use crate::frame::{FrameColors, bevel_frame, recessed_outer_frame};
+use crate::menu::{MenuItem, renku_popup_menu_items};
 use crate::theme::{ControlState, HaikuTheme, tint_color};
-use gpui::{Div, ParentElement, Styled, div, prelude::FluentBuilder, px, rgb};
-use std::time::Instant;
+use gpui::{
+    App, ClipboardItem, Context, CursorStyle, Div, ElementId, Hsla, InteractiveElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Stateful, Styled, TextRun, Window, canvas, div, prelude::FluentBuilder, px, rgb,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Native Haiku `BTextView::Pulse()` caret blink half-period (500,000 µs).
+pub const CARET_BLINK_INTERVAL_MS: u64 = 500;
+
+/// Maximum undo snapshots retained per `TextInputState`.
+const MAX_UNDO_HISTORY: usize = 64;
+
+/// Context menu actions matching Haiku `BTextView::_ShowContextMenu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextContextAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Localizable labels for the native Haiku `BTextView` right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextContextMenuLabels {
+    pub undo: String,
+    pub redo: String,
+    pub cut: String,
+    pub copy: String,
+    pub paste: String,
+    pub select_all: String,
+}
+
+impl Default for TextContextMenuLabels {
+    fn default() -> Self {
+        Self {
+            undo: "Undo".to_string(),
+            redo: "Redo".to_string(),
+            cut: "Cut".to_string(),
+            copy: "Copy".to_string(),
+            paste: "Paste".to_string(),
+            select_all: "Select all".to_string(),
+        }
+    }
+}
+
+/// Outcome returned by [`TextInputState::handle_key_down`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInputKeyResult {
+    /// Key was not consumed by text editing (e.g. `Enter`, `Escape`, `Tab`, `Up`, `Down`).
+    Ignored,
+    /// Caret or selection moved (view should redraw; text unchanged).
+    CursorMoved,
+    /// Text content changed (view should redraw and propagate change).
+    TextChanged,
+}
+
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    let cap = bytes.capacity();
+    bytes.clear();
+    bytes.resize(cap, 0);
+    std::hint::black_box(bytes.as_slice());
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Measures the exact character index nearest to horizontal offset `rel_x` (relative
+/// to the text origin) using GPUI's proportional-font `WindowTextSystem::layout_line`,
+/// matching Haiku's `BTextView::OffsetAt(BPoint)`.
+pub fn char_index_for_x(text: &str, font_size: f32, rel_x: f32, window: &Window) -> usize {
+    if text.is_empty() || !rel_x.is_finite() || rel_x <= 0.0 {
+        return 0;
+    }
+    let font = window.text_style().font();
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: Hsla::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window
+        .text_system()
+        .layout_line(text, px(font_size), &[run], None);
+    let byte_idx = layout.closest_index_for_x(px(rel_x)).min(text.len());
+    let safe_byte = text.floor_char_boundary(byte_idx);
+    text[..safe_byte].chars().count()
+}
 
 #[derive(Debug, Clone)]
 pub struct TextInputState {
     text: String,
     cursor_chars: usize,
+    selection_anchor: Option<usize>,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
     last_activity: Instant,
+    blink_scheduled_until: Option<Instant>,
+    dragging_selection: bool,
+    context_menu_pos: Option<(f32, f32)>,
+    text_origin_x: Rc<Cell<f32>>,
 }
 
 impl Default for TextInputState {
@@ -31,7 +140,14 @@ impl TextInputState {
         Self {
             text,
             cursor_chars,
+            selection_anchor: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             last_activity: Instant::now(),
+            blink_scheduled_until: None,
+            dragging_selection: false,
+            context_menu_pos: None,
+            text_origin_x: Rc::new(Cell::new(f32::NAN)),
         }
     }
 
@@ -43,12 +159,101 @@ impl TextInputState {
         self.text.is_empty()
     }
 
+    pub fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+
     pub fn cursor_char_index(&self) -> usize {
         self.cursor_chars
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.selection_anchor
+            .is_some_and(|anchor| anchor != self.cursor_chars)
+    }
+
+    /// Returns ordered `(start_char, end_char)` when a non-empty selection is active.
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor_chars {
+            return None;
+        }
+        let total = self.char_count();
+        let a = anchor.min(total);
+        let b = self.cursor_chars.min(total);
+        if a < b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    pub fn selected_text(&self) -> &str {
+        let Some((start, end)) = self.selection_range() else {
+            return "";
+        };
+        let s = self.byte_index_of_char(start);
+        let e = self.byte_index_of_char(end);
+        &self.text[s..e]
+    }
+
+    /// Splits text into `(before, selected, after)` slices for rendering.
+    /// When no selection is active, `selected` is `""` and `before`/`after` split at the caret.
+    pub fn split_for_render(&self) -> (&str, &str, &str) {
+        if let Some((start, end)) = self.selection_range() {
+            let sb = self.byte_index_of_char(start);
+            let eb = self.byte_index_of_char(end);
+            (&self.text[..sb], &self.text[sb..eb], &self.text[eb..])
+        } else {
+            let (before, after) = self.split_at_cursor();
+            (before, "", after)
+        }
+    }
+
+    /// Evaluates Haiku's 500 ms `BTextView::Pulse()` caret visibility at `elapsed_ms`.
+    pub fn caret_visible_at(&self, elapsed_ms: u128) -> bool {
+        if self.has_selection() {
+            return false;
+        }
+        ((elapsed_ms / u128::from(CARET_BLINK_INTERVAL_MS)) % 2) == 0
+    }
+
     pub fn caret_visible(&self) -> bool {
-        (self.last_activity.elapsed().as_millis() % 1000) < 650
+        self.caret_visible_at(self.last_activity.elapsed().as_millis())
+    }
+
+    /// Computes exact remaining duration until the next 500 ms caret blink flip.
+    pub fn next_blink_delay(&self) -> Duration {
+        let elapsed_ms = self.last_activity.elapsed().as_millis();
+        let interval = u128::from(CARET_BLINK_INTERVAL_MS);
+        let rem = (interval - (elapsed_ms % interval)).clamp(16, interval) as u64;
+        Duration::from_millis(rem)
+    }
+
+    pub fn reset_caret_blink(&mut self) {
+        self.last_activity = Instant::now();
+        self.blink_scheduled_until = None;
+    }
+
+    /// Schedules a single event-driven timer for the next 500 ms caret phase flip
+    /// while `focused && !self.has_selection()`. Consumes 0 Hz when unfocused or
+    /// when text is selected.
+    pub fn ensure_caret_blink<V: 'static>(&mut self, focused: bool, cx: &mut Context<V>) {
+        if !focused || self.has_selection() {
+            self.blink_scheduled_until = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(until) = self.blink_scheduled_until
+            && now < until
+        {
+            return;
+        }
+        let delay = self.next_blink_delay();
+        self.blink_scheduled_until = Some(now + delay);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |_v, cx| {
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn byte_index_of_char(&self, char_idx: usize) -> usize {
@@ -59,101 +264,343 @@ impl TextInputState {
             .unwrap_or(self.text.len())
     }
 
+    fn push_undo_snapshot(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(prev, _)| prev == &self.text)
+        {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            let mut dropped = self.undo_stack.remove(0);
+            zeroize_string(&mut dropped.0);
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor_chars));
+        for (mut s, _) in self.redo_stack.drain(..) {
+            zeroize_string(&mut s);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack
+            .push((std::mem::replace(&mut self.text, prev_text), self.cursor_chars));
+        self.cursor_chars = prev_cursor.min(self.char_count());
+        self.selection_anchor = None;
+        self.reset_caret_blink();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack
+            .push((std::mem::replace(&mut self.text, next_text), self.cursor_chars));
+        self.cursor_chars = next_cursor.min(self.char_count());
+        self.selection_anchor = None;
+        self.reset_caret_blink();
+        true
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn set_cursor(&mut self, char_idx: usize, extend_selection: bool) {
+        let clamped = char_idx.min(self.char_count());
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_chars);
+            }
+            self.cursor_chars = clamped;
+            if self.selection_anchor == Some(self.cursor_chars) {
+                self.selection_anchor = None;
+            }
+        } else {
+            self.cursor_chars = clamped;
+            self.selection_anchor = None;
+        }
+        self.reset_caret_blink();
+    }
+
+    pub fn select_range(&mut self, start_char: usize, end_char: usize) {
+        let total = self.char_count();
+        let s = start_char.min(total);
+        let e = end_char.min(total);
+        if s == e {
+            self.cursor_chars = s;
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some(s);
+            self.cursor_chars = e;
+        }
+        self.reset_caret_blink();
+    }
+
+    pub fn select_all(&mut self) {
+        let total = self.char_count();
+        if total == 0 {
+            self.cursor_chars = 0;
+            self.selection_anchor = None;
+        } else {
+            self.selection_anchor = Some(0);
+            self.cursor_chars = total;
+        }
+        self.reset_caret_blink();
+    }
+
+    /// Selects the word (or whitespace/punctuation run) around `char_idx`,
+    /// matching Haiku `BTextView` double-click selection.
+    pub fn select_word_at(&mut self, char_idx: usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        if chars.is_empty() {
+            self.cursor_chars = 0;
+            self.selection_anchor = None;
+            return;
+        }
+        let idx = char_idx.min(chars.len().saturating_sub(1));
+        let target = chars[idx];
+        let class = |c: char| -> u8 {
+            if c.is_whitespace() {
+                0
+            } else if is_word_char(c) {
+                1
+            } else {
+                2
+            }
+        };
+        let want = class(target);
+        let mut start = idx;
+        while start > 0 && class(chars[start - 1]) == want {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && class(chars[end]) == want {
+            end += 1;
+        }
+        self.select_range(start, end);
+    }
+
+    fn delete_selection_inner(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        let sb = self.byte_index_of_char(start);
+        let eb = self.byte_index_of_char(end);
+        self.text.replace_range(sb..eb, "");
+        self.cursor_chars = start;
+        self.selection_anchor = None;
+        true
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.delete_selection_inner();
+        self.reset_caret_blink();
+        true
+    }
+
+    pub fn copy(&self) -> Option<String> {
+        let sel = self.selected_text();
+        (!sel.is_empty()).then(|| sel.to_string())
+    }
+
+    pub fn cut(&mut self) -> Option<String> {
+        let copied = self.copy()?;
+        self.delete_selection();
+        Some(copied)
+    }
+
     pub fn insert_str(&mut self, s: &str) {
+        if s.is_empty() && !self.has_selection() {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.delete_selection_inner();
         let byte_pos = self.byte_index_of_char(self.cursor_chars);
         self.text.insert_str(byte_pos, s);
         self.cursor_chars += s.chars().count();
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
         if self.cursor_chars == 0 {
             return false;
         }
+        self.push_undo_snapshot();
         let end = self.byte_index_of_char(self.cursor_chars);
         let start = self.byte_index_of_char(self.cursor_chars - 1);
         self.text.replace_range(start..end, "");
         self.cursor_chars -= 1;
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
         true
     }
 
     pub fn delete(&mut self) -> bool {
-        let total = self.text.chars().count();
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        let total = self.char_count();
         if self.cursor_chars >= total {
             return false;
         }
+        self.push_undo_snapshot();
         let start = self.byte_index_of_char(self.cursor_chars);
         let end = self.byte_index_of_char(self.cursor_chars + 1);
         self.text.replace_range(start..end, "");
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
         true
     }
 
     pub fn move_left(&mut self) {
-        self.cursor_chars = self.cursor_chars.saturating_sub(1);
-        self.last_activity = Instant::now();
+        self.move_left_with_shift(false);
+    }
+
+    pub fn move_left_with_shift(&mut self, shift: bool) {
+        if !shift && let Some((start, _)) = self.selection_range() {
+            self.set_cursor(start, false);
+            return;
+        }
+        let next = self.cursor_chars.saturating_sub(1);
+        self.set_cursor(next, shift);
     }
 
     pub fn move_right(&mut self) {
-        let total = self.text.chars().count();
-        self.cursor_chars = (self.cursor_chars + 1).min(total);
-        self.last_activity = Instant::now();
+        self.move_right_with_shift(false);
+    }
+
+    pub fn move_right_with_shift(&mut self, shift: bool) {
+        if !shift && let Some((_, end)) = self.selection_range() {
+            self.set_cursor(end, false);
+            return;
+        }
+        let total = self.char_count();
+        let next = (self.cursor_chars + 1).min(total);
+        self.set_cursor(next, shift);
     }
 
     pub fn move_home(&mut self) {
-        self.cursor_chars = 0;
-        self.last_activity = Instant::now();
+        self.move_home_with_shift(false);
+    }
+
+    pub fn move_home_with_shift(&mut self, shift: bool) {
+        self.set_cursor(0, shift);
     }
 
     pub fn move_end(&mut self) {
-        self.cursor_chars = self.text.chars().count();
-        self.last_activity = Instant::now();
+        self.move_end_with_shift(false);
+    }
+
+    pub fn move_end_with_shift(&mut self, shift: bool) {
+        let total = self.char_count();
+        self.set_cursor(total, shift);
+    }
+
+    pub fn move_word_left(&mut self, shift: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut idx = self.cursor_chars.min(chars.len());
+        while idx > 0 && !is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        while idx > 0 && is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        self.set_cursor(idx, shift);
+    }
+
+    pub fn move_word_right(&mut self, shift: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut idx = self.cursor_chars.min(len);
+        while idx < len && is_word_char(chars[idx]) {
+            idx += 1;
+        }
+        while idx < len && !is_word_char(chars[idx]) {
+            idx += 1;
+        }
+        self.set_cursor(idx, shift);
     }
 
     pub fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.push_undo_snapshot();
+        }
         self.text.clear();
         self.cursor_chars = 0;
-        self.last_activity = Instant::now();
+        self.selection_anchor = None;
+        self.reset_caret_blink();
     }
 
-    /// Overwrites the full allocated UTF-8 byte buffer with zeroes before
-    /// releasing it so sensitive inputs (e.g. Wi-Fi passphrases) do not linger
-    /// in heap memory or spare capacity after edits.
+    /// Overwrites the full allocated UTF-8 byte buffer (including undo/redo
+    /// history) with zeroes before releasing it so sensitive inputs (e.g.
+    /// Wi-Fi passphrases or passwords) do not linger in heap memory.
     pub fn zeroize_clear(&mut self) {
-        let mut bytes = std::mem::take(&mut self.text).into_bytes();
-        let cap = bytes.capacity();
-        bytes.clear();
-        bytes.resize(cap, 0);
-        std::hint::black_box(bytes.as_slice());
-        drop(bytes);
+        zeroize_string(&mut self.text);
+        for (mut s, _) in self.undo_stack.drain(..) {
+            zeroize_string(&mut s);
+        }
+        for (mut s, _) in self.redo_stack.drain(..) {
+            zeroize_string(&mut s);
+        }
         self.cursor_chars = 0;
-        self.last_activity = Instant::now();
+        self.selection_anchor = None;
+        self.dragging_selection = false;
+        self.context_menu_pos = None;
+        self.reset_caret_blink();
     }
 
     pub fn delete_to_start(&mut self) -> bool {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
         if self.cursor_chars == 0 {
             return false;
         }
+        self.push_undo_snapshot();
         let end = self.byte_index_of_char(self.cursor_chars);
         self.text.replace_range(0..end, "");
         self.cursor_chars = 0;
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
         true
     }
 
     pub fn delete_to_end(&mut self) -> bool {
-        let total = self.text.chars().count();
+        if self.has_selection() {
+            return self.delete_selection();
+        }
+        let total = self.char_count();
         if self.cursor_chars >= total {
             return false;
         }
+        self.push_undo_snapshot();
         let start = self.byte_index_of_char(self.cursor_chars);
         self.text.truncate(start);
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
         true
     }
 
     pub fn delete_prev_word(&mut self) -> bool {
+        if self.has_selection() {
+            return self.delete_selection();
+        }
         if self.cursor_chars == 0 {
             return false;
         }
@@ -181,9 +628,10 @@ impl TextInputState {
         if removed_chars == 0 {
             return false;
         }
+        self.push_undo_snapshot();
         self.text.replace_range(start..end, "");
         self.cursor_chars = self.cursor_chars.saturating_sub(removed_chars);
-        self.last_activity = Instant::now();
+        self.reset_caret_blink();
         true
     }
 
@@ -215,6 +663,302 @@ impl TextInputState {
         let byte_pos = self.byte_index_of_char(self.cursor_chars);
         self.text.split_at(byte_pos)
     }
+
+    pub fn context_menu_pos(&self) -> Option<(f32, f32)> {
+        self.context_menu_pos
+    }
+
+    pub fn open_context_menu(&mut self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() {
+            self.context_menu_pos = Some((x.max(4.0), y.max(4.0)));
+        }
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu_pos = None;
+    }
+
+    pub fn is_dragging_selection(&self) -> bool {
+        self.dragging_selection
+    }
+
+    /// Builds the exact native Haiku `BTextView::_ShowContextMenu` item list
+    /// (`Undo`, `Redo`, `---`, `Cut`, `Copy`, `Paste`, `---`, `Select all`).
+    pub fn context_menu_items(
+        &self,
+        editable: bool,
+        has_clipboard: bool,
+        labels: &TextContextMenuLabels,
+    ) -> Vec<(MenuItem, Option<TextContextAction>)> {
+        let has_sel = self.has_selection();
+        let all_selected = self
+            .selection_range()
+            .is_some_and(|(s, e)| s == 0 && e == self.char_count());
+        vec![
+            (
+                MenuItem::action(&labels.undo)
+                    .with_shortcut("Alt+Z")
+                    .with_enabled(editable && self.can_undo()),
+                Some(TextContextAction::Undo),
+            ),
+            (
+                MenuItem::action(&labels.redo)
+                    .with_shortcut("Shift+Alt+Z")
+                    .with_enabled(editable && self.can_redo()),
+                Some(TextContextAction::Redo),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(&labels.cut)
+                    .with_shortcut("Alt+X")
+                    .with_enabled(editable && has_sel),
+                Some(TextContextAction::Cut),
+            ),
+            (
+                MenuItem::action(&labels.copy)
+                    .with_shortcut("Alt+C")
+                    .with_enabled(has_sel),
+                Some(TextContextAction::Copy),
+            ),
+            (
+                MenuItem::action(&labels.paste)
+                    .with_shortcut("Alt+V")
+                    .with_enabled(editable && has_clipboard),
+                Some(TextContextAction::Paste),
+            ),
+            (MenuItem::Separator, None),
+            (
+                MenuItem::action(&labels.select_all)
+                    .with_shortcut("Alt+A")
+                    .with_enabled(!self.is_empty() && !all_selected),
+                Some(TextContextAction::SelectAll),
+            ),
+        ]
+    }
+
+    /// Applies a context menu action, returning `(text_changed, optional_clipboard_write)`.
+    pub fn apply_context_action(
+        &mut self,
+        action: TextContextAction,
+        clipboard_text: Option<&str>,
+    ) -> (bool, Option<String>) {
+        self.context_menu_pos = None;
+        match action {
+            TextContextAction::Undo => (self.undo(), None),
+            TextContextAction::Redo => (self.redo(), None),
+            TextContextAction::Cut => match self.cut() {
+                Some(s) => (true, Some(s)),
+                None => (false, None),
+            },
+            TextContextAction::Copy => (false, self.copy()),
+            TextContextAction::Paste => {
+                let changed = clipboard_text
+                    .is_some_and(|t| self.insert_sanitized_single_line(t));
+                (changed, None)
+            }
+            TextContextAction::SelectAll => {
+                self.select_all();
+                (false, None)
+            }
+        }
+    }
+
+    /// Handles left-click caret placement, `Shift+Click` selection extension,
+    /// double-click word selection, triple-click select-all, and drag-select start.
+    pub fn handle_mouse_down(&mut self, ev: &MouseDownEvent, font_size: f32, window: &Window) {
+        self.context_menu_pos = None;
+        let mx: f32 = ev.position.x.into();
+        let origin_x = self.text_origin_x.get();
+        let idx = if origin_x.is_finite() && mx.is_finite() {
+            char_index_for_x(&self.text, font_size, mx - origin_x, window)
+        } else {
+            self.char_count()
+        };
+
+        match ev.click_count {
+            c if c >= 3 => {
+                self.select_all();
+                self.dragging_selection = false;
+            }
+            2 => {
+                self.select_word_at(idx);
+                self.dragging_selection = false;
+            }
+            _ => {
+                self.set_cursor(idx, ev.modifiers.shift);
+                self.dragging_selection = true;
+            }
+        }
+    }
+
+    /// Extends drag selection while left button is held. Returns `true` if cursor/selection changed.
+    pub fn handle_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        font_size: f32,
+        window: &Window,
+    ) -> bool {
+        if !self.dragging_selection {
+            return false;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.dragging_selection = false;
+            return false;
+        }
+        let mx: f32 = ev.position.x.into();
+        let origin_x = self.text_origin_x.get();
+        if !(origin_x.is_finite() && mx.is_finite()) {
+            return false;
+        }
+        let idx = char_index_for_x(&self.text, font_size, mx - origin_x, window);
+        if idx == self.cursor_chars {
+            return false;
+        }
+        self.set_cursor(idx, true);
+        true
+    }
+
+    pub fn handle_mouse_up(&mut self) {
+        self.dragging_selection = false;
+    }
+
+    /// Unified native Haiku keyboard handler for single-line `BTextControl` inputs
+    /// (`Left`/`Right`/`Home`/`End`, `Shift` selection, `Ctrl/Alt` word jumps,
+    /// `Alt/Ctrl + A/C/X/V/Z`, `Shift+Alt+Z`/`Ctrl+Y`, `Backspace`/`Delete`, and typing).
+    pub fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut App) -> TextInputKeyResult {
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+        let cmd_mod = mods.alt || mods.control || mods.platform;
+
+        if cmd_mod {
+            match key {
+                "a" => {
+                    self.select_all();
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "c" => {
+                    if let Some(txt) = self.copy() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    }
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "x" => {
+                    if let Some(txt) = self.cut() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        return TextInputKeyResult::TextChanged;
+                    }
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(txt) = item.text()
+                        && self.insert_sanitized_single_line(&txt)
+                    {
+                        return TextInputKeyResult::TextChanged;
+                    }
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "z" if mods.shift => {
+                    return if self.redo() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                "z" => {
+                    return if self.undo() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                "y" => {
+                    return if self.redo() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                "left" => {
+                    self.move_word_left(mods.shift);
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "right" => {
+                    self.move_word_right(mods.shift);
+                    return TextInputKeyResult::CursorMoved;
+                }
+                "u" if mods.control => {
+                    return if self.delete_to_start() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                "k" if mods.control => {
+                    return if self.delete_to_end() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                "w" if mods.control => {
+                    return if self.delete_prev_word() {
+                        TextInputKeyResult::TextChanged
+                    } else {
+                        TextInputKeyResult::CursorMoved
+                    };
+                }
+                _ => return TextInputKeyResult::Ignored,
+            }
+        }
+
+        match key {
+            "left" => {
+                self.move_left_with_shift(mods.shift);
+                TextInputKeyResult::CursorMoved
+            }
+            "right" => {
+                self.move_right_with_shift(mods.shift);
+                TextInputKeyResult::CursorMoved
+            }
+            "home" => {
+                self.move_home_with_shift(mods.shift);
+                TextInputKeyResult::CursorMoved
+            }
+            "end" => {
+                self.move_end_with_shift(mods.shift);
+                TextInputKeyResult::CursorMoved
+            }
+            "backspace" => {
+                if self.backspace() {
+                    TextInputKeyResult::TextChanged
+                } else {
+                    TextInputKeyResult::CursorMoved
+                }
+            }
+            "delete" => {
+                if self.delete() {
+                    TextInputKeyResult::TextChanged
+                } else {
+                    TextInputKeyResult::CursorMoved
+                }
+            }
+            "enter" | "return" | "escape" | "up" | "down" | "pageup" | "pagedown" | "tab" => {
+                TextInputKeyResult::Ignored
+            }
+            _ => {
+                if let Some(ch) = ev.keystroke.key_char.as_deref()
+                    && !ch.is_empty()
+                    && ch.chars().all(|c| !c.is_control())
+                {
+                    self.insert_str(ch);
+                    TextInputKeyResult::TextChanged
+                } else {
+                    TextInputKeyResult::Ignored
+                }
+            }
+        }
+    }
 }
 
 /// Render an authentic Haiku `BTextControl` with `HaikuControlLook::DrawTextControlBorder`.
@@ -235,7 +979,7 @@ pub fn renku_text_control(
 }
 
 /// Render an authentic Haiku `BTextControl` with full `ControlState` support
-/// (normal, focused, disabled).
+/// (normal, focused, disabled), blinking caret, and native selection highlight.
 pub fn renku_text_control_with_state(
     theme: &HaikuTheme,
     state: &TextInputState,
@@ -261,16 +1005,31 @@ pub fn renku_text_control_with_state(
     } else {
         tint_color(theme.panel_bg, 1.38)
     };
-    let caret_visible = ctrl_state.enabled && ctrl_state.focused && state.caret_visible();
-    let (before, after) = state.split_at_cursor();
+    let has_sel = ctrl_state.enabled && ctrl_state.focused && state.has_selection();
+    let caret_visible =
+        ctrl_state.enabled && ctrl_state.focused && !has_sel && state.caret_visible();
+    let (before, selected, after) = state.split_for_render();
+    let origin_slot = state.text_origin_x.clone();
+
+    let origin_tracker = canvas(
+        move |bounds, _w, _cx| {
+            let x: f32 = bounds.origin.x.into();
+            origin_slot.set(x);
+        },
+        |_bounds, (), _w, _cx| {},
+    )
+    .absolute()
+    .inset_0();
 
     let field_content = if state.is_empty() {
         div()
             .flex_1()
+            .relative()
             .flex()
             .flex_row()
             .items_center()
             .overflow_hidden()
+            .child(origin_tracker)
             .child(
                 div()
                     .w(px(1.0))
@@ -285,26 +1044,64 @@ pub fn renku_text_control_with_state(
                     .text_color(rgb(tint_color(theme.doc_text, 0.52)))
                     .child(placeholder.to_string()),
             )
-    } else {
+    } else if has_sel {
         div()
             .flex_1()
+            .relative()
             .flex()
             .flex_row()
             .items_center()
             .overflow_hidden()
+            .child(origin_tracker)
+            .when(!before.is_empty(), |row| {
+                row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(font_size))
+                        .text_color(rgb(fg_col))
+                        .child(before.to_string()),
+                )
+            })
             .child(
                 div()
                     .whitespace_nowrap()
+                    .bg(rgb(theme.list_selected_bg))
                     .text_size(px(font_size))
-                    .text_color(rgb(fg_col))
-                    .child(before.to_string()),
+                    .text_color(rgb(theme.list_selected_text))
+                    .child(selected.to_string()),
             )
+            .when(!after.is_empty(), |row| {
+                row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(font_size))
+                        .text_color(rgb(fg_col))
+                        .child(after.to_string()),
+                )
+            })
+    } else {
+        div()
+            .flex_1()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .overflow_hidden()
+            .child(origin_tracker)
+            .when(!before.is_empty(), |row| {
+                row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(font_size))
+                        .text_color(rgb(fg_col))
+                        .child(before.to_string()),
+                )
+            })
             .child(
                 div()
                     .w(px(1.0))
                     .h(px(font_size + 2.0))
-                    .when(caret_visible, |c| c.bg(rgb(theme.doc_text)))
-                    .mx(px(1.0)),
+                    .when(caret_visible, |c| c.bg(rgb(theme.doc_text))),
             )
             .when(!after.is_empty(), |row| {
                 row.child(
@@ -336,6 +1133,7 @@ pub fn renku_text_control_with_state(
     div()
         .w_full()
         .h(px((font_size + 14.0).ceil()))
+        .when(ctrl_state.enabled, |d| d.cursor(CursorStyle::IBeam))
         .child(recessed_outer_frame(
             theme,
             ctrl_state.enabled,
@@ -343,9 +1141,106 @@ pub fn renku_text_control_with_state(
         ))
 }
 
+/// Interactive Haiku `BTextControl` wiring left-click/drag/double/triple-click
+/// selection and right-click context menu opening cleanly onto `renku_text_control_with_state`.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_text_control_interactive<FL, FM, FU, FR>(
+    id: impl Into<ElementId>,
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    placeholder: &str,
+    font_size: f32,
+    ctrl_state: ControlState,
+    trailing: Option<Div>,
+    on_left_down: FL,
+    on_mouse_move: FM,
+    on_left_up: FU,
+    on_right_down: FR,
+) -> Stateful<Div>
+where
+    FL: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    FM: Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+    FU: Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    FR: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+{
+    let base = renku_text_control_with_state(theme, state, placeholder, font_size, ctrl_state, trailing);
+    let mut wrap = div().id(id).w_full().child(base);
+    if ctrl_state.enabled {
+        wrap = wrap
+            .on_mouse_down(MouseButton::Left, on_left_down)
+            .on_mouse_move(on_mouse_move)
+            .on_mouse_up(MouseButton::Left, on_left_up)
+            .on_mouse_down(MouseButton::Right, on_right_down);
+    }
+    wrap
+}
+
+/// Renders the native Haiku `BTextView::_ShowContextMenu` dropdown popup with an
+/// occluding dismiss backdrop when `state.context_menu_pos()` is `Some((x, y))`.
+#[allow(clippy::too_many_arguments)]
+pub fn renku_text_context_menu<FD, FA>(
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    editable: bool,
+    has_clipboard: bool,
+    labels: &TextContextMenuLabels,
+    on_dismiss: FD,
+    on_action: FA,
+) -> Option<Div>
+where
+    FD: Fn(&MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    FA: Fn(TextContextAction, &mut Window, &mut App) + Clone + 'static,
+{
+    let (x, y) = state.context_menu_pos()?;
+    let pairs = state.context_menu_items(editable, has_clipboard, labels);
+    let items: Vec<MenuItem> = pairs.iter().map(|(m, _)| m.clone()).collect();
+    let actions: Vec<Option<TextContextAction>> = pairs.into_iter().map(|(_, a)| a).collect();
+    let dismiss_r = on_dismiss.clone();
+    let width = (theme.plain_font_size * 15.5).clamp(176.0, 260.0);
+
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("renku-text-ctx-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, on_dismiss)
+                    .on_mouse_down(MouseButton::Right, dismiss_r),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .child(renku_popup_menu_items(
+                        theme,
+                        &items,
+                        None,
+                        width,
+                        move |idx, _ev, window, cx| {
+                            if let Some(Some(act)) = actions.get(idx).copied() {
+                                on_action(act, window, cx);
+                            }
+                        },
+                    )),
+            ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_menu_enabled(item: &MenuItem) -> bool {
+        match item {
+            MenuItem::Action { enabled, .. } | MenuItem::Submenu { enabled, .. } => *enabled,
+            MenuItem::Separator => false,
+        }
+    }
 
     #[test]
     fn supports_mid_string_cursor_editing_and_navigation() {
@@ -394,7 +1289,7 @@ mod tests {
     fn text_control_builds_for_empty_populated_focused_disabled_and_trailing() {
         let t = HaikuTheme::default();
         let empty = TextInputState::new("");
-        let filled = TextInputState::new("hello world");
+        let mut filled = TextInputState::new("hello world");
         for state in [
             ControlState::NORMAL,
             ControlState::FOCUSED,
@@ -410,6 +1305,7 @@ mod tests {
                 Some(div()),
             );
         }
+        filled.select_range(0, 5);
         let _ = renku_text_control(&t, &filled, "", 12.0, true, None);
         let _ = renku_text_control(&t, &empty, "Hint", 12.0, false, None);
     }
@@ -446,5 +1342,125 @@ mod tests {
         secret.zeroize_clear();
         assert!(secret.is_empty());
         assert_eq!(secret.cursor_char_index(), 0);
+    }
+
+    #[test]
+    fn supports_selection_word_select_and_selection_replacement() {
+        let mut s = TextInputState::new("Hello RenkuOS world");
+        assert!(!s.has_selection());
+        assert_eq!(s.split_for_render(), ("Hello RenkuOS world", "", ""));
+
+        // Shift+Left selects trailing characters
+        for _ in 0..5 {
+            s.move_left_with_shift(true);
+        }
+        assert!(s.has_selection());
+        assert_eq!(s.selected_text(), "world");
+        assert_eq!(s.split_for_render(), ("Hello RenkuOS ", "world", ""));
+        // Haiku BTextView hides blinking caret while a selection is active
+        assert!(!s.caret_visible());
+
+        // Typing replaces active selection
+        s.insert_str("Haiku");
+        assert_eq!(s.text(), "Hello RenkuOS Haiku");
+        assert!(!s.has_selection());
+        assert!(s.caret_visible());
+
+        // Double-click word selection
+        s.select_word_at(8); // inside "RenkuOS"
+        assert_eq!(s.selected_text(), "RenkuOS");
+
+        // Non-shift Left collapses selection to start
+        s.move_left();
+        assert!(!s.has_selection());
+        assert_eq!(s.cursor_char_index(), 6);
+
+        // Select all & Cut/Copy
+        s.select_all();
+        assert_eq!(s.selected_text(), "Hello RenkuOS Haiku");
+        assert_eq!(s.copy().as_deref(), Some("Hello RenkuOS Haiku"));
+        assert_eq!(s.cut().as_deref(), Some("Hello RenkuOS Haiku"));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn supports_word_navigation_and_undo_redo_with_secret_zeroize() {
+        let mut s = TextInputState::new("one two three");
+        s.move_word_left(false);
+        assert_eq!(s.cursor_char_index(), 8); // start of "three"
+        s.move_word_left(true);
+        assert_eq!(s.selected_text(), "two ");
+        s.insert_str("TWO ");
+        assert_eq!(s.text(), "one TWO three");
+
+        assert!(s.can_undo());
+        assert!(!s.can_redo());
+        assert!(s.undo());
+        assert_eq!(s.text(), "one two three");
+        assert!(s.can_redo());
+        assert!(s.redo());
+        assert_eq!(s.text(), "one TWO three");
+
+        // zeroize_clear must wipe undo/redo history too
+        s.zeroize_clear();
+        assert!(!s.can_undo());
+        assert!(!s.can_redo());
+    }
+
+    #[test]
+    fn haiku_context_menu_items_and_actions_match_btextview_rules() {
+        let mut s = TextInputState::new("RenkuOS");
+        let labels = TextContextMenuLabels::default();
+
+        // No undo, no selection, clipboard empty
+        let items = s.context_menu_items(true, false, &labels);
+        assert_eq!(items.len(), 8); // Undo, Redo, Sep, Cut, Copy, Paste, Sep, Select all
+        assert!(!is_menu_enabled(&items[0].0)); // Undo
+        assert!(!is_menu_enabled(&items[1].0)); // Redo
+        assert!(!is_menu_enabled(&items[3].0)); // Cut
+        assert!(!is_menu_enabled(&items[4].0)); // Copy
+        assert!(!is_menu_enabled(&items[5].0)); // Paste
+        assert!(is_menu_enabled(&items[7].0)); // Select all
+
+        // Select all via context menu -> Cut/Copy enabled, Select all disabled
+        let (changed, clip) = s.apply_context_action(TextContextAction::SelectAll, None);
+        assert!(!changed);
+        assert!(clip.is_none());
+        let items2 = s.context_menu_items(true, true, &labels);
+        assert!(is_menu_enabled(&items2[3].0)); // Cut
+        assert!(is_menu_enabled(&items2[4].0)); // Copy
+        assert!(is_menu_enabled(&items2[5].0)); // Paste
+        assert!(!is_menu_enabled(&items2[7].0)); // Select all (already all selected)
+
+        // Cut via context menu copies text and empties input
+        let (changed, clip) = s.apply_context_action(TextContextAction::Cut, None);
+        assert!(changed);
+        assert_eq!(clip.as_deref(), Some("RenkuOS"));
+        assert!(s.is_empty());
+
+        // Paste via context menu inserts sanitized single line
+        let (changed, _) = s.apply_context_action(TextContextAction::Paste, Some("Haiku\nOS"));
+        assert!(changed);
+        assert_eq!(s.text(), "Haiku OS");
+
+        // Undo via context menu restores previous state
+        let (changed, _) = s.apply_context_action(TextContextAction::Undo, None);
+        assert!(changed);
+        assert!(s.is_empty());
+
+        // Context menu renders cleanly when opened
+        s.open_context_menu(24.0, 48.0);
+        let t = HaikuTheme::default();
+        assert!(renku_text_context_menu(&t, &s, true, true, &labels, |_, _, _| {}, |_, _, _| {}).is_some());
+    }
+
+    #[test]
+    fn caret_blink_follows_haiku_500ms_pulse_cadence() {
+        let s = TextInputState::new("abc");
+        assert!(s.caret_visible_at(0));
+        assert!(s.caret_visible_at(499));
+        assert!(!s.caret_visible_at(500));
+        assert!(!s.caret_visible_at(999));
+        assert!(s.caret_visible_at(1000));
     }
 }

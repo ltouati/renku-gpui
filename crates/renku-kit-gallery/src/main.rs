@@ -9,17 +9,19 @@
 //! `BScrollBar`, `BBox`, `BSeparatorView`, `BAlert`) using live Haiku system colors.
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent,
-    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    App, AppContext, Application, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, ScrollEvent, Styled, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, px, rgb, size,
 };
 use gpui_renku::RenkuPlatform;
 use renku_kit::{
-    AlertState, AlertType, B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, MenuFieldState, MenuItem,
-    OutlineListState, OutlineNode, ScrollBarState, StatusBarState, TabViewState, TextInputState,
-    renku_alert_modal, renku_button, renku_checkbox, renku_labeled_box,
-    renku_menu_field, renku_outline_list, renku_radio_button, renku_separator, renku_slider,
-    renku_status_bar, renku_tab_view, renku_text_control, renku_vertical_scrollbar, tint_color,
+    AlertState, AlertType, B_DARKEN_2_TINT, ButtonStyle, ControlState, HaikuTheme, MenuFieldState,
+    MenuItem, OutlineListState, OutlineNode, ScrollBarState, StatusBarState, TabViewState,
+    TextContextMenuLabels, TextInputKeyResult, TextInputState, renku_alert_modal, renku_button,
+    renku_checkbox, renku_labeled_box, renku_menu_field, renku_outline_list, renku_radio_button,
+    renku_separator, renku_slider, renku_status_bar, renku_tab_view, renku_text_context_menu,
+    renku_text_control_interactive, renku_vertical_scrollbar, tint_color,
 };
 
 struct GalleryApp {
@@ -168,46 +170,13 @@ impl GalleryApp {
         }
 
         if self.tabs.selected == 0 {
-            let handled = match key {
-                "backspace" => {
-                    self.input.backspace();
-                    true
-                }
-                "delete" => {
-                    self.input.delete();
-                    true
-                }
-                "left" => {
-                    self.input.move_left();
-                    true
-                }
-                "right" => {
-                    self.input.move_right();
-                    true
-                }
-                "home" => {
-                    self.input.move_home();
-                    true
-                }
-                "end" => {
-                    self.input.move_end();
-                    true
-                }
-                _ => {
-                    if let Some(ch) = ev.keystroke.key_char.as_deref()
-                        && !ev.keystroke.modifiers.control
-                        && !ev.keystroke.modifiers.platform
-                        && !ev.keystroke.modifiers.alt
-                        && ch.chars().all(|c| !c.is_control())
-                    {
-                        self.input.insert_str(ch);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if handled {
+            if key == "escape" && self.input.context_menu_pos().is_some() {
+                self.input.close_context_menu();
+                cx.notify();
+                return;
+            }
+            if self.input.handle_key_down(ev, cx) != TextInputKeyResult::Ignored {
+                self.input.close_context_menu();
                 cx.notify();
             }
         }
@@ -233,11 +202,14 @@ impl GalleryApp {
     fn on_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let m = self.theme.metrics();
+        if self.input.handle_mouse_move(ev, m.plain_font, window) {
+            cx.notify();
+        }
         if self.scrollbar.is_dragging() {
-            let m = self.theme.metrics();
             let row_h = (m.plain_font + 12.0).ceil();
             let total_h = row_h * (self.scrollbar.visible_items as f32);
             let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
@@ -253,6 +225,10 @@ impl GalleryApp {
     }
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.is_dragging_selection() {
+            self.input.handle_mouse_up();
+            cx.notify();
+        }
         if self.scrollbar.is_dragging() {
             self.scrollbar.end_drag();
             cx.notify();
@@ -266,13 +242,33 @@ impl GalleryApp {
         let no_text = self.no_text;
         let lbl = |s: String| -> String { if no_text { String::new() } else { s } };
 
-        let text_ctrl = renku_text_control(
+        let font_sz = m.plain_font;
+        let text_ctrl = renku_text_control_interactive(
+            "gallery-text-input",
             &t,
             &self.input,
             if no_text { "" } else { "Type text here..." },
-            m.plain_font,
-            true,
+            font_sz,
+            ControlState::FOCUSED,
             None,
+            cx.listener(move |this, ev, window, cx| {
+                this.input.handle_mouse_down(ev, font_sz, window);
+                cx.notify();
+            }),
+            cx.listener(move |this, ev, window, cx| {
+                if this.input.handle_mouse_move(ev, font_sz, window) {
+                    cx.notify();
+                }
+            }),
+            cx.listener(|this, _ev, _window, cx| {
+                this.input.handle_mouse_up();
+                cx.notify();
+            }),
+            cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                this.input
+                    .open_context_menu(f32::from(ev.position.x), f32::from(ev.position.y));
+                cx.notify();
+            }),
         );
 
         let clear_btn = renku_button(
@@ -759,9 +755,8 @@ impl GalleryApp {
 impl Render for GalleryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         renku_kit::flush_evicted_kit_images(window, cx);
-        if self.tabs.selected == 0 && !self.alert.visible {
-            window.request_animation_frame();
-        }
+        self.input
+            .ensure_caret_blink(self.tabs.selected == 0 && !self.alert.visible, cx);
         let t = self.theme;
         let m = t.metrics();
 
@@ -798,6 +793,43 @@ impl Render for GalleryApp {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(tab_view);
+
+        if self.tabs.selected == 0 && !self.alert.visible {
+            let has_clip = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|s| !s.is_empty());
+            let labels = TextContextMenuLabels::default();
+            let e_dismiss = cx.entity().clone();
+            let e_act = cx.entity().clone();
+            if let Some(ctx_menu) = renku_text_context_menu(
+                &t,
+                &self.input,
+                true,
+                has_clip,
+                &labels,
+                move |_ev, _w, cx| {
+                    e_dismiss.update(cx, |this, cx| {
+                        this.input.close_context_menu();
+                        cx.notify();
+                    });
+                },
+                move |action, _w, cx| {
+                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let write_clip = e_act.update(cx, |this, cx| {
+                        let (_changed, out_clip) =
+                            this.input.apply_context_action(action, clip.as_deref());
+                        cx.notify();
+                        out_clip
+                    });
+                    if let Some(text) = write_clip {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                },
+            ) {
+                root = root.child(ctx_menu);
+            }
+        }
 
         if self.alert.visible {
             let e_alert = cx.entity().clone();
