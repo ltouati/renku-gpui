@@ -247,12 +247,20 @@ E2E_CASES_FILE="${RENKU_E2E_OUT:-/tmp}/cases.tsv"
 E2E_PASS_COUNT=0
 E2E_FAIL_COUNT=0
 
+e2e_serial() {
+  if [ -w /dev/ports/pc_serial1 ]; then
+    printf '%s\n' "$*" > /dev/ports/pc_serial1 2>/dev/null || true
+  fi
+}
+
 e2e_pass() {
   local name="$1"
   local dur="${2:-0}"
   E2E_PASS_COUNT=$((E2E_PASS_COUNT + 1))
   printf '  ✓ PASS: %s (%ss)\n' "$name" "$dur"
+  e2e_serial "  ✓ PASS: $name (${dur}s)"
   printf 'PASS\t%s\t%s\n' "$name" "$dur" >> "$E2E_CASES_FILE"
+  sync 2>/dev/null || true
 }
 
 e2e_fail() {
@@ -260,7 +268,9 @@ e2e_fail() {
   local dur="${2:-0}"
   E2E_FAIL_COUNT=$((E2E_FAIL_COUNT + 1))
   printf '  ✗ FAIL: %s (%ss)\n' "$name" "$dur"
+  e2e_serial "  ✗ FAIL: $name (${dur}s)"
   printf 'FAIL\t%s\t%s\n' "$name" "$dur" >> "$E2E_CASES_FILE"
+  sync 2>/dev/null || true
 }
 
 # Run a named E2E test case function/command in an isolated subshell, recording
@@ -270,6 +280,7 @@ e2e_run() {
   local name="$1"
   shift
   printf '▶ Running: %s\n' "$name"
+  e2e_serial "▶ Running: $name"
   local t0 rc=0
   t0="$(date +%s)"
   set +e
