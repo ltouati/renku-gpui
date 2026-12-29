@@ -59,12 +59,33 @@ enum MainCommand {
 
 struct MainChannelState {
     queue: VecDeque<MainCommand>,
+    woken: bool,
     closed: bool,
 }
 
 struct MainChannel {
     state: Mutex<MainChannelState>,
     notify: Condvar,
+}
+
+/// Thread-safe handle that wakes a sleeping `MainLoopInbox` when an external
+/// event source (native `BWindow` looper, GPUI `frame_waker`, etc.) has work.
+#[derive(Clone)]
+pub struct MainLoopWaker {
+    channel: Arc<MainChannel>,
+}
+
+impl MainLoopWaker {
+    pub fn wake(&self) {
+        {
+            let mut st = self.channel.state.lock();
+            if st.closed {
+                return;
+            }
+            st.woken = true;
+        }
+        self.channel.notify.notify_one();
+    }
 }
 
 /// Exclusively main-thread-owned inbox and timer wheel (zero locks on the
@@ -127,16 +148,46 @@ impl MainLoopInbox {
         self.timers.len()
     }
 
+    /// Returns a cloneable, thread-safe waker that unblocks `wait_for_work*`.
+    pub fn waker(&self) -> MainLoopWaker {
+        MainLoopWaker {
+            channel: Arc::clone(&self.channel),
+        }
+    }
+
+    /// Clears the sticky external wakeup flag at the start of a main-loop tick
+    /// so any wakeup arriving during the tick prevents the next idle sleep.
+    pub fn clear_woken(&mut self) {
+        let mut st = self.channel.state.lock();
+        st.woken = false;
+    }
+
     /// Blocks up to `timeout`, waking immediately when any background task
-    /// posts a runnable or timer to the main-thread inbox.
+    /// posts a runnable/timer or an external `MainLoopWaker` fires.
     pub fn wait_for_work(&mut self, timeout: Duration) {
-        if !self.ready.is_empty() || timeout.is_zero() {
+        self.wait_for_work_opt(Some(timeout));
+    }
+
+    /// Blocks until `timeout` (or indefinitely when `None`), waking immediately
+    /// when any runnable, timer, or external `MainLoopWaker` fires.
+    pub fn wait_for_work_opt(&mut self, timeout: Option<Duration>) {
+        if !self.ready.is_empty() || matches!(timeout, Some(d) if d.is_zero()) {
             return;
         }
         let mut st = self.channel.state.lock();
-        if st.queue.is_empty() && !st.closed {
-            let _ = self.channel.notify.wait_for(&mut st, timeout);
+        if st.woken || !st.queue.is_empty() || st.closed {
+            st.woken = false;
+            return;
         }
+        match timeout {
+            Some(dur) => {
+                let _ = self.channel.notify.wait_for(&mut st, dur);
+            }
+            None => {
+                self.channel.notify.wait(&mut st);
+            }
+        }
+        st.woken = false;
     }
 
     /// Drains due timers and queued main-thread runnables up to a per-tick
@@ -191,6 +242,7 @@ impl RenkuDispatcher {
         let main_channel = Arc::new(MainChannel {
             state: Mutex::new(MainChannelState {
                 queue: VecDeque::new(),
+                woken: false,
                 closed: false,
             }),
             notify: Condvar::new(),
@@ -613,5 +665,40 @@ mod tests {
         drop(bg);
         disp.shutdown();
         assert!(disp.workers.lock().is_empty());
+    }
+
+    #[test]
+    fn main_loop_waker_wakes_indefinite_wait_and_prevents_lost_wakeups() {
+        let (disp, mut inbox) = RenkuDispatcher::with_inbox();
+        let waker = inbox.waker();
+
+        // Lost-wakeup prevention: a wake() occurring before wait_for_work_opt(None)
+        // must cause the wait to return immediately instead of blocking forever.
+        waker.wake();
+        let pre_start = Instant::now();
+        inbox.wait_for_work_opt(None);
+        assert!(
+            pre_start.elapsed() < Duration::from_millis(100),
+            "pre-armed wake() must return immediately from indefinite wait"
+        );
+
+        // Cross-thread wakeup: an idle indefinite wait wakes promptly when an
+        // external event producer (e.g. native BWindow looper) calls wake().
+        inbox.clear_woken();
+        let waker_bg = waker.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            waker_bg.wake();
+        });
+        let wait_start = Instant::now();
+        inbox.wait_for_work_opt(None);
+        let elapsed = wait_start.elapsed();
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "indefinite wait must wake promptly on external waker, elapsed={elapsed:?}"
+        );
+
+        disp.shutdown();
     }
 }

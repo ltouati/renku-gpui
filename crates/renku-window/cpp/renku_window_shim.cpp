@@ -44,17 +44,37 @@ static std::atomic<bool> sAppQuitRequested{false};
 static char sAppSignature[128] = "application/x-vnd.RenkuOS-GPUI";
 static BLocker sOpenPathsLock("renku_gpui_open_paths");
 static std::deque<std::string> sOpenPaths;
+static BLocker sWakeupLock("renku_gpui_wakeup");
+static RenkuWakeupCallback sWakeupCallback = nullptr;
+static void* sWakeupUserData = nullptr;
+
+static void
+notify_app_wakeup(void)
+{
+	if (sWakeupLock.Lock()) {
+		RenkuWakeupCallback cb = sWakeupCallback;
+		void* ud = sWakeupUserData;
+		if (cb != nullptr)
+			cb(ud);
+		sWakeupLock.Unlock();
+	}
+}
 
 static void
 push_app_open_path(const char* path)
 {
 	if (path == nullptr || path[0] == '\0')
 		return;
+	bool pushed = false;
 	if (sOpenPathsLock.Lock()) {
-		if (sOpenPaths.size() < static_cast<size_t>(kMaxDroppedRefsPerMessage))
+		if (sOpenPaths.size() < static_cast<size_t>(kMaxDroppedRefsPerMessage)) {
 			sOpenPaths.emplace_back(path);
+			pushed = true;
+		}
 		sOpenPathsLock.Unlock();
 	}
+	if (pushed)
+		notify_app_wakeup();
 }
 
 class RenkuApplication : public BApplication {
@@ -114,6 +134,7 @@ public:
 			// or `hey <App> quit`, which otherwise aborts `shutdown` / `shutdown -r`
 			// with B_SHUTDOWN_CANCELLED.
 			sAppQuitRequested.store(true, std::memory_order_release);
+			notify_app_wakeup();
 			bool shutdown = false;
 			if (message->IsSourceWaiting()
 				|| (message->FindBool("_shutdown_", &shutdown) == B_OK && shutdown)) {
@@ -134,6 +155,7 @@ public:
 		// Fallback for direct in-process QuitRequested() calls: defer teardown
 		// to the Rust GPUI event loop.
 		sAppQuitRequested.store(true, std::memory_order_release);
+		notify_app_wakeup();
 		return false;
 	}
 
@@ -153,11 +175,16 @@ struct RenkuEventQueue {
 	{
 		if (path == nullptr || path[0] == '\0')
 			return;
+		bool pushed = false;
 		if (lock.Lock()) {
-			if (droppedPaths.size() < 64)
+			if (droppedPaths.size() < 64) {
 				droppedPaths.emplace_back(path);
+				pushed = true;
+			}
 			lock.Unlock();
 		}
+		if (pushed)
+			notify_app_wakeup();
 	}
 
 	bool PopDroppedPath(char* out, uint32_t cap)
@@ -187,13 +214,16 @@ struct RenkuEventQueue {
 	{
 		if (ev.kind == RENKU_EVENT_QUIT) {
 			quitPending.store(true, std::memory_order_release);
+			notify_app_wakeup();
 			return;
 		}
+		bool pushed = false;
 		if (lock.Lock()) {
 			if (ev.kind == RENKU_EVENT_RESIZED) {
 				pendingResize = ev;
 				hasPendingResize = true;
 				lock.Unlock();
+				notify_app_wakeup();
 				return;
 			}
 			if (!events.empty()
@@ -201,6 +231,7 @@ struct RenkuEventQueue {
 					|| ev.kind == RENKU_EVENT_DISPLAY_BOUNDARY)
 				&& events.back().kind == ev.kind) {
 				events.back() = ev;
+				pushed = true;
 			} else {
 				if (events.size() >= kMaxEventQueueSize) {
 					// Evict an obsolete mouse-move before dropping lifecycle/input events.
@@ -218,9 +249,12 @@ struct RenkuEventQueue {
 					}
 				}
 				events.push_back(ev);
+				pushed = true;
 			}
 			lock.Unlock();
 		}
+		if (pushed)
+			notify_app_wakeup();
 	}
 
 	bool Pop(RenkuEvent* out)
@@ -1038,6 +1072,16 @@ renku_app_poll_open_path(char* out_path, uint32_t out_cap)
 }
 
 void
+renku_app_set_wakeup_callback(RenkuWakeupCallback callback, void* user_data)
+{
+	if (sWakeupLock.Lock()) {
+		sWakeupCallback = callback;
+		sWakeupUserData = user_data;
+		sWakeupLock.Unlock();
+	}
+}
+
+void
 renku_app_shutdown(void)
 {
 	if (!sAppInitLock.Lock())
@@ -1048,6 +1092,7 @@ renku_app_shutdown(void)
 		return;
 	}
 	sAppRefCount = 0;
+	renku_app_set_wakeup_callback(nullptr, nullptr);
 	if (sOpenPathsLock.Lock()) {
 		sOpenPaths.clear();
 		sOpenPathsLock.Unlock();

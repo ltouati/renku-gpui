@@ -252,6 +252,10 @@ mod sys {
         pub fn renku_app_init(signature: *const c_char) -> i32;
         pub fn renku_app_quit_requested() -> i32;
         pub fn renku_app_poll_open_path(out_path: *mut c_char, out_cap: u32) -> i32;
+        pub fn renku_app_set_wakeup_callback(
+            callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+            user_data: *mut std::ffi::c_void,
+        );
         pub fn renku_app_shutdown();
         pub fn renku_window_create(
             title: *const c_char,
@@ -658,8 +662,28 @@ struct AppLifetime {
     _private: (),
 }
 
+static WAKEUP_CALLBACK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "haiku")]
+unsafe extern "C" fn wakeup_trampoline(_user_data: *mut std::ffi::c_void) {
+    let cb = WAKEUP_CALLBACK.lock().ok().and_then(|g| g.clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
+
 impl Drop for AppLifetime {
     fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        // SAFETY: `renku_app_set_wakeup_callback(None, null)` synchronizes on
+        // `sWakeupLock` so no in-flight trampoline call can observe cleared state.
+        unsafe {
+            sys::renku_app_set_wakeup_callback(None, std::ptr::null_mut());
+        }
+        if let Ok(mut g) = WAKEUP_CALLBACK.lock() {
+            *g = None;
+        }
         #[cfg(target_os = "haiku")]
         // SAFETY: `AppLifetime` is dropped only after every `Window` holding
         // `Arc<AppLifetime>` has already destroyed its native `BWindow`.
@@ -713,6 +737,33 @@ impl App {
     /// subsequent `BApplication::ArgvReceived` launches.
     pub fn poll_open_paths(&self) -> Vec<String> {
         poll_app_open_paths()
+    }
+
+    /// Registers a wakeup callback invoked from native `BWindow`/`BApplication`
+    /// looper threads whenever a native event, dropped path, open-file ref, or
+    /// quit request is enqueued so the Rust event loop can sleep at 0 Hz when idle.
+    pub fn set_wakeup_callback<F: Fn() + Send + Sync + 'static>(&self, callback: F) {
+        if let Ok(mut g) = WAKEUP_CALLBACK.lock() {
+            *g = Some(std::sync::Arc::new(callback));
+        }
+        #[cfg(target_os = "haiku")]
+        // SAFETY: `wakeup_trampoline` is a valid C-ABI function pointer that reads
+        // the synchronized `WAKEUP_CALLBACK` slot; cleared before `AppLifetime` drops.
+        unsafe {
+            sys::renku_app_set_wakeup_callback(Some(wakeup_trampoline), std::ptr::null_mut());
+        }
+    }
+
+    /// Unregisters any active native wakeup callback.
+    pub fn clear_wakeup_callback(&self) {
+        #[cfg(target_os = "haiku")]
+        // SAFETY: Synchronizes on `sWakeupLock` so any in-flight trampoline returns first.
+        unsafe {
+            sys::renku_app_set_wakeup_callback(None, std::ptr::null_mut());
+        }
+        if let Ok(mut g) = WAKEUP_CALLBACK.lock() {
+            *g = None;
+        }
     }
 }
 

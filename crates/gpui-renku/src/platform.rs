@@ -1,7 +1,7 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::dispatcher::{MainLoopInbox, RenkuDispatcher};
+use crate::dispatcher::{MainLoopInbox, MainLoopWaker, RenkuDispatcher};
 use crate::text_system::RenkuTextSystem;
 use crate::window::{RenkuDisplay, RenkuWindow, RenkuWindowState};
 use anyhow::{Result, anyhow};
@@ -53,6 +53,7 @@ pub struct RenkuPlatform {
     foreground_executor: ForegroundExecutor,
     dispatcher: Arc<RenkuDispatcher>,
     inbox: RefCell<MainLoopInbox>,
+    waker: MainLoopWaker,
     text_system: Arc<dyn PlatformTextSystem>,
     display: Rc<RenkuDisplay>,
     native_app: Option<RenkuApp>,
@@ -70,10 +71,40 @@ pub struct RenkuPlatform {
 
 impl Drop for RenkuPlatform {
     fn drop(&mut self) {
+        if let Some(app) = self.native_app.as_ref() {
+            app.clear_wakeup_callback();
+        }
         // Ensure all background workers finish cleanly while `self.inbox` is
         // still alive (avoiding post-shutdown drop-affinity leaks).
         self.dispatcher.shutdown();
     }
+}
+
+/// Computes how long the main loop should sleep after a tick:
+/// - When `needs_frame_pacing` is true (active animation, follow-up frame, or
+///   async underlay promotion probe), paces at ~60 Hz (16 ms) clamped by any
+///   earlier timer deadline.
+/// - When idle (`needs_frame_pacing == false`), sleeps directly until the next
+///   timer deadline, or indefinitely (`None` -> 0 Hz) when no timers are armed.
+fn compute_idle_wait(
+    tick_elapsed: Duration,
+    needs_frame_pacing: bool,
+    next_timer: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let mut wait = if needs_frame_pacing {
+        Some(Duration::from_millis(16).saturating_sub(tick_elapsed))
+    } else {
+        None
+    };
+    if let Some(deadline) = next_timer {
+        let until = deadline.saturating_duration_since(now);
+        wait = Some(match wait {
+            Some(existing) => existing.min(until),
+            None => until,
+        });
+    }
+    wait
 }
 
 const WINDOW_FLAGS_TOKEN_PREFIX: &str = "\x1frenku-wf:";
@@ -139,6 +170,11 @@ impl RenkuPlatform {
         use_software_renderer: bool,
     ) -> Rc<Self> {
         let (dispatcher, inbox) = RenkuDispatcher::with_inbox();
+        let waker = inbox.waker();
+        if let Some(app) = native_app.as_ref() {
+            let native_waker = waker.clone();
+            app.set_wakeup_callback(move || native_waker.wake());
+        }
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         Rc::new(Self {
@@ -148,6 +184,7 @@ impl RenkuPlatform {
             foreground_executor,
             dispatcher,
             inbox: RefCell::new(inbox),
+            waker,
             text_system: Arc::new(RenkuTextSystem::new()),
             display: Rc::new(RenkuDisplay::primary()),
             native_app,
@@ -310,6 +347,7 @@ impl Platform for RenkuPlatform {
 
         loop {
             let tick_start = Instant::now();
+            self.inbox.borrow_mut().clear_woken();
             self.inbox.borrow_mut().drain_main_thread();
             self.dispatch_pending_open_urls();
             if self.quit_requested.get()
@@ -347,8 +385,9 @@ impl Platform for RenkuPlatform {
                     w.flush_pending_resize();
                     if !w.is_hidden() && !w.is_closed() {
                         if force_headless || w.has_pending_reveal() {
+                            w.clear_frame_requested();
                             w.request_frame_forced();
-                        } else {
+                        } else if w.take_frame_requested() {
                             w.request_frame();
                         }
                     }
@@ -383,15 +422,23 @@ impl Platform for RenkuPlatform {
                     }
                     break;
                 }
-            } else if let Some(mut rem) =
-                Duration::from_millis(16).checked_sub(tick_start.elapsed())
-            {
-                if let Some(deadline) = self.inbox.borrow_mut().next_timer_deadline() {
-                    let until = deadline.saturating_duration_since(Instant::now());
-                    rem = rem.min(until);
-                }
-                if !rem.is_zero() {
-                    self.inbox.borrow_mut().wait_for_work(rem);
+            } else {
+                let needs_frame_pacing = self.windows.borrow().iter().any(|w| {
+                    !w.is_hidden()
+                        && !w.is_closed()
+                        && (w.is_frame_requested()
+                            || w.needs_promotion_probe()
+                            || w.has_pending_reveal())
+                });
+                let next_timer = self.inbox.borrow_mut().next_timer_deadline();
+                let wait = compute_idle_wait(
+                    tick_start.elapsed(),
+                    needs_frame_pacing,
+                    next_timer,
+                    Instant::now(),
+                );
+                if !matches!(wait, Some(d) if d.is_zero()) {
+                    self.inbox.borrow_mut().wait_for_work_opt(wait);
                 }
             }
         }
@@ -465,6 +512,7 @@ impl Platform for RenkuPlatform {
             extra,
             existing_ctx,
             self.use_software_renderer,
+            self.waker.clone(),
         )?);
         if self.shared_gpu_context.borrow().is_none()
             && let Some(ctx) = win.state.lock().renderer.shared_context()
@@ -740,6 +788,9 @@ impl PlatformWindow for WindowProxy {
     fn is_fullscreen(&self) -> bool {
         self.0.is_fullscreen()
     }
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        self.0.frame_waker()
+    }
     fn on_request_frame(&self, callback: Box<dyn FnMut(gpui::RequestFrameOptions)>) {
         self.0.on_request_frame(callback);
     }
@@ -784,6 +835,9 @@ impl PlatformWindow for WindowProxy {
     }
     fn draw(&self, scene: &gpui::Scene) {
         self.0.draw(scene);
+    }
+    fn schedule_frame(&self) {
+        self.0.schedule_frame();
     }
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.0.sprite_atlas()
@@ -1070,6 +1124,46 @@ mod tests {
         assert!(
             plat.read_from_clipboard().is_none(),
             "empty-string clipboard write must clear cached clipboard state"
+        );
+    }
+
+    #[test]
+    fn compute_idle_wait_sleeps_indefinitely_when_idle_and_paces_at_16ms_when_active() {
+        let now = Instant::now();
+        // Truly idle with no timers: 0 Hz indefinite sleep.
+        assert_eq!(
+            compute_idle_wait(Duration::from_millis(1), false, None, now),
+            None
+        );
+        // Idle with a future timer: sleep directly until timer (not 16 ms).
+        assert_eq!(
+            compute_idle_wait(
+                Duration::from_millis(1),
+                false,
+                Some(now + Duration::from_secs(5)),
+                now
+            ),
+            Some(Duration::from_secs(5))
+        );
+        // Active frame pacing with no timer: pace remaining 16 ms budget.
+        assert_eq!(
+            compute_idle_wait(Duration::from_millis(2), true, None, now),
+            Some(Duration::from_millis(14))
+        );
+        // Active frame pacing clamped by an earlier timer.
+        assert_eq!(
+            compute_idle_wait(
+                Duration::from_millis(2),
+                true,
+                Some(now + Duration::from_millis(5)),
+                now
+            ),
+            Some(Duration::from_millis(5))
+        );
+        // Active frame pacing when tick already exceeded 16 ms: zero sleep.
+        assert_eq!(
+            compute_idle_wait(Duration::from_millis(20), true, None, now),
+            Some(Duration::ZERO)
         );
     }
 }

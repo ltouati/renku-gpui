@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::atlas::RenkuAtlas;
+use crate::dispatcher::MainLoopWaker;
 use crate::present::{PresentController, PresentPath, UnderlaySink};
 use crate::renderer::{RenkuBladeRenderer, WindowRenderer, clamp_render_dim};
 use crate::software_renderer::RenkuSoftwareRenderer;
@@ -203,6 +204,8 @@ pub struct RenkuWindow {
     pub(crate) state: Arc<Mutex<RenkuWindowState>>,
     pub(crate) callbacks: RefCell<WindowCallbacks>,
     display: Rc<RenkuDisplay>,
+    frame_requested: Arc<std::sync::atomic::AtomicBool>,
+    waker: MainLoopWaker,
 }
 
 impl RenkuWindow {
@@ -214,6 +217,7 @@ impl RenkuWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -222,6 +226,7 @@ impl RenkuWindow {
         extra_flags: WindowFlags,
         shared_gpu_context: Option<Arc<blade_graphics::Context>>,
         use_software: bool,
+        waker: MainLoopWaker,
     ) -> anyhow::Result<Self> {
         let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
             .ok()
@@ -345,7 +350,30 @@ impl RenkuWindow {
             state,
             callbacks: RefCell::new(WindowCallbacks::default()),
             display,
+            frame_requested: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            waker,
         })
+    }
+
+    pub fn mark_frame_requested(&self) {
+        self.frame_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.waker.wake();
+    }
+
+    pub fn is_frame_requested(&self) -> bool {
+        self.frame_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn take_frame_requested(&self) -> bool {
+        self.frame_requested
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn clear_frame_requested(&self) {
+        self.frame_requested
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_scale_factor(&self, new_scale: f32) {
@@ -574,6 +602,10 @@ impl RenkuWindow {
         }
 
         let events = coalesce_window_events(events);
+        if !events.is_empty() {
+            self.frame_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         for ev in events {
             if self.is_closed() {
                 return false;
@@ -1003,6 +1035,15 @@ impl PlatformWindow for RenkuWindow {
         st.fullscreen
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let flag = Arc::clone(&self.frame_requested);
+        let waker = self.waker.clone();
+        Some(Rc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            waker.wake();
+        }))
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.callbacks.borrow_mut().request_frame = Some(callback);
     }
@@ -1146,6 +1187,10 @@ impl PlatformWindow for RenkuWindow {
         if let Some((dump_path, out)) = pending_ppm_dump {
             write_ppm_nofollow(dump_path, &out);
         }
+    }
+
+    fn schedule_frame(&self) {
+        self.mark_frame_requested();
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1595,7 +1640,10 @@ mod tests {
 
     #[test]
     fn reentrant_set_frame_from_window_callback_does_not_panic() {
-        use gpui::{AppContext, Application, Context, IntoElement, Render, Window, WindowBounds, WindowOptions, div};
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div,
+        };
         use std::cell::Cell;
 
         struct ReentrantView {
@@ -1726,7 +1774,10 @@ mod tests {
 
     #[test]
     fn set_frame_skips_resize_callback_when_dimensions_are_unchanged() {
-        use gpui::{AppContext, Application, Context, IntoElement, Render, Window, WindowBounds, WindowOptions, div};
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div,
+        };
         use std::cell::Cell;
 
         struct SizeProbeView;
@@ -1846,5 +1897,65 @@ mod tests {
             !saw_hover.get(),
             "newly opened window must not spuriously trigger .on_hover(true) on frame 1"
         );
+    }
+
+    #[test]
+    fn frame_waker_and_schedule_frame_mark_window_dirty_and_wake_main_loop() {
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Styled, Window, WindowBounds,
+            WindowOptions, div,
+        };
+        use std::cell::Cell;
+
+        struct StaticView;
+        impl Render for StaticView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().h_full()
+            }
+        }
+
+        let plat = crate::RenkuPlatform::new_headless_software(1);
+        let plat_run = plat.clone();
+        let verified = Rc::new(Cell::new(false));
+        let verified_cb = verified.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(120.0), px(80.0)),
+                ))),
+                ..Default::default()
+            };
+            let plat_inner = plat_run.clone();
+            let flag = verified_cb.clone();
+            let task = cx.open_window(opts, |_, cx| cx.new(|_| StaticView));
+            cx.spawn(async move |_| {
+                if let Ok(handle) = task.await {
+                    let any: AnyWindowHandle = handle.into();
+                    let win = plat_inner.find_window_for_test(any).unwrap();
+                    win.clear_frame_requested();
+                    assert!(!win.take_frame_requested());
+
+                    let waker = win
+                        .frame_waker()
+                        .expect("RenkuWindow must expose a PlatformWindow::frame_waker");
+                    waker();
+                    assert!(
+                        win.take_frame_requested(),
+                        "frame_waker() must mark window frame_requested"
+                    );
+                    assert!(!win.take_frame_requested());
+
+                    win.schedule_frame();
+                    assert!(
+                        win.take_frame_requested(),
+                        "schedule_frame() must mark window frame_requested"
+                    );
+                    flag.set(true);
+                }
+            })
+            .detach();
+        });
+        assert!(verified.get());
     }
 }
