@@ -380,15 +380,18 @@ renku_clipboard_set_text(const char* text, uint32_t len)
 
 	status_t st = be_clipboard->Clear();
 	if (st == B_OK) {
-		BMessage* clip = be_clipboard->Data();
-		if (clip != nullptr) {
-			st = clip->AddData("text/plain", B_MIME_TYPE,
-				len > 0 ? text : "", len);
-			if (st == B_OK)
-				st = be_clipboard->Commit();
-		} else {
-			st = B_ERROR;
+		if (len > 0) {
+			BMessage* clip = be_clipboard->Data();
+			if (clip != nullptr) {
+				st = clip->AddData("text/plain", B_MIME_TYPE, text, len);
+			} else {
+				st = B_ERROR;
+			}
 		}
+		// Haiku BMessage::AddData rejects numBytes == 0 with B_BAD_VALUE;
+		// committing after Clear() is the canonical way to wipe be_clipboard.
+		if (st == B_OK)
+			st = be_clipboard->Commit();
 	}
 	be_clipboard->Unlock();
 	return st == B_OK ? 0 : -3;

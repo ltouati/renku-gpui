@@ -543,8 +543,19 @@ impl Platform for RenkuPlatform {
     fn write_to_clipboard(&self, item: ClipboardItem) {
         if let Some(text) = item.text() {
             let _ = renku_window::clipboard_set_text(&text);
+            *self.clipboard.borrow_mut() = Some(item);
+        } else if item
+            .entries()
+            .iter()
+            .all(|e| matches!(e, gpui::ClipboardEntry::String(s) if s.text().is_empty()))
+        {
+            // Explicit clipboard clear via `ClipboardItem::new_string(String::new())`
+            // (GPUI's `ClipboardItem::text()` returns `None` for empty strings).
+            let _ = renku_window::clipboard_set_text("");
+            *self.clipboard.borrow_mut() = None;
+        } else {
+            *self.clipboard.borrow_mut() = Some(item);
         }
-        *self.clipboard.borrow_mut() = Some(item);
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1010,5 +1021,20 @@ mod tests {
             .detach();
         });
         assert!(shared_verified.get());
+    }
+
+    #[test]
+    fn clipboard_write_empty_string_clears_cached_item() {
+        let plat = RenkuPlatform::new_headless_software(1);
+        plat.write_to_clipboard(ClipboardItem::new_string("top-secret".to_string()));
+        assert_eq!(
+            plat.read_from_clipboard().and_then(|c| c.text()),
+            Some("top-secret".to_string())
+        );
+        plat.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        assert!(
+            plat.read_from_clipboard().is_none(),
+            "empty-string clipboard write must clear cached clipboard state"
+        );
     }
 }
