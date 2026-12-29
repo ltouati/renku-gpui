@@ -233,14 +233,90 @@ E2E_IMG="$WORK_DIR/e2e-payload.img"
 truncate -s 64M "$E2E_IMG"
 mkfs.vfat -F 32 -n RENKU_E2E "$E2E_IMG" >/dev/null
 
-# Wrap user script so mock-env.sh and guest helpers are automatically sourced
+# Wrap user script so mock-env.sh, guest helpers, and structured ✓/✗ test-case
+# reporting (e2e_run / e2e_pass / e2e_fail) are automatically available.
 WRAPPED_SCRIPT="$WORK_DIR/run-e2e.sh"
 cat > "$WRAPPED_SCRIPT" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 [ -n "${RENKU_E2E_HELPERS:-}" ] && [ -f "$RENKU_E2E_HELPERS" ] && source "$RENKU_E2E_HELPERS"
 [ -f "$RENKU_E2E_DIR/mock-env.sh" ] && source "$RENKU_E2E_DIR/mock-env.sh"
+
+E2E_CASES_FILE="${RENKU_E2E_OUT:-/tmp}/cases.tsv"
+: > "$E2E_CASES_FILE"
+E2E_PASS_COUNT=0
+E2E_FAIL_COUNT=0
+
+e2e_pass() {
+  local name="$1"
+  local dur="${2:-0}"
+  E2E_PASS_COUNT=$((E2E_PASS_COUNT + 1))
+  printf '  ✓ PASS: %s (%ss)\n' "$name" "$dur"
+  printf 'PASS\t%s\t%s\n' "$name" "$dur" >> "$E2E_CASES_FILE"
+}
+
+e2e_fail() {
+  local name="$1"
+  local dur="${2:-0}"
+  E2E_FAIL_COUNT=$((E2E_FAIL_COUNT + 1))
+  printf '  ✗ FAIL: %s (%ss)\n' "$name" "$dur"
+  printf 'FAIL\t%s\t%s\n' "$name" "$dur" >> "$E2E_CASES_FILE"
+}
+
+# Run a named E2E test case function/command in an isolated subshell, recording
+# ✓ PASS or ✗ FAIL with elapsed seconds. Fails fast by default unless
+# E2E_CONTINUE_ON_FAIL=1 is set.
+e2e_run() {
+  local name="$1"
+  shift
+  printf '▶ Running: %s\n' "$name"
+  local t0 rc=0
+  t0="$(date +%s)"
+  set +e
+  ( set -euo pipefail; "$@" )
+  rc=$?
+  set -e
+  local dt="$(( $(date +%s) - t0 ))"
+  if [ "$rc" -eq 0 ]; then
+    e2e_pass "$name" "$dt"
+  else
+    e2e_fail "$name" "$dt"
+    if [ "${E2E_CONTINUE_ON_FAIL:-1}" != "1" ]; then
+      return "$rc"
+    fi
+  fi
+  return 0
+}
+
+e2e_print_summary() {
+  local total=$((E2E_PASS_COUNT + E2E_FAIL_COUNT))
+  if [ "$total" -gt 0 ]; then
+    echo "================ E2E Test Cases ($E2E_PASS_COUNT/$total passed) ================"
+    while IFS=$'\t' read -r st nm dur; do
+      if [ "$st" = "PASS" ]; then
+        printf '  ✓ %s (%ss)\n' "$nm" "$dur"
+      else
+        printf '  ✗ %s (%ss)\n' "$nm" "$dur"
+      fi
+    done < "$E2E_CASES_FILE"
+    echo "================================================================"
+  fi
+}
+
+_e2e_finish() {
+  local rc=$?
+  e2e_print_summary
+  if [ "$E2E_FAIL_COUNT" -gt 0 ] && [ "$rc" -eq 0 ]; then
+    exit 1
+  fi
+  exit "$rc"
+}
+trap _e2e_finish EXIT
+
 source "$RENKU_E2E_DIR/app-e2e.sh"
+if [ "$E2E_FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
 EOF
 
 mcopy -i "$E2E_IMG" "$WRAPPED_SCRIPT" ::run-e2e.sh
@@ -337,6 +413,24 @@ else
   tail -n 50 "$KERNEL_LOG" || true
 fi
 echo "=================================================="
+
+if [[ -s "$OUT_DIR/guest/cases.tsv" ]]; then
+  echo "================ E2E Test Case Checklist ================"
+  PASS_N=0
+  FAIL_N=0
+  while IFS=$'\t' read -r st nm dur; do
+    if [[ "$st" == "PASS" ]]; then
+      printf '  ✓ PASS: %s (%ss)\n' "$nm" "$dur"
+      PASS_N=$((PASS_N + 1))
+    else
+      printf '  ✗ FAIL: %s (%ss)\n' "$nm" "$dur"
+      FAIL_N=$((FAIL_N + 1))
+    fi
+  done < "$OUT_DIR/guest/cases.tsv"
+  echo "---------------------------------------------------------"
+  echo "  Total: ${PASS_N} passed, ${FAIL_N} failed"
+  echo "========================================================="
+fi
 
 if [[ "$KDL_FAIL" -ne 0 || "$TIMED_OUT" -ne 0 ]]; then
   tail -n 60 "$KERNEL_LOG" >&2 || true

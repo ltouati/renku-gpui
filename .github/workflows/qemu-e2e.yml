@@ -169,6 +169,32 @@ jobs:
           done
           harness/scripts/run-qemu-e2e.sh "${ARGS[@]}"
 
+      - name: Publish E2E Test Case Results (✓ / ✗)
+        if: always()
+        run: |
+          CASES="e2e-artifacts/guest/cases.tsv"
+          if [[ -s "$CASES" ]]; then
+            echo "### QEMU E2E Test Cases" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Result | Test Case | Duration |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| :---: | :--- | ---: |" >> "$GITHUB_STEP_SUMMARY"
+            PASSED=0
+            FAILED=0
+            while IFS=$'\t' read -r status name dur; do
+              if [[ "$status" == "PASS" ]]; then
+                echo "  ✓ PASS: ${name} (${dur}s)"
+                echo "| ✅ | ${name} | ${dur}s |" >> "$GITHUB_STEP_SUMMARY"
+                PASSED=$((PASSED + 1))
+              else
+                echo "  ✗ FAIL: ${name} (${dur}s)"
+                echo "| ❌ | ${name} | ${dur}s |" >> "$GITHUB_STEP_SUMMARY"
+                FAILED=$((FAILED + 1))
+              fi
+            done < "$CASES"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Total:** ${PASSED} passed, ${FAILED} failed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload QEMU E2E screenshots, logs & mock reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
