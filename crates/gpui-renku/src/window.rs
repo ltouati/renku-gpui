@@ -306,11 +306,11 @@ impl RenkuWindow {
             extra_flags,
             scale_factor,
             title,
-            mouse_position: Point::default(),
+            mouse_position: OFF_WINDOW_MOUSE_POS,
             pressed_button: None,
             modifiers: Modifiers::default(),
             active: true,
-            hovered: true,
+            hovered: false,
             fullscreen: false,
             appearance: appearance_from_dark_flag(renku_window::is_system_dark()),
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1762,5 +1762,77 @@ mod tests {
             .detach();
         });
         assert_eq!(resize_calls.get(), 1);
+    }
+
+    #[test]
+    fn new_window_starts_unhovered_with_off_window_mouse_position() {
+        use gpui::{
+            AppContext, Application, Context, InteractiveElement, IntoElement, Render,
+            StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div,
+        };
+        use std::cell::Cell;
+
+        struct HoverProbeView {
+            saw_hover: Rc<Cell<bool>>,
+        }
+        impl Render for HoverProbeView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let flag = self.saw_hover.clone();
+                div()
+                    .id("hover-probe-root")
+                    .w_full()
+                    .h_full()
+                    .on_hover(move |hovered, _, _| {
+                        if *hovered {
+                            flag.set(true);
+                        }
+                    })
+            }
+        }
+
+        let plat = crate::RenkuPlatform::new_headless_software(2);
+        let plat_run = plat.clone();
+        let saw_hover = Rc::new(Cell::new(false));
+        let saw_hover_view = saw_hover.clone();
+        let checked_state = Rc::new(Cell::new(false));
+        let checked_state_cb = checked_state.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(10.0), px(20.0)),
+                    size(px(228.0), px(166.0)),
+                ))),
+                ..Default::default()
+            };
+            let plat_inner = plat_run.clone();
+            let flag = saw_hover_view.clone();
+            let checked = checked_state_cb.clone();
+            let task = cx.open_window(opts, move |_w, cx| {
+                cx.new(|_| HoverProbeView { saw_hover: flag })
+            });
+            cx.spawn(async move |_| {
+                if let Ok(handle) = task.await {
+                    let any: AnyWindowHandle = handle.into();
+                    let win = plat_inner.find_window_for_test(any).unwrap();
+                    assert!(
+                        !win.is_hovered(),
+                        "newly opened window must not report hovered=true before pointer enters"
+                    );
+                    assert!(
+                        f32::from(win.mouse_position().x) < -1000.0
+                            && f32::from(win.mouse_position().y) < -1000.0,
+                        "newly opened window must start with off-window mouse_position, got {:?}",
+                        win.mouse_position()
+                    );
+                    checked.set(true);
+                }
+            })
+            .detach();
+        });
+        assert!(checked_state.get());
+        assert!(
+            !saw_hover.get(),
+            "newly opened window must not spuriously trigger .on_hover(true) on frame 1"
+        );
     }
 }
