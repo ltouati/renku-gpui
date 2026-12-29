@@ -132,7 +132,10 @@ class MockLocalSendState:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.snapshot(), indent=2), encoding="utf-8")
+        payload = json.dumps(self.snapshot(), indent=2)
+        tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
 
 
 def push_to_guest(state: MockLocalSendState, payload: dict[str, Any]) -> dict[str, Any]:

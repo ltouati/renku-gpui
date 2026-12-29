@@ -240,7 +240,10 @@ class MockIppState:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.snapshot(), indent=2), encoding="utf-8")
+        payload = json.dumps(self.snapshot(), indent=2)
+        tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
 
 
 class DynamicTlsHTTPServer(http.server.ThreadingHTTPServer):
@@ -285,9 +288,35 @@ def make_handler(state: MockIppState, report_path: pathlib.Path | None, is_tls: 
             self.end_headers()
             self.wfile.write(body)
 
-        def do_POST(self) -> None:
+        def _read_body(self) -> bytes:
+            te = self.headers.get("Transfer-Encoding", "").lower()
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    size_line = self.rfile.readline()
+                    if not size_line:
+                        break
+                    size_token = size_line.split(b";", 1)[0].strip()
+                    if not size_token:
+                        continue
+                    chunk_len = int(size_token, 16)
+                    if chunk_len == 0:
+                        while True:
+                            trailer = self.rfile.readline()
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    buf.extend(self.rfile.read(chunk_len))
+                    # Consume trailing CRLF after chunk data
+                    crlf = self.rfile.read(2)
+                    if crlf and crlf != b"\r\n" and crlf[:1] == b"\n":
+                        pass
+                return bytes(buf)
             cl = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(cl) if cl > 0 else b""
+            return self.rfile.read(cl) if cl > 0 else b""
+
+        def do_POST(self) -> None:
+            raw = self._read_body()
 
             if self.path == "/_mock/config":
                 try:

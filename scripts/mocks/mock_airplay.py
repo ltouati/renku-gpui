@@ -321,7 +321,10 @@ class MockAirPlayState:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.snapshot(), indent=2), encoding="utf-8")
+        payload = json.dumps(self.snapshot(), indent=2)
+        tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
 
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes | None:
@@ -466,11 +469,11 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                                 (TLV_PUBLIC_KEY, srp_session.pub_b),
                             ]
                         )
+                        state.write_report(report_path)
                         send_raw(
                             f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
                             f"Content-Length: {len(m2)}\r\n\r\n".encode("ascii") + m2
                         )
-                        state.write_report(report_path)
                         continue
 
                     if step == 3 and srp_session is not None:
@@ -536,8 +539,8 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                     if is_rtsp
                     else ""
                 )
-                send_raw(f"{proto_out} 200 OK\r\n{cseq_hdr}{extra}Content-Length: 0\r\n\r\n".encode("ascii"))
                 state.write_report(report_path)
+                send_raw(f"{proto_out} 200 OK\r\n{cseq_hdr}{extra}Content-Length: 0\r\n\r\n".encode("ascii"))
                 if method == "TEARDOWN":
                     break
 

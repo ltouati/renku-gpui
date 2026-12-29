@@ -317,6 +317,29 @@ class MockServiceTests(unittest.TestCase):
                 ) as r:
                     self.assertEqual(r.status, 200)
 
+                # Verify HTTP/1.1 Transfer-Encoding: chunked Print-Job (used by renku-airprint streaming)
+                urf_req = (
+                    struct.pack(">BBHI", 2, 0, mock_ipp_printer.OP_PRINT_JOB, 46)
+                    + bytes([mock_ipp_printer.TAG_OPERATION_ATTRS])
+                    + mock_ipp_printer._enc_attr(mock_ipp_printer.VAL_CHARSET, "attributes-charset", b"utf-8")
+                    + bytes([mock_ipp_printer.TAG_END_OF_ATTRS])
+                    + b"UNIRAST\x00\x00\x00\x00\x01"
+                )
+                with socket.create_connection(("127.0.0.1", state.port), timeout=5) as cs:
+                    mid = len(urf_req) // 2
+                    p1, p2 = urf_req[:mid], urf_req[mid:]
+                    req_bytes = (
+                        f"POST /ipp/print HTTP/1.1\r\nHost: 127.0.0.1:{state.port}\r\n"
+                        f"Content-Type: application/ipp\r\nTransfer-Encoding: chunked\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    req_bytes += f"{len(p1):x}\r\n".encode("ascii") + p1 + b"\r\n"
+                    req_bytes += f"{len(p2):x}\r\n".encode("ascii") + p2 + b"\r\n0\r\n\r\n"
+                    cs.sendall(req_bytes)
+                    resp_bytes = cs.recv(4096)
+                    self.assertIn(b"200 OK", resp_bytes)
+                self.assertEqual(state.jobs[-1]["format"], "image/urf")
+
                 cancel_req = (
                     struct.pack(">BBHI", 2, 0, mock_ipp_printer.OP_CANCEL_JOB, 44)
                     + bytes([mock_ipp_printer.TAG_OPERATION_ATTRS])
