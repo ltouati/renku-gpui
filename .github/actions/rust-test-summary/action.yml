@@ -1,0 +1,39 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+name: Rust Test List Summary
+description: Run cargo test and publish the full per-test ✓/✗ list directly to GitHub Actions Step Summary.
+
+inputs:
+  command:
+    description: Shell command(s) executing cargo test (supports multi-line commands)
+    required: true
+  title:
+    description: Heading shown in the GitHub Actions Step Summary
+    required: false
+    default: 'Rust Unit & Integration Tests'
+
+runs:
+  using: composite
+  steps:
+    - name: Execute Rust tests & render GitHub Summary
+      shell: bash
+      env:
+        TEST_CMD: ${{ inputs.command }}
+        SUMMARY_TITLE: ${{ inputs.title }}
+      run: |
+        set -uo pipefail
+        LOG_FILE="$(mktemp)"
+        trap 'rm -f "$LOG_FILE"' EXIT
+
+        set +e
+        bash -euo pipefail -c "$TEST_CMD" 2>&1 | tee "$LOG_FILE"
+        TEST_RC="${PIPESTATUS[0]}"
+        set -e
+
+        python3 "${{ github.action_path }}/summarize.py" \
+          --log "$LOG_FILE" \
+          --title "$SUMMARY_TITLE" \
+          --exit-code "$TEST_RC"
+
+        exit "$TEST_RC"

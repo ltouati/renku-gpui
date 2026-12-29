@@ -41,7 +41,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace unit & integration tests
-        run: cargo test --target x86_64-unknown-linux-gnu --workspace
+        uses: ./.github/actions/rust-test-summary
+        with:
+          command: cargo test --target x86_64-unknown-linux-gnu --workspace
+          title: Rust Workspace Tests (renku-gpui)
 
       - name: Run Clippy (-D warnings)
         run: cargo clippy --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
@@ -75,8 +78,9 @@ jobs:
           env -u LIBRARY_PATH "$tmp/bin/cargo" --version | grep -q '/boot/system/lib'
           LIBRARY_PATH=/custom/lib "$tmp/bin/cargo" check | grep -q '^LP=/custom/lib ARGS=check$'
 
-      - name: Validate shared QEMU E2E runner & service mocks
+      - name: Validate shared QEMU E2E runner, summary helpers & service mocks
         run: |
           set -euo pipefail
           bash -n scripts/run-qemu-e2e.sh
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
           python3 -m unittest discover -s scripts/mocks -p 'test_*.py' -v

@@ -51,7 +51,7 @@ on:
         default: 'ci-qemu-x86_64'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   qemu-e2e:
@@ -169,33 +169,8 @@ jobs:
           done
           harness/scripts/run-qemu-e2e.sh "${ARGS[@]}"
 
-      - name: Publish E2E Test Case Results (✓ / ✗)
-        if: always()
-        run: |
-          CASES="e2e-artifacts/guest/cases.tsv"
-          if [[ -s "$CASES" ]]; then
-            echo "### QEMU E2E Test Cases" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "| Result | Test Case | Duration |" >> "$GITHUB_STEP_SUMMARY"
-            echo "| :---: | :--- | ---: |" >> "$GITHUB_STEP_SUMMARY"
-            PASSED=0
-            FAILED=0
-            while IFS=$'\t' read -r status name dur; do
-              if [[ "$status" == "PASS" ]]; then
-                echo "  ✓ PASS: ${name} (${dur}s)"
-                echo "| ✅ | ${name} | ${dur}s |" >> "$GITHUB_STEP_SUMMARY"
-                PASSED=$((PASSED + 1))
-              else
-                echo "  ✗ FAIL: ${name} (${dur}s)"
-                echo "| ❌ | ${name} | ${dur}s |" >> "$GITHUB_STEP_SUMMARY"
-                FAILED=$((FAILED + 1))
-              fi
-            done < "$CASES"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "**Total:** ${PASSED} passed, ${FAILED} failed" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Upload QEMU E2E screenshots, logs & mock reports
+        id: upload_e2e
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -203,3 +178,66 @@ jobs:
           path: e2e-artifacts/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Publish E2E screenshots to e2e-screenshots branch (for clickable GitHub links)
+        id: publish_shots
+        if: always() && github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          SHOTS=(e2e-artifacts/guest/*.png)
+          if [[ ${#SHOTS[@]} -eq 0 ]]; then
+            echo "No E2E screenshots captured; skipping branch publish."
+            exit 0
+          fi
+
+          TMP_REPO="$(mktemp -d)"
+          trap 'rm -rf "$TMP_REPO"' EXIT
+          mkdir -p "$TMP_REPO/screenshots"
+          cp "${SHOTS[@]}" "$TMP_REPO/screenshots/"
+
+          {
+            echo "# Latest QEMU E2E Screenshots"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            for f in "$TMP_REPO"/screenshots/*.png; do
+              bn="$(basename "$f")"
+              echo "## \`${bn}\`"
+              echo ""
+              echo "![${bn}](screenshots/${bn})"
+              echo ""
+            done
+          } > "$TMP_REPO/README.md"
+
+          git -C "$TMP_REPO" init -q
+          git -C "$TMP_REPO" checkout -q --orphan e2e-screenshots
+          git -C "$TMP_REPO" config user.name "github-actions[bot]"
+          git -C "$TMP_REPO" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$TMP_REPO" add screenshots README.md
+          git -C "$TMP_REPO" commit -q -m "ci: update E2E screenshots for ${GITHUB_SHA:0:7} (run ${GITHUB_RUN_ID})"
+          SHOT_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          git -C "$TMP_REPO" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/e2e-screenshots
+
+          echo "shot_sha=${SHOT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Published ${#SHOTS[@]} screenshots to e2e-screenshots @ ${SHOT_SHA:0:7}"
+
+      - name: Publish E2E Test Case Results & Screenshot Links (✓ / ✗)
+        if: always()
+        env:
+          SHOT_SHA: ${{ steps.publish_shots.outputs.shot_sha }}
+          ARTIFACT_URL: ${{ steps.upload_e2e.outputs.artifact-url }}
+        run: |
+          python3 harness/scripts/render-e2e-summary.py \
+            --cases e2e-artifacts/guest/cases.tsv \
+            --guest-dir e2e-artifacts/guest \
+            --repo "${GITHUB_REPOSITORY}" \
+            --shot-sha "${SHOT_SHA}" \
+            --artifact-url "${ARTIFACT_URL}"
