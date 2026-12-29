@@ -34,6 +34,11 @@ pub trait UnderlaySink {
         height: u32,
         row_stride_bytes: u32,
     ) -> Result<(), String>;
+
+    /// Reveals a previously hidden native window (after an underlay scanout
+    /// token has been pre-armed) so `app_server` promotes the 3D underlay
+    /// directly without a 2D `BBitmap` fallback copy.
+    fn reveal_window(&mut self) {}
 }
 
 /// Number of idle ticks after an unpromoted frame during which we probe
@@ -43,6 +48,7 @@ const ASYNC_PROMOTION_PROBES: u8 = 4;
 pub struct PresentController {
     active_token: Option<u32>,
     underlay_promoted: bool,
+    ever_promoted_underlay: bool,
     promotion_probes_remaining: u8,
 }
 
@@ -57,6 +63,7 @@ impl PresentController {
         Self {
             active_token: None,
             underlay_promoted: false,
+            ever_promoted_underlay: false,
             promotion_probes_remaining: 0,
         }
     }
@@ -98,10 +105,23 @@ impl PresentController {
     pub fn should_skip_readback(
         &self,
         scanout_token: Option<u32>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.should_skip_readback_for_reveal(scanout_token, width, height, false)
+    }
+
+    /// Like `should_skip_readback`, also skipping CPU readback when re-revealing
+    /// a hidden window that already proved 3D underlay support on this display.
+    pub fn should_skip_readback_for_reveal(
+        &self,
+        scanout_token: Option<u32>,
         _width: u32,
         _height: u32,
+        pending_reveal: bool,
     ) -> bool {
-        self.underlay_promoted && scanout_token.is_some_and(|t| t != 0)
+        (self.underlay_promoted || (pending_reveal && self.ever_promoted_underlay))
+            && scanout_token.is_some_and(|t| t != 0)
     }
 
     pub fn present_frame<S: UnderlaySink>(
@@ -144,20 +164,65 @@ impl PresentController {
         S: UnderlaySink,
         F: FnOnce() -> &'a [u8],
     {
+        self.present_frame_for_reveal_lazy(
+            sink,
+            scanout_token,
+            width,
+            height,
+            row_stride_bytes,
+            false,
+            fallback_pixels,
+        )
+        .map(|(path, _)| path)
+    }
+
+    /// Presents a frame, using zero-readback direct 3D re-reveal when
+    /// `pending_reveal` is true on a window that has already promoted
+    /// `AS_SET_3D_OVERLAY` on this display.
+    ///
+    /// Returns `(path, revealed_during_present)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_frame_for_reveal_lazy<'a, S, F>(
+        &mut self,
+        sink: &mut S,
+        scanout_token: Option<u32>,
+        width: u32,
+        height: u32,
+        row_stride_bytes: u32,
+        pending_reveal: bool,
+        fallback_pixels: F,
+    ) -> Result<(PresentPath, bool), String>
+    where
+        S: UnderlaySink,
+        F: FnOnce() -> &'a [u8],
+    {
         if let Some(token) = scanout_token.filter(|&t| t != 0) {
-            let promoted = sink.set_underlay(token, width, height)?;
+            let mut promoted = sink.set_underlay(token, width, height)?;
+            let mut revealed = false;
+            if !promoted && pending_reveal && self.ever_promoted_underlay {
+                // Token is now pre-armed in app_server while hidden; reveal the
+                // window so Compositor promotes the 3D underlay directly with
+                // zero CPU readback or fallback BBitmap copy.
+                sink.reveal_window();
+                revealed = true;
+                promoted = sink.set_underlay(token, width, height)?;
+            }
             self.active_token = Some(token);
             self.underlay_promoted = promoted;
             if promoted {
+                self.ever_promoted_underlay = true;
                 self.promotion_probes_remaining = 0;
-                return Ok(PresentPath::ZeroCopyUnderlay {
-                    scanout_token: token,
-                });
+                return Ok((
+                    PresentPath::ZeroCopyUnderlay {
+                        scanout_token: token,
+                    },
+                    revealed,
+                ));
             }
             self.promotion_probes_remaining = ASYNC_PROMOTION_PROBES;
             let pixels = fallback_pixels();
             sink.present_bgra(pixels, width, height, row_stride_bytes)?;
-            return Ok(PresentPath::DirectBitmapFallback);
+            return Ok((PresentPath::DirectBitmapFallback, revealed));
         }
 
         if self.active_token.is_some() {
@@ -169,7 +234,7 @@ impl PresentController {
 
         let pixels = fallback_pixels();
         sink.present_bgra(pixels, width, height, row_stride_bytes)?;
-        Ok(PresentPath::DirectBitmapFallback)
+        Ok((PresentPath::DirectBitmapFallback, false))
     }
 
     /// Re-queries `app_server` underlay promotion for the already-rendered
@@ -201,6 +266,7 @@ impl PresentController {
         let promoted = sink.set_underlay(token, width, height)?;
         self.underlay_promoted = promoted;
         if promoted {
+            self.ever_promoted_underlay = true;
             self.promotion_probes_remaining = 0;
             return Ok(Some(PresentPath::ZeroCopyUnderlay {
                 scanout_token: token,
@@ -588,6 +654,113 @@ mod tests {
             })
             .unwrap();
         assert_eq!(p4, Some(PresentPath::ZeroCopyUnderlay { scanout_token: 77 }));
+        assert_eq!(readback_calls, 2);
+        assert_eq!(sink.bitmap_calls, 2);
+    }
+
+    #[test]
+    fn direct_3d_rereveal_skips_readback_and_bitmap_fallback_after_hide() {
+        struct RevealAwareSink {
+            visible: bool,
+            underlay_supported: bool,
+            reveal_calls: usize,
+            bitmap_calls: usize,
+            armed_token: u32,
+        }
+
+        impl UnderlaySink for RevealAwareSink {
+            fn set_underlay(
+                &mut self,
+                scanout_token: u32,
+                _width: u32,
+                _height: u32,
+            ) -> Result<bool, String> {
+                self.armed_token = scanout_token;
+                Ok(scanout_token != 0 && self.visible && self.underlay_supported)
+            }
+
+            fn present_bgra(
+                &mut self,
+                _pixels: &[u8],
+                _width: u32,
+                _height: u32,
+                _row_stride_bytes: u32,
+            ) -> Result<(), String> {
+                self.bitmap_calls += 1;
+                self.visible = true;
+                Ok(())
+            }
+
+            fn reveal_window(&mut self) {
+                self.reveal_calls += 1;
+                self.visible = true;
+            }
+        }
+
+        let mut ctrl = PresentController::new();
+        let mut sink = RevealAwareSink {
+            visible: false,
+            underlay_supported: true,
+            reveal_calls: 0,
+            bitmap_calls: 0,
+            armed_token: 0,
+        };
+        let dummy = [0u8; 64];
+        let mut readback_calls = 0usize;
+
+        // First-ever reveal (unknown if display supports 3D underlay): must NOT skip readback
+        assert!(!ctrl.should_skip_readback_for_reveal(Some(11), 4, 4, true));
+        let (p1, rev1) = ctrl
+            .present_frame_for_reveal_lazy(&mut sink, Some(11), 4, 4, 16, true, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p1, PresentPath::DirectBitmapFallback);
+        assert!(!rev1);
+        assert_eq!(readback_calls, 1);
+        assert_eq!(sink.bitmap_calls, 1);
+
+        // Reconcile promotes underlay -> ever_promoted_underlay = true
+        let p2 = ctrl
+            .reconcile_underlay_lazy(&mut sink, 4, 4, 16, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p2, Some(PresentPath::ZeroCopyUnderlay { scanout_token: 11 }));
+
+        // Resident hide clears underlay and hides native window
+        sink.visible = false;
+        ctrl.clear_underlay(&mut sink);
+        assert!(!ctrl.is_underlay_active());
+
+        // Resident re-reveal skips GPU->CPU readback AND promotes 3D underlay directly!
+        assert!(ctrl.should_skip_readback_for_reveal(Some(22), 4, 4, true));
+        let (p3, rev3) = ctrl
+            .present_frame_for_reveal_lazy(&mut sink, Some(22), 4, 4, 16, true, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p3, PresentPath::ZeroCopyUnderlay { scanout_token: 22 });
+        assert!(rev3);
+        assert_eq!(sink.reveal_calls, 1);
+        assert_eq!(readback_calls, 1, "must NOT invoke CPU readback on direct 3D re-reveal");
+        assert_eq!(sink.bitmap_calls, 1, "must NOT blit 2D fallback bitmap on direct 3D re-reveal");
+
+        // Defensive fallback: if display lost underlay support while hidden, falls back cleanly
+        sink.visible = false;
+        sink.underlay_supported = false;
+        ctrl.clear_underlay(&mut sink);
+        let (p4, rev4) = ctrl
+            .present_frame_for_reveal_lazy(&mut sink, Some(33), 4, 4, 16, true, || {
+                readback_calls += 1;
+                &dummy
+            })
+            .unwrap();
+        assert_eq!(p4, PresentPath::DirectBitmapFallback);
+        assert!(rev4);
         assert_eq!(readback_calls, 2);
         assert_eq!(sink.bitmap_calls, 2);
     }

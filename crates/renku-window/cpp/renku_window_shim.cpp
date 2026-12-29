@@ -785,8 +785,9 @@ public:
 				bool wasHidden = IsHidden();
 				while (IsHidden())
 					Show();
-				if (wasHidden && fView != nullptr && fView->HasFallbackBitmap()) {
-					fView->BlitBitmapNow();
+				if (wasHidden) {
+					if (fView != nullptr && fView->HasFallbackBitmap())
+						fView->BlitBitmapNow();
 					Sync();
 				}
 				if (!fAvoidFocus) {

@@ -1208,7 +1208,12 @@ impl PlatformWindow for RenkuWindow {
             if let Some(native_win) = native.as_mut() {
                 let is_transparent = renderer.is_transparent();
                 let skip_readback = !is_transparent
-                    && present.should_skip_readback(renderer.next_scanout_token(), w, h);
+                    && present.should_skip_readback_for_reveal(
+                        renderer.next_scanout_token(),
+                        w,
+                        h,
+                        *pending_reveal,
+                    );
                 let (scanout_token, did_readback) =
                     renderer.draw_scene_for_present(scene, atlas, skip_readback);
                 let scanout_token = if is_transparent { None } else { scanout_token };
@@ -1225,12 +1230,13 @@ impl PlatformWindow for RenkuWindow {
                 let was_zero_copy =
                     matches!(*last_present_path, PresentPath::ZeroCopyUnderlay { .. });
                 let mut sink = NativeSink(native_win);
-                match present.present_frame_lazy(
+                match present.present_frame_for_reveal_lazy(
                     &mut sink,
                     scanout_token,
                     w,
                     h,
                     stride,
+                    *pending_reveal,
                     || {
                         if did_readback {
                             renderer.cached_readback_bytes()
@@ -1239,7 +1245,7 @@ impl PlatformWindow for RenkuWindow {
                         }
                     },
                 ) {
-                    Ok(path) => {
+                    Ok((path, revealed_during_present)) => {
                         if let PresentPath::ZeroCopyUnderlay { scanout_token: tok } = path {
                             if !was_zero_copy {
                                 println!(
@@ -1251,7 +1257,9 @@ impl PlatformWindow for RenkuWindow {
                         *last_present_path = path;
                         if *pending_reveal {
                             *pending_reveal = false;
-                            native_win.set_visible(true);
+                            if !revealed_during_present {
+                                native_win.set_visible(true);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1309,6 +1317,10 @@ impl UnderlaySink for NativeSink<'_> {
         row_stride_bytes: u32,
     ) -> Result<(), String> {
         self.0.present_bgra(pixels, width, height, row_stride_bytes)
+    }
+
+    fn reveal_window(&mut self) {
+        self.0.set_visible(true);
     }
 }
 
