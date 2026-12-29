@@ -36,6 +36,8 @@ impl PlatformKeyboardLayout for RenkuKeyboardLayout {
     }
 }
 
+type OpenUrlsCallback = Box<dyn FnMut(Vec<String>)>;
+
 pub struct RenkuPlatform {
     // IMPORTANT: Drop order matters:
     // 1. `windows` & `shared_gpu_context` drop first so all BWindows and GPU
@@ -58,6 +60,7 @@ pub struct RenkuPlatform {
     use_software_renderer: bool,
     clipboard: RefCell<Option<ClipboardItem>>,
     on_quit_cb: RefCell<Option<Box<dyn FnMut() -> bool>>>,
+    on_open_urls_cb: RefCell<Option<OpenUrlsCallback>>,
     next_window_flags: Cell<u32>,
     window_flags_nonce: u64,
     next_window_flag_id: Cell<u64>,
@@ -152,6 +155,7 @@ impl RenkuPlatform {
             use_software_renderer,
             clipboard: RefCell::new(None),
             on_quit_cb: RefCell::new(None),
+            on_open_urls_cb: RefCell::new(None),
             next_window_flags: Cell::new(0),
             window_flags_nonce: make_platform_nonce(),
             next_window_flag_id: Cell::new(1),
@@ -247,6 +251,34 @@ impl RenkuPlatform {
             .map(|win| win.poll_dropped_paths())
             .unwrap_or_default()
     }
+
+    /// Drains pending file paths delivered to `BApplication::RefsReceived`
+    /// (Tracker double-click / `open <file>`) or subsequent `ArgvReceived`
+    /// invocations on `B_SINGLE_LAUNCH` applications.
+    pub fn poll_app_open_paths(&self) -> Vec<String> {
+        self.native_app
+            .as_ref()
+            .map(|app| app.poll_open_paths())
+            .unwrap_or_default()
+    }
+
+    fn dispatch_pending_open_urls(&self) {
+        if self.on_open_urls_cb.borrow().is_none() {
+            return;
+        }
+        let paths = self.poll_app_open_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let mut cb = self.on_open_urls_cb.borrow_mut().take();
+        if let Some(f) = cb.as_mut() {
+            f(paths);
+        }
+        let mut slot = self.on_open_urls_cb.borrow_mut();
+        if slot.is_none() {
+            *slot = cb;
+        }
+    }
 }
 
 impl Platform for RenkuPlatform {
@@ -279,6 +311,7 @@ impl Platform for RenkuPlatform {
         loop {
             let tick_start = Instant::now();
             self.inbox.borrow_mut().drain_main_thread();
+            self.dispatch_pending_open_urls();
             if self.quit_requested.get()
                 || self
                     .native_app
@@ -451,7 +484,9 @@ impl Platform for RenkuPlatform {
     }
 
     fn open_url(&self, _url: &str) {}
-    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
+    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+        *self.on_open_urls_cb.borrow_mut() = Some(callback);
+    }
 
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))

@@ -251,6 +251,7 @@ mod sys {
     unsafe extern "C" {
         pub fn renku_app_init(signature: *const c_char) -> i32;
         pub fn renku_app_quit_requested() -> i32;
+        pub fn renku_app_poll_open_path(out_path: *mut c_char, out_cap: u32) -> i32;
         pub fn renku_app_shutdown();
         pub fn renku_window_create(
             title: *const c_char,
@@ -705,6 +706,47 @@ impl App {
         {
             false
         }
+    }
+
+    /// Drains pending file paths delivered to `BApplication::RefsReceived` (e.g.
+    /// double-clicking a document in Haiku Tracker or `open <file>`) and
+    /// subsequent `BApplication::ArgvReceived` launches.
+    pub fn poll_open_paths(&self) -> Vec<String> {
+        poll_app_open_paths()
+    }
+}
+
+/// Drains pending file paths delivered to `BApplication::RefsReceived` or
+/// subsequent `BApplication::ArgvReceived` launches (bounded to 64 paths per
+/// call, never truncating paths longer than 4095 bytes).
+pub fn poll_app_open_paths() -> Vec<String> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..64 {
+            // SAFETY: `buf` provides 4096 writable bytes and `renku_app_poll_open_path`
+            // is synchronized by `sOpenPathsLock` and always NUL-terminates on `1`.
+            let got = unsafe {
+                sys::renku_app_poll_open_path(
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as u32,
+                )
+            };
+            if got == 0 {
+                break;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let path = String::from_utf8_lossy(&buf[..end]).into_owned();
+            if !path.is_empty() {
+                out.push(path);
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Vec::new()
     }
 }
 

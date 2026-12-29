@@ -42,13 +42,63 @@ static sem_id sAppReadySem = -1;
 static std::atomic<bool> sAppQuitting{false};
 static std::atomic<bool> sAppQuitRequested{false};
 static char sAppSignature[128] = "application/x-vnd.RenkuOS-GPUI";
+static BLocker sOpenPathsLock("renku_gpui_open_paths");
+static std::deque<std::string> sOpenPaths;
+
+static void
+push_app_open_path(const char* path)
+{
+	if (path == nullptr || path[0] == '\0')
+		return;
+	if (sOpenPathsLock.Lock()) {
+		if (sOpenPaths.size() < static_cast<size_t>(kMaxDroppedRefsPerMessage))
+			sOpenPaths.emplace_back(path);
+		sOpenPathsLock.Unlock();
+	}
+}
 
 class RenkuApplication : public BApplication {
 public:
 	explicit RenkuApplication(const char* signature)
 		:
-		BApplication(signature)
+		BApplication(signature),
+		fSawReadyToRun(false)
 	{
+	}
+
+	void ReadyToRun() override
+	{
+		fSawReadyToRun = true;
+		BApplication::ReadyToRun();
+	}
+
+	void RefsReceived(BMessage* message) override
+	{
+		if (message == nullptr)
+			return;
+		entry_ref ref;
+		for (int32 i = 0; i < kMaxDroppedRefsPerMessage
+			&& message->FindRef("refs", i, &ref) == B_OK; ++i) {
+			// Resolve Tracker / BRoster entry_ref without traversing untrusted
+			// symlinks on the BApplication looper thread.
+			BEntry entry(&ref, false);
+			BPath path;
+			if (entry.InitCheck() == B_OK && entry.GetPath(&path) == B_OK)
+				push_app_open_path(path.Path());
+		}
+	}
+
+	void ArgvReceived(int32 argc, char** argv) override
+	{
+		// Skip the initial startup B_ARGV_RECEIVED (already parsed via
+		// std::env::args() in main()); forward subsequent invocations routed to
+		// an already-running B_SINGLE_LAUNCH instance.
+		if (!fSawReadyToRun || argv == nullptr || argc <= 1)
+			return;
+		for (int32 i = 1; i < argc && i <= kMaxDroppedRefsPerMessage; ++i) {
+			if (argv[i] != nullptr && argv[i][0] != '\0' && argv[i][0] != '-')
+				push_app_open_path(argv[i]);
+		}
 	}
 
 	void DispatchMessage(BMessage* message, BHandler* handler) override
@@ -86,6 +136,9 @@ public:
 		sAppQuitRequested.store(true, std::memory_order_release);
 		return false;
 	}
+
+private:
+	bool fSawReadyToRun;
 };
 
 struct RenkuEventQueue {
@@ -959,6 +1012,31 @@ renku_app_quit_requested(void)
 	return sAppQuitRequested.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
 }
 
+int32_t
+renku_app_poll_open_path(char* out_path, uint32_t out_cap)
+{
+	if (out_path == nullptr || out_cap == 0)
+		return 0;
+	int32_t got = 0;
+	if (sOpenPathsLock.Lock()) {
+		while (!sOpenPaths.empty()) {
+			const std::string& front = sOpenPaths.front();
+			if (front.size() >= out_cap) {
+				// Never silently truncate a received path to a prefix.
+				sOpenPaths.pop_front();
+				continue;
+			}
+			std::memcpy(out_path, front.data(), front.size());
+			out_path[front.size()] = '\0';
+			sOpenPaths.pop_front();
+			got = 1;
+			break;
+		}
+		sOpenPathsLock.Unlock();
+	}
+	return got;
+}
+
 void
 renku_app_shutdown(void)
 {
@@ -970,6 +1048,10 @@ renku_app_shutdown(void)
 		return;
 	}
 	sAppRefCount = 0;
+	if (sOpenPathsLock.Lock()) {
+		sOpenPaths.clear();
+		sOpenPathsLock.Unlock();
+	}
 	if (sAppThread < 0) {
 		sAppQuitRequested.store(false, std::memory_order_release);
 		sAppInitLock.Unlock();

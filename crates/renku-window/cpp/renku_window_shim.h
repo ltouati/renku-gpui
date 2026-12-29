@@ -130,6 +130,7 @@ int32_t renku_app_init(const char* signature);
 int32_t renku_app_try_retain(void);
 void    renku_app_release(void);
 int32_t renku_app_quit_requested(void);
+int32_t renku_app_poll_open_path(char* out_path, uint32_t out_cap);
 void    renku_app_shutdown(void);
 
 RenkuWindowHandle* renku_window_create(const char* title, uint32_t width,
