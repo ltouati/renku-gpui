@@ -65,9 +65,22 @@ impl MenuBarState {
     }
 }
 
-/// Returns the pixel height of a [`renku_menu_bar`] for the given theme metrics.
+/// Native Haiku `BMenuBar` per-item left/right margin (`MenuBar.cpp`:
+/// `lr = be_plain_font->Size() * 2.0f / 3.0f`). Combined with the 1 px
+/// inclusive-`BRect` item advance in `BMenu::_ComputeRowLayout`, adjacent menu
+/// labels sit `2 * lr + 1` px apart (17 px at 12 pt, 25 px at 18 pt).
+pub fn renku_menu_bar_item_padding_x(theme: &HaikuTheme) -> f32 {
+    (theme.metrics().plain_font * (2.0 / 3.0)).round()
+}
+
+/// Returns the pixel height of a [`renku_menu_bar`] matching Haiku's
+/// `BMenuBar::_InitData` (`tb = fontSize / 6`) and `BMenu::_ComputeRowLayout`
+/// (`ceil(ascent + descent + 2 * tb) + 1`, where Noto Sans `ascent + descent`
+/// scales at `1.362 * fontSize`: 22 px at 12 pt, 32 px at 18 pt).
 pub fn renku_menu_bar_height(theme: &HaikuTheme) -> f32 {
-    (theme.metrics().plain_font + 10.0).ceil()
+    let fs = theme.metrics().plain_font;
+    let tb = fs / 6.0;
+    (fs * 1.362 + 2.0 * tb).ceil() + 1.0
 }
 
 /// Renders a full-viewport transparent click-outside dismissal layer below the
@@ -187,6 +200,7 @@ where
     let grad_top = tint_color(base, 0.69);
     let grad_bot = tint_color(base, 1.03);
     let bar_h = renku_menu_bar_height(theme);
+    let item_pad_x = renku_menu_bar_item_padding_x(theme);
 
     let rows = (bar_h as usize).saturating_sub(2).max(1);
     let grad = haiku_gradient_layer(haiku_vertical_gradient(
@@ -194,14 +208,15 @@ where
         rows,
     ));
 
+    // Match native BMenuBar::_ComputeRowLayout: item 0 starts flush at x = 0
+    // (no outer horizontal bar inset) with a 1 px advance between adjacent items.
     let mut items_row = div()
         .size_full()
         .relative()
-        .px(px(4.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0));
+        .gap(px(1.0));
 
     for (menu_idx, menu) in state.menus.iter().enumerate() {
         let is_open = state.open_menu == Some(menu_idx);
@@ -214,7 +229,7 @@ where
         let mut item_el = div()
             .id(ElementId::Name(format!("menubar-top-{menu_idx}").into()))
             .h_full()
-            .px(px(10.0))
+            .px(px(item_pad_x))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -359,5 +374,29 @@ mod tests {
             |_, _, _, _, _| {},
             |_, _, _, _, _, _| {},
         );
+    }
+
+    #[test]
+    fn menu_bar_metrics_match_native_haiku_bmenubar_across_font_sizes() {
+        let mut t = HaikuTheme::default();
+        for (font_size, expected_h, expected_lr) in [
+            (12.0_f32, 22.0_f32, 8.0_f32),
+            (14.0, 25.0, 9.0),
+            (16.0, 29.0, 11.0),
+            (18.0, 32.0, 12.0),
+            (24.0, 42.0, 16.0),
+        ] {
+            t.plain_font_size = font_size;
+            assert_eq!(
+                renku_menu_bar_height(&t),
+                expected_h,
+                "bar height mismatch at font_size={font_size}"
+            );
+            assert_eq!(
+                renku_menu_bar_item_padding_x(&t),
+                expected_lr,
+                "item horizontal padding mismatch at font_size={font_size}"
+            );
+        }
     }
 }
