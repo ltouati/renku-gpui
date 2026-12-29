@@ -16,14 +16,17 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
 - For detailed Haiku/GPUI gotchas, security primitives, and the live-hardware E2E harness, see [references/pitfalls-and-e2e.md](./references/pitfalls-and-e2e.md).
 - For the canonical 4-job cached GitHub Actions CI + QEMU E2E + `.hpkg` packaging + GitHub Release workflow template (with Rust/E2E test summaries and linked screenshot gallery), see [references/ci-workflow-template.md](./references/ci-workflow-template.md).
 
-## 1. Repository, GitHub Hosting, Naming & Architecture Conventions
+## 1. Mockup-First Design, Repository, GitHub Hosting, Naming & Architecture Conventions
 
-- **GitHub Repository (Required):**
+- **Mockup-First Design Gate (Required for New Apps):**
+  - Before scaffolding code for any new RenkuOS desktop app, generate **BeOS + Apple-craft Nano Banana concept mockups** (main window plus any secondary floating overlay or key modal, referencing an approved sister BeOS mockup for chrome consistency, with **no app icon in the top bar**), present them in a `RequestFeedback: true` artifact, and get user approval first.
+- **GitHub Repository & Complete `README.md` (Required):**
   - Always create the repository under the `ltouati/` GitHub namespace as `ltouati/Renku<AppName>` (e.g. `ltouati/RenkuPreview`, `ltouati/RenkuCast`):
     ```bash
     gh repo create ltouati/Renku<AppName> --public --source=. --remote=origin
     ```
   - Always include `.github/workflows/ci.yml` from [references/ci-workflow-template.md](./references/ci-workflow-template.md) with all 4 jobs (parallel `test-and-lint` using `rust-test-summary`, cached `package-renku-x86_64`, `qemu-e2e` with linked `e2e-screenshots` gallery, and gated `publish-release` publishing `<pkg>-<ver>-1-x86_64.hpkg` + `.sha256` GitHub Releases) plus `tests/e2e/run-e2e.sh`, and register the app in `renku-auto-update`.
+  - **Mandatory Complete `README.md`:** Never ship an app with a missing or skeleton `README.md`. Include a CI status badge, clickable live QEMU screenshots linked from the `e2e-screenshots` branch (Light/EN, Dark/FR, and key secondary surfaces), full feature & security overview, keyboard shortcuts table, CLI usage examples, `renku-auto-update` + `pkgman` installation, build/test/packaging/E2E commands, project layout, and MIT license.
 - **Naming:**
   - Repo / crate name: `renku-<app>` (e.g. `renku-preview`, `renku-cast`)
   - Package name: `renku_<app>` (`renku_preview-0.1.0-1-x86_64.hpkg`)
@@ -85,7 +88,8 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
 
 ## 4. Security & Concurrency Checklist
 
-- Store logs, caches, and temp files in a private `0o700` user directory (`user_home_dir("/boot/home").join("config/cache/<app>")`) opened via `renku_kit::os_util::{open_private_file_trunc, create_private_new_file, atomic_write_private}` (`O_NOFOLLOW | O_NONBLOCK`, `0o600`, `O_EXCL`). Never create predictable files in `/tmp`.
+- Store logs, caches, and temp files in a private `0o700` user directory (`user_home_dir("/boot/home").join("config/cache/<app>")`) opened via `renku_kit::os_util::{open_private_file_trunc, create_private_new_file, atomic_write_private}` (`libc::O_NOFOLLOW | libc::O_NONBLOCK`, `0o600`, `O_EXCL`). Never create predictable files in `/tmp`.
+- **Cross-Process State Locking & Live Reload:** Whenever persistent state is shared across the GUI, Control Center widget, SpotLight plugin, or CLI, serialize read-modify-write via an advisory lock (`std::fs::File::lock()` on `<data_dir>/.<store>.lock`, `O_NOFOLLOW | O_CLOEXEC`, `0o600`), and reload on `(mtime, byte_len)` change in running GUIs before mutating or polling so external toggles (e.g. Pause/Lock) take effect immediately without being overwritten.
 - Cap diagnostic log size (e.g. 256 KiB) and redact tokens/credentials before writing.
 - Run all blocking I/O, image/PDF decoding, subprocess spawning, and network calls on `cx.background_executor()`, paired with a monotonic `u64` generation counter so stale results/windows are dropped cleanly.
 - Strip control chars and Unicode BiDi overrides (`U+202A..=202E`, `U+2066..=2069`) from untrusted strings before rendering.
