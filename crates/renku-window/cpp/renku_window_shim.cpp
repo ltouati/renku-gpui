@@ -1323,6 +1323,9 @@ renku_window_query_system_font(int32_t kind,
 	char* out_family, uint32_t family_cap,
 	char* out_style, uint32_t style_cap)
 {
+	if (be_app == nullptr)
+		return -1;
+
 	const BFont* font = be_plain_font;
 	if (kind == 1)
 		font = be_bold_font;
