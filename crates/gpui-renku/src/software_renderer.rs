@@ -66,12 +66,40 @@ fn blend_pixel_bgra(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
         dst[3] = 255;
         return;
     }
-    let a = u32::from(sa);
-    let inv = 255 - a;
-    dst[0] = div255(u32::from(sb) * a + u32::from(dst[0]) * inv);
-    dst[1] = div255(u32::from(sg) * a + u32::from(dst[1]) * inv);
-    dst[2] = div255(u32::from(sr) * a + u32::from(dst[2]) * inv);
-    dst[3] = 255;
+    let da = dst[3];
+    if da == 255 {
+        let a = u32::from(sa);
+        let inv = 255 - a;
+        dst[0] = div255(u32::from(sb) * a + u32::from(dst[0]) * inv);
+        dst[1] = div255(u32::from(sg) * a + u32::from(dst[1]) * inv);
+        dst[2] = div255(u32::from(sr) * a + u32::from(dst[2]) * inv);
+        dst[3] = 255;
+        return;
+    }
+    if da == 0 {
+        dst[0] = sb;
+        dst[1] = sg;
+        dst[2] = sr;
+        dst[3] = sa;
+        return;
+    }
+    // Straight-alpha Porter-Duff SRC_OVER onto a partially transparent destination.
+    let sa32 = u32::from(sa);
+    let da32 = u32::from(da);
+    let da_rem = (da32 * (255 - sa32) + 127) / 255;
+    let out_a = (sa32 + da_rem).min(255);
+    if out_a == 0 {
+        dst[0] = 0;
+        dst[1] = 0;
+        dst[2] = 0;
+        dst[3] = 0;
+        return;
+    }
+    let half = out_a / 2;
+    dst[0] = ((u32::from(sb) * sa32 + u32::from(dst[0]) * da_rem + half) / out_a).min(255) as u8;
+    dst[1] = ((u32::from(sg) * sa32 + u32::from(dst[1]) * da_rem + half) / out_a).min(255) as u8;
+    dst[2] = ((u32::from(sr) * sa32 + u32::from(dst[2]) * da_rem + half) / out_a).min(255) as u8;
+    dst[3] = out_a as u8;
 }
 
 #[inline]
@@ -94,10 +122,14 @@ fn fill_span_bgra(row: &mut [u8], x0: usize, x1: usize, bgra: [u8; 4]) {
         let sg = u32::from(bgra[1]) * a;
         let sr = u32::from(bgra[2]) * a;
         for px in slice.as_chunks_mut::<4>().0 {
-            px[0] = div255(sb + u32::from(px[0]) * inv);
-            px[1] = div255(sg + u32::from(px[1]) * inv);
-            px[2] = div255(sr + u32::from(px[2]) * inv);
-            px[3] = 255;
+            if px[3] == 255 {
+                px[0] = div255(sb + u32::from(px[0]) * inv);
+                px[1] = div255(sg + u32::from(px[1]) * inv);
+                px[2] = div255(sr + u32::from(px[2]) * inv);
+                px[3] = 255;
+            } else {
+                blend_pixel_bgra(px, bgra[0], bgra[1], bgra[2], bgra[3]);
+            }
         }
     }
 }
@@ -186,6 +218,7 @@ pub struct RenkuSoftwareRenderer {
     bytes_per_row: u32,
     pixels: Vec<u8>,
     text_config: TextRenderConfig,
+    transparent: bool,
     trace_gpu: bool,
     gamma_cache: GammaLutCache,
     scratch: SceneFrameScratch,
@@ -204,10 +237,19 @@ impl RenkuSoftwareRenderer {
             bytes_per_row,
             pixels: vec![0u8; len],
             text_config: TextRenderConfig::default(),
+            transparent: false,
             trace_gpu,
             gamma_cache: GammaLutCache::new(),
             scratch: SceneFrameScratch::new(),
         }
+    }
+
+    pub fn set_transparent(&mut self, transparent: bool) {
+        self.transparent = transparent;
+    }
+
+    pub fn is_transparent(&self) -> bool {
+        self.transparent
     }
 
     pub fn device_name(&self) -> String {
@@ -276,14 +318,16 @@ impl RenkuSoftwareRenderer {
         );
         let batch_count = self.scratch.draw_batches.len();
 
-        let fast_opaque_backdrop = matches!(
-            self.scratch.draw_batches.first(),
-            Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
-        ) && self
-            .scratch
-            .quads
-            .first()
-            .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
+        let fast_opaque_backdrop = !self.transparent
+            && matches!(
+                self.scratch.draw_batches.first(),
+                Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
+            )
+            && self
+                .scratch
+                .quads
+                .first()
+                .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
 
         if fast_opaque_backdrop {
             let bg = self.scratch.quads[0].bg_rgba;
@@ -292,8 +336,13 @@ impl RenkuSoftwareRenderer {
                 *px = fill;
             }
         } else {
+            let clear = if self.transparent {
+                [0, 0, 0, 0]
+            } else {
+                [0, 0, 0, 255]
+            };
             for px in self.pixels.as_chunks_mut::<4>().0 {
-                *px = [0, 0, 0, 255];
+                *px = clear;
             }
         }
 
@@ -1041,5 +1090,74 @@ mod tests {
             color_rgba: [1.0, 1.0, 1.0, 1.0],
         };
         draw_poly_sprite(&mut pixels, 16, 16, 64, &extreme_sprite, &atlas_bgra);
+    }
+
+    #[test]
+    fn transparent_surface_keeps_rounded_outer_corners_clear_without_dark_fringe() {
+        let atlas = RenkuAtlas::new();
+        let mut r = RenkuSoftwareRenderer::new(64, 48);
+        r.set_transparent(true);
+        let mut scene = Scene::default();
+
+        // Rounded translucent light pill covering full bounds (like RenkuCapture HUD bar).
+        scene.quads.push(Quad {
+            order: 1,
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(0.0),
+                    y: ScaledPixels(0.0),
+                },
+                size: Size {
+                    width: ScaledPixels(64.0),
+                    height: ScaledPixels(48.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(0.0),
+                        y: ScaledPixels(0.0),
+                    },
+                    size: Size {
+                        width: ScaledPixels(64.0),
+                        height: ScaledPixels(48.0),
+                    },
+                },
+            },
+            background: gpui::rgba(0xf9fafbf6).into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii: Corners::all(ScaledPixels(14.0)),
+            border_widths: Edges::default(),
+            border_style: Default::default(),
+        });
+
+        let buf = r.draw_scene(&scene, &atlas);
+        // All 4 outer corners outside the 14px radius MUST be fully transparent (alpha = 0).
+        assert_eq!(px_at(buf, 64, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(px_at(buf, 64, 63, 0), [0, 0, 0, 0]);
+        assert_eq!(px_at(buf, 64, 0, 47), [0, 0, 0, 0]);
+        assert_eq!(px_at(buf, 64, 63, 47), [0, 0, 0, 0]);
+
+        // Interior preserves translucent straight RGB and alpha (~0xf6 = 246).
+        let center = px_at(buf, 64, 32, 24);
+        assert!(center[0] > 240 && center[1] > 240 && center[2] > 240);
+        assert!(center[3].abs_diff(0xf6) <= 1, "center alpha={}", center[3]);
+
+        // Every anti-aliased edge pixel (0 < alpha < 245) must keep bright straight RGB
+        // rather than premultiplied darkening against black.
+        let mut saw_aa_edge = false;
+        for y in 0..16 {
+            for x in 0..16 {
+                let p = px_at(buf, 64, x, y);
+                if p[3] > 0 && p[3] < 240 {
+                    saw_aa_edge = true;
+                    assert!(
+                        p[0] > 235 && p[1] > 235 && p[2] > 235,
+                        "dark fringe on transparent rounded edge at ({x},{y}): {p:?}"
+                    );
+                }
+            }
+        }
+        assert!(saw_aa_edge, "expected anti-aliased edge pixels on rounded corner");
     }
 }

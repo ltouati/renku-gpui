@@ -239,7 +239,8 @@ impl RenkuWindow {
 
         let env_software = std::env::var("RENKU_RENDERER")
             .is_ok_and(|v| v.eq_ignore_ascii_case("software") || v.eq_ignore_ascii_case("cpu"));
-        let renderer = if use_software || env_software {
+        let is_transparent = (extra_flags.0 & WindowFlags::TRANSPARENT.0) != 0;
+        let mut renderer = if use_software || env_software {
             WindowRenderer::Software(Box::new(RenkuSoftwareRenderer::new(width, height)))
         } else {
             let reused_ctx = shared_gpu_context.is_some();
@@ -265,6 +266,7 @@ impl RenkuWindow {
                 }
             }
         };
+        renderer.set_transparent(is_transparent);
 
         let native = if let Some(app) = native_app {
             let mut flag_bits = if params.titlebar.is_none() {
@@ -313,7 +315,11 @@ impl RenkuWindow {
             hovered: false,
             fullscreen: false,
             appearance: appearance_from_dark_flag(renku_window::is_system_dark()),
-            background_appearance: WindowBackgroundAppearance::Opaque,
+            background_appearance: if is_transparent {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             input_handler: None,
             native,
             present: PresentController::new(),
@@ -965,7 +971,11 @@ impl PlatformWindow for RenkuWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        self.state.lock().background_appearance = background_appearance;
+        let mut st = self.state.lock();
+        st.background_appearance = background_appearance;
+        let transparent = (st.extra_flags.0 & WindowFlags::TRANSPARENT.0) != 0
+            || matches!(background_appearance, WindowBackgroundAppearance::Transparent);
+        st.renderer.set_transparent(transparent);
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
@@ -1068,10 +1078,12 @@ impl PlatformWindow for RenkuWindow {
             } = &mut *st;
             *frames_drawn = frames_drawn.wrapping_add(1);
             if let Some(native_win) = native.as_mut() {
-                let skip_readback =
-                    present.should_skip_readback(renderer.next_scanout_token(), w, h);
+                let is_transparent = renderer.is_transparent();
+                let skip_readback = !is_transparent
+                    && present.should_skip_readback(renderer.next_scanout_token(), w, h);
                 let (scanout_token, did_readback) =
                     renderer.draw_scene_for_present(scene, atlas, skip_readback);
+                let scanout_token = if is_transparent { None } else { scanout_token };
                 if did_readback {
                     record_sample_pixels(
                         renderer.cached_readback_bytes(),

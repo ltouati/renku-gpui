@@ -1071,6 +1071,8 @@ pub struct RenkuBladeRenderer {
     target: gpu::Texture,
     target_view: gpu::TextureView,
     readback: SharedGpuBuffer,
+    straight_readback: Vec<u8>,
+    transparent: bool,
     scanout_slots: Option<[ScanoutSlot; 2]>,
     scanout_slot_idx: usize,
     scanout_slots_presented: bool,
@@ -1087,6 +1089,33 @@ pub struct RenkuBladeRenderer {
     device_lost: bool,
     scratch: SceneFrameScratch,
     logged_truncation: bool,
+}
+
+/// Converts premultiplied BGRA8 pixels (produced by `BlendState::ALPHA_BLENDING`
+/// over a `TransparentBlack` render target) into straight-alpha BGRA8 for
+/// RenkuOS `app_server`'s `Compositor::_BlendPixels` (`B_TRANSPARENT_WINDOW`).
+pub(crate) fn unpremultiply_bgra(src: &[u8], dst: &mut Vec<u8>) {
+    dst.resize(src.len(), 0);
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = s[3];
+        if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else if a == 255 {
+            *d = *s;
+        } else {
+            let a32 = u32::from(a);
+            let half = a32 / 2;
+            d[0] = ((u32::from(s[0]) * 255 + half) / a32).min(255) as u8;
+            d[1] = ((u32::from(s[1]) * 255 + half) / a32).min(255) as u8;
+            d[2] = ((u32::from(s[2]) * 255 + half) / a32).min(255) as u8;
+            d[3] = a;
+        }
+    }
 }
 
 /// Returns `true` when `quad` is an opaque, borderless, unrounded rectangle
@@ -1403,6 +1432,8 @@ impl RenkuBladeRenderer {
             target,
             target_view,
             readback,
+            straight_readback: Vec::new(),
+            transparent: false,
             scanout_slots,
             scanout_slot_idx: 0,
             scanout_slots_presented: false,
@@ -1619,9 +1650,23 @@ impl RenkuBladeRenderer {
         }
     }
 
+    pub fn set_transparent(&mut self, transparent: bool) {
+        self.transparent = transparent;
+        if !transparent {
+            self.straight_readback.clear();
+        }
+    }
+
+    pub fn is_transparent(&self) -> bool {
+        self.transparent
+    }
+
     /// Returns the scanout token of the next ping-pong VRAM slot, if zero-copy
     /// `AS_SET_3D_OVERLAY` export is active on this device.
     pub fn next_scanout_token(&self) -> Option<u32> {
+        if self.transparent {
+            return None;
+        }
         self.scanout_slots
             .as_ref()
             .map(|slots| slots[self.scanout_slot_idx % 2].token)
@@ -1689,8 +1734,28 @@ impl RenkuBladeRenderer {
     /// Returns the CPU readback buffer populated by the most recent frame with
     /// `did_readback == true` (or by [`Self::readback_target`]).
     pub fn cached_readback_bytes(&self) -> &[u8] {
+        if self.transparent && !self.straight_readback.is_empty() {
+            return &self.straight_readback;
+        }
         let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
         self.readback_bytes(total)
+    }
+
+    fn refresh_straight_readback(&mut self) {
+        if !self.transparent {
+            return;
+        }
+        let total = (self.bytes_per_row as usize).saturating_mul(self.height as usize);
+        let n = total.min(self.readback.capacity);
+        let ptr = self.readback.raw.data();
+        if self.device_lost || self.last_sync_point.is_some() || ptr.is_null() || n == 0 {
+            self.straight_readback.clear();
+            return;
+        }
+        // SAFETY: GPU idle (`last_sync_point.is_none()`), `ptr` is a valid shared
+        // staging allocation of at least `n` bytes, and `straight_readback` is disjoint.
+        let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+        unpremultiply_bgra(src, &mut self.straight_readback);
     }
 
     /// Performs an on-demand GPU->CPU readback of the already-rendered `self.target`
@@ -1726,6 +1791,8 @@ impl RenkuBladeRenderer {
         if !self.context.wait_for(&sp, 5000) {
             eprintln!("  [gpui-renku] error: Blade on-demand readback timed out; keeping sync point");
             self.last_sync_point = Some(sp);
+        } else {
+            self.refresh_straight_readback();
         }
         self.cached_readback_bytes()
     }
@@ -1868,14 +1935,16 @@ impl RenkuBladeRenderer {
         };
 
         let batch_count = self.scratch.draw_batches.len();
-        let fast_opaque_backdrop = matches!(
-            self.scratch.draw_batches.first(),
-            Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
-        ) && self
-            .scratch
-            .quads
-            .first()
-            .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
+        let fast_opaque_backdrop = !self.transparent
+            && matches!(
+                self.scratch.draw_batches.first(),
+                Some(DrawBatch::Quads { start: 0, count }) if *count >= 1
+            )
+            && self
+                .scratch
+                .quads
+                .first()
+                .is_some_and(|q| is_opaque_fullscreen_backdrop(q, self.width, self.height));
 
         {
             let mut pass = self.encoder.render(
@@ -1885,6 +1954,8 @@ impl RenkuBladeRenderer {
                         view: self.target_view,
                         init_op: if fast_opaque_backdrop {
                             gpu::InitOp::DontCare
+                        } else if self.transparent {
+                            gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack)
                         } else {
                             gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack)
                         },
@@ -1952,7 +2023,9 @@ impl RenkuBladeRenderer {
                 }
             }
         }
-        let exported_scanout = if let Some(slots) = self.scanout_slots.as_ref() {
+        let exported_scanout = if !self.transparent
+            && let Some(slots) = self.scanout_slots.as_ref()
+        {
             let idx = self.scanout_slot_idx % 2;
             self.scanout_slot_idx ^= 1;
             let slot = &slots[idx];
@@ -2016,6 +2089,9 @@ impl RenkuBladeRenderer {
             eprintln!("  [gpui-renku] error: Blade frame wait timed out after 10s; deferring GPU reuse");
             self.last_sync_point = Some(sp);
             return (None, false);
+        }
+        if do_readback {
+            self.refresh_straight_readback();
         }
         if self.trace_gpu {
             eprintln!(
@@ -2087,6 +2163,20 @@ impl WindowRenderer {
         match self {
             Self::Blade(r) => r.set_text_config(config),
             Self::Software(r) => r.set_text_config(config),
+        }
+    }
+
+    pub fn set_transparent(&mut self, transparent: bool) {
+        match self {
+            Self::Blade(r) => r.set_transparent(transparent),
+            Self::Software(r) => r.set_transparent(transparent),
+        }
+    }
+
+    pub fn is_transparent(&self) -> bool {
+        match self {
+            Self::Blade(r) => r.is_transparent(),
+            Self::Software(r) => r.is_transparent(),
         }
     }
 
@@ -2605,5 +2695,30 @@ mod tests {
         assert!(!scratch.prepare(&scene, true, 0, None));
         assert_eq!(scratch.quads.len(), 3);
         assert_eq!(scratch.bg_cache.len(), 1);
+    }
+
+    #[test]
+    fn unpremultiply_bgra_recovers_straight_alpha_and_preserves_extremes() {
+        let premul = [
+            0u8, 0, 0, 0,         // transparent -> [0, 0, 0, 0]
+            10, 20, 30, 0,        // garbage RGB with alpha=0 -> [0, 0, 0, 0]
+            40, 80, 120, 255,     // opaque -> unchanged
+            128, 128, 128, 128,   // 50% premul white -> straight white [255, 255, 255, 128]
+            64, 32, 0, 128,       // 50% premul (B=128, G=64, R=0) -> [128, 64, 0, 128]
+            200, 100, 50, 100,    // out-of-range premul clamps cleanly to 255
+        ];
+        let mut out = Vec::new();
+        unpremultiply_bgra(&premul, &mut out);
+        assert_eq!(&out[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&out[8..12], &[40, 80, 120, 255]);
+        assert_eq!(&out[12..16], &[255, 255, 255, 128]);
+        assert!((out[16] as i16 - 128).abs() <= 1);
+        assert!((out[17] as i16 - 64).abs() <= 1);
+        assert_eq!(out[18], 0);
+        assert_eq!(out[19], 128);
+        assert_eq!(out[20], 255);
+        assert_eq!(out[21], 255);
+        assert_eq!(out[23], 100);
     }
 }

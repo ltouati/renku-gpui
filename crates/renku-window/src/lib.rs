@@ -105,6 +105,11 @@ impl WindowFlags {
     /// surfaces (maps `BORDERLESS | SHADOW` to `B_BORDERED_WINDOW_LOOK`, matching
     /// Haiku's native Deskbar and floating popups).
     pub const SHADOW: Self = Self(1 << 6);
+    /// Requests per-pixel alpha transparency (`B_TRANSPARENT_WINDOW` with
+    /// `B_NO_BORDER_WINDOW_LOOK` and `B_RGBA32` presentation) so rounded or
+    /// non-rectangular floating surfaces composite cleanly over the desktop
+    /// without black corner triangles or square decorator borders.
+    pub const TRANSPARENT: Self = Self(1 << 7);
 
     /// Bitmask of all defined native `RenkuWindowFlags` bits.
     pub const ALL_KNOWN_BITS: u32 = Self::BORDERLESS.0
@@ -113,7 +118,8 @@ impl WindowFlags {
         | Self::ALL_WORKSPACES.0
         | Self::AVOID_FOCUS.0
         | Self::MATCH_SCREEN.0
-        | Self::SHADOW.0;
+        | Self::SHADOW.0
+        | Self::TRANSPARENT.0;
 
     /// Masks off any unrecognized high flag bits before crossing the C-ABI boundary.
     pub const fn sanitized(self) -> Self {
@@ -124,7 +130,9 @@ impl WindowFlags {
     /// so `app_server`'s compositor casts a soft drop shadow around a borderless
     /// panel or popup without adding a title tab.
     pub const fn uses_bordered_shadow_look(self) -> bool {
-        (self.0 & Self::BORDERLESS.0) != 0 && (self.0 & Self::SHADOW.0) != 0
+        (self.0 & Self::BORDERLESS.0) != 0
+            && (self.0 & Self::SHADOW.0) != 0
+            && (self.0 & Self::TRANSPARENT.0) == 0
     }
 }
 
@@ -1192,10 +1200,21 @@ mod tests {
         assert_eq!(WindowFlags::MATCH_SCREEN.0, 1 << 5);
         assert_eq!(WindowFlags::SHADOW.0 & (others | WindowFlags::MATCH_SCREEN.0), 0);
         assert_eq!(WindowFlags::SHADOW.0, 1 << 6);
+        assert_eq!(
+            WindowFlags::TRANSPARENT.0 & (others | WindowFlags::MATCH_SCREEN.0 | WindowFlags::SHADOW.0),
+            0
+        );
+        assert_eq!(WindowFlags::TRANSPARENT.0, 1 << 7);
 
         assert!(!WindowFlags::TITLED.uses_bordered_shadow_look());
         assert!(!WindowFlags::BORDERLESS.uses_bordered_shadow_look());
         assert!(!WindowFlags::SHADOW.uses_bordered_shadow_look());
+        assert!(
+            !WindowFlags(
+                WindowFlags::BORDERLESS.0 | WindowFlags::SHADOW.0 | WindowFlags::TRANSPARENT.0
+            )
+            .uses_bordered_shadow_look()
+        );
         assert!(WindowFlags(WindowFlags::BORDERLESS.0 | WindowFlags::SHADOW.0)
             .uses_bordered_shadow_look());
         assert!(

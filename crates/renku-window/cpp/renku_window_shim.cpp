@@ -217,7 +217,7 @@ app_looper_entry(void* /*arg*/)
 class RenkuSurfaceView : public BView {
 public:
 	RenkuSurfaceView(BRect frame, bool borderless, bool allowBorderlessDrag,
-		std::shared_ptr<RenkuEventQueue> queue)
+		bool transparent, std::shared_ptr<RenkuEventQueue> queue)
 		:
 		BView(frame, "renku_gpui_surface", B_FOLLOW_ALL,
 			B_WILL_DRAW | B_FRAME_EVENTS),
@@ -227,6 +227,7 @@ public:
 		fQueue(std::move(queue)),
 		fBorderless(borderless),
 		fAllowBorderlessDrag(allowBorderlessDrag),
+		fTransparent(transparent),
 		fDragMode(0)
 	{
 		// Keep view background transparent so app_server never pre-fills a
@@ -281,7 +282,7 @@ public:
 			fBitmap = new (std::nothrow) BBitmap(
 				BRect(0, 0, static_cast<float>(width - 1),
 					static_cast<float>(height - 1)),
-				B_RGB32);
+				fTransparent ? B_RGBA32 : B_RGB32);
 			if (fBitmap == nullptr || fBitmap->InitCheck() != B_OK) {
 				delete fBitmap;
 				fBitmap = nullptr;
@@ -330,9 +331,12 @@ public:
 		if (fBitmap != nullptr) {
 			BRect bmpBounds = fBitmap->Bounds();
 			BRect overlap = updateRect & bmpBounds;
-			if (overlap.IsValid())
+			if (overlap.IsValid()) {
+				if (fTransparent)
+					SetDrawingMode(B_OP_COPY);
 				DrawBitmap(fBitmap, overlap, overlap);
-			if (!bmpBounds.Contains(updateRect)) {
+			}
+			if (!fTransparent && !bmpBounds.Contains(updateRect)) {
 				SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 				if (updateRect.right > bmpBounds.right) {
 					FillRect(BRect(
@@ -346,7 +350,7 @@ public:
 						updateRect.bottom));
 				}
 			}
-		} else if (!fHasEverPresented.load(std::memory_order_acquire)) {
+		} else if (!fTransparent && !fHasEverPresented.load(std::memory_order_acquire)) {
 			SetHighUIColor(B_PANEL_BACKGROUND_COLOR);
 			FillRect(updateRect);
 		}
@@ -558,6 +562,7 @@ private:
 	std::shared_ptr<RenkuEventQueue> fQueue;
 	bool fBorderless;
 	bool fAllowBorderlessDrag;
+	bool fTransparent;
 	int fDragMode;
 	BPoint fDragStartScreen;
 	BRect fDragStartFrame;
@@ -578,8 +583,9 @@ class RenkuHostWindow : public BWindow {
 public:
 	RenkuHostWindow(BRect frame, const char* title, window_look look,
 		window_feel feel, uint32 winFlags, uint32 workspaces,
-		bool borderless, bool allowBorderlessDrag, bool avoidFocus,
-		bool matchScreen, std::shared_ptr<RenkuEventQueue> queue,
+		bool borderless, bool allowBorderlessDrag, bool transparent,
+		bool avoidFocus, bool matchScreen,
+		std::shared_ptr<RenkuEventQueue> queue,
 		std::shared_ptr<WindowAliveBox> alive)
 		:
 		BWindow(frame, title, look, feel, winFlags, workspaces),
@@ -605,7 +611,7 @@ public:
 			fWasFullyOnScreen = fScreenFrame.Contains(frame);
 		}
 		fView = new (std::nothrow) RenkuSurfaceView(Bounds(), borderless,
-			allowBorderlessDrag, fQueue);
+			allowBorderlessDrag, transparent, fQueue);
 		if (fView != nullptr) {
 			AddChild(fView);
 			if (!fAvoidFocus)
@@ -1005,9 +1011,12 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 
 	bool borderless = (flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0;
 	bool hasShadow = (flags & RENKU_WINDOW_FLAG_SHADOW) != 0;
-	window_look look = borderless
-		? (hasShadow ? B_BORDERED_WINDOW_LOOK : B_NO_BORDER_WINDOW_LOOK)
-		: B_TITLED_WINDOW_LOOK;
+	bool transparent = (flags & RENKU_WINDOW_FLAG_TRANSPARENT) != 0;
+	window_look look = transparent
+		? B_NO_BORDER_WINDOW_LOOK
+		: (borderless
+			? (hasShadow ? B_BORDERED_WINDOW_LOOK : B_NO_BORDER_WINDOW_LOOK)
+			: B_TITLED_WINDOW_LOOK);
 	window_feel feel = (flags & RENKU_WINDOW_FLAG_FLOATING)
 		? B_FLOATING_ALL_WINDOW_FEEL
 		: B_NORMAL_WINDOW_FEEL;
@@ -1017,6 +1026,13 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	bool avoidFocus = (flags & RENKU_WINDOW_FLAG_AVOID_FOCUS) != 0;
 	bool matchScreen = (flags & RENKU_WINDOW_FLAG_MATCH_SCREEN) != 0;
 	uint32 winFlags = B_ASYNCHRONOUS_CONTROLS;
+	if (transparent) {
+#ifdef B_TRANSPARENT_WINDOW
+		winFlags |= B_TRANSPARENT_WINDOW;
+#else
+		winFlags |= 0x80000000u;
+#endif
+	}
 	if (isDeskbar) {
 		winFlags |= B_WILL_ACCEPT_FIRST_CLICK | B_NOT_ZOOMABLE
 			| B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_MOVABLE
@@ -1064,8 +1080,8 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		top + static_cast<float>(height) - 1.0f);
 	RenkuHostWindow* win = new (std::nothrow) RenkuHostWindow(frame,
 		title != nullptr ? title : "RenkuOS GPUI", look, feel, winFlags,
-		workspaces, borderless, allowBorderlessDrag, avoidFocus, matchScreen,
-		queue, alive);
+		workspaces, borderless, allowBorderlessDrag, transparent, avoidFocus,
+		matchScreen, queue, alive);
 	if (win == nullptr || win->SurfaceView() == nullptr) {
 		if (win != nullptr && win->Lock())
 			win->Quit();
