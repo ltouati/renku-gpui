@@ -33,6 +33,43 @@ pub(crate) fn sanitize_logical_dim(v: f32) -> u32 {
     }
 }
 
+/// Backing surface dimension threshold above which `WindowFlags::SCALED_BACKING`
+/// renders into a hardware-scaled backing target (`1440×900` on `2880×1800`
+/// Retina = exact 2× integer upscale with 4× fewer pixels).
+const SCALED_BACKING_THRESHOLD_W: f32 = 2048.0;
+const SCALED_BACKING_THRESHOLD_H: f32 = 1280.0;
+const SCALED_BACKING_TARGET_W: f32 = 1440.0;
+const SCALED_BACKING_TARGET_H: f32 = 900.0;
+
+pub(crate) fn compute_backing_render_scale(
+    logical_w: f32,
+    logical_h: f32,
+    base_scale: f32,
+    scaled_backing: bool,
+) -> f32 {
+    let base = if base_scale.is_finite() {
+        base_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    if !scaled_backing
+        || !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 1.0
+        || logical_h <= 1.0
+    {
+        return base;
+    }
+    let full_w = logical_w * base;
+    let full_h = logical_h * base;
+    if full_w <= SCALED_BACKING_THRESHOLD_W && full_h <= SCALED_BACKING_THRESHOLD_H {
+        return base;
+    }
+    let sx = SCALED_BACKING_TARGET_W / logical_w;
+    let sy = SCALED_BACKING_TARGET_H / logical_h;
+    sx.min(sy).clamp(0.5, base)
+}
+
 fn physical_dim(logical: f32, scale: f32) -> u32 {
     let prod = logical * scale;
     if !prod.is_finite() || prod <= 1.0 {
@@ -174,6 +211,7 @@ pub struct RenkuWindowState {
     pub bounds: Bounds<Pixels>,
     pub extra_flags: WindowFlags,
     pub scale_factor: f32,
+    pub render_scale: f32,
     pub title: String,
     pub mouse_position: Point<Pixels>,
     pub pressed_button: Option<MouseButton>,
@@ -233,8 +271,16 @@ impl RenkuWindow {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|s| s.is_finite() && (1.0..=4.0).contains(s))
             .unwrap_or(1.0);
-        let width = physical_dim(f32::from(params.bounds.size.width), scale_factor);
-        let height = physical_dim(f32::from(params.bounds.size.height), scale_factor);
+        let logical_w = f32::from(params.bounds.size.width);
+        let logical_h = f32::from(params.bounds.size.height);
+        let native_width = physical_dim(logical_w, scale_factor);
+        let native_height = physical_dim(logical_h, scale_factor);
+        let scaled_backing = (extra_flags.0 & WindowFlags::SCALED_BACKING.0) != 0;
+        let render_scale =
+            compute_backing_render_scale(logical_w, logical_h, scale_factor, scaled_backing);
+        let width = physical_dim(logical_w, render_scale);
+        let height = physical_dim(logical_h, render_scale);
+        let start_hidden = (extra_flags.0 & WindowFlags::START_HIDDEN.0) != 0;
         let title = params
             .titlebar
             .as_ref()
@@ -294,13 +340,27 @@ impl RenkuWindow {
                 let x = f32::from(params.bounds.origin.x) * scale_factor;
                 let y = f32::from(params.bounds.origin.y) * scale_factor;
                 Some(
-                    NativeWindow::create_at(app, &title, x, y, width, height, WindowFlags(flag_bits))
-                        .map_err(anyhow::Error::msg)?,
+                    NativeWindow::create_at(
+                        app,
+                        &title,
+                        x,
+                        y,
+                        native_width,
+                        native_height,
+                        WindowFlags(flag_bits),
+                    )
+                    .map_err(anyhow::Error::msg)?,
                 )
             } else {
                 Some(
-                    NativeWindow::create(app, &title, width, height, WindowFlags(flag_bits))
-                        .map_err(anyhow::Error::msg)?,
+                    NativeWindow::create(
+                        app,
+                        &title,
+                        native_width,
+                        native_height,
+                        WindowFlags(flag_bits),
+                    )
+                    .map_err(anyhow::Error::msg)?,
                 )
             }
         } else {
@@ -312,6 +372,7 @@ impl RenkuWindow {
             bounds: params.bounds,
             extra_flags,
             scale_factor,
+            render_scale,
             title,
             mouse_position: OFF_WINDOW_MOUSE_POS,
             pressed_button: None,
@@ -336,7 +397,7 @@ impl RenkuWindow {
             last_corner_bgra: [0; 4],
             last_center_bgra: [0; 4],
             frames_drawn: 0,
-            hidden: false,
+            hidden: start_hidden,
             pending_reveal: false,
             pending_resize: None,
             closed: false,
@@ -350,7 +411,7 @@ impl RenkuWindow {
             state,
             callbacks: RefCell::new(WindowCallbacks::default()),
             display,
-            frame_requested: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            frame_requested: Arc::new(std::sync::atomic::AtomicBool::new(!start_hidden)),
             waker,
         })
     }
@@ -381,24 +442,29 @@ impl RenkuWindow {
             return;
         }
         let clamped = new_scale.clamp(0.5, 4.0);
-        let (logical, changed) = {
+        let (logical, changed, render_scale) = {
             let mut st = self.state.lock();
             if (st.scale_factor - clamped).abs() < 0.001 {
                 return;
             }
             st.scale_factor = clamped;
-            let phys_w = physical_dim(f32::from(st.bounds.size.width), clamped);
-            let phys_h = physical_dim(f32::from(st.bounds.size.height), clamped);
+            let lw = f32::from(st.bounds.size.width);
+            let lh = f32::from(st.bounds.size.height);
+            let scaled_backing = (st.extra_flags.0 & WindowFlags::SCALED_BACKING.0) != 0;
+            let render_scale = compute_backing_render_scale(lw, lh, clamped, scaled_backing);
+            st.render_scale = render_scale;
+            let phys_w = physical_dim(lw, render_scale);
+            let phys_h = physical_dim(lh, render_scale);
             // Keep the active hardware underlay live until the next frame swaps
             // atomically to the new scanout slots (no blank/flash frame).
             st.renderer.resize(phys_w, phys_h);
-            (st.bounds.size, true)
+            (st.bounds.size, true, render_scale)
         };
         if changed {
             invoke_callback(
                 &self.callbacks,
                 |c| &mut c.resize,
-                |cb| cb(logical, clamped),
+                |cb| cb(logical, render_scale),
             );
         }
     }
@@ -464,8 +530,13 @@ impl RenkuWindow {
         }
         let mut st = self.state.lock();
         let s = st.scale_factor;
-        let phys_w = physical_dim(width as f32, s);
-        let phys_h = physical_dim(height as f32, s);
+        let scaled_backing = (st.extra_flags.0 & WindowFlags::SCALED_BACKING.0) != 0;
+        let render_scale =
+            compute_backing_render_scale(width as f32, height as f32, s, scaled_backing);
+        let native_w = physical_dim(width as f32, s);
+        let native_h = physical_dim(height as f32, s);
+        let phys_w = physical_dim(width as f32, render_scale);
+        let phys_h = physical_dim(height as f32, render_scale);
         let logical = size(px(width as f32), px(height as f32));
         let next_bounds = Bounds {
             origin: point(px(x), px(y)),
@@ -475,22 +546,24 @@ impl RenkuWindow {
             || (f32::from(st.bounds.origin.y) - y).abs() >= 0.5;
         let size_changed = phys_w != st.renderer.width()
             || phys_h != st.renderer.height()
-            || st.bounds.size != logical;
+            || st.bounds.size != logical
+            || (st.render_scale - render_scale).abs() >= 0.001;
         if !pos_changed && !size_changed {
             return;
         }
         st.bounds = next_bounds;
+        st.render_scale = render_scale;
         // Resize the native BWindow BEFORE reallocating scanout targets so
         // app_server immediately updates bounds smoothly.
         if let Some(native) = st.native.as_mut() {
-            native.set_frame(x * s, y * s, phys_w, phys_h);
+            native.set_frame(x * s, y * s, native_w, native_h);
         }
         if size_changed {
             st.renderer.resize(phys_w, phys_h);
             // Defer GPUI's `callbacks.resize` until the outer event loop tick
             // (outside any `&mut App` borrow) so `AppCell::try_borrow_mut()`
             // never fails with `BorrowMutError`.
-            st.pending_resize = Some((logical, s));
+            st.pending_resize = Some((logical, render_scale));
         }
     }
 
@@ -518,6 +591,8 @@ impl RenkuWindow {
                 // Defer native Show() until draw() presents fresh pixels for the
                 // new bounds/content so reusable popovers never flash stale frames.
                 st.pending_reveal = true;
+                drop(st);
+                self.mark_frame_requested();
                 return;
             }
             st.pending_reveal = false;
@@ -626,21 +701,29 @@ impl RenkuWindow {
                     return false;
                 }
                 RenkuEvent::Resized { width, height } => {
-                    let (new_size, scale) = {
+                    let (new_size, render_scale) = {
                         let mut st = self.state.lock();
                         let s = st.scale_factor;
-                        let logical = size(px(width as f32 / s), px(height as f32 / s));
+                        let lw = width as f32 / s;
+                        let lh = height as f32 / s;
+                        let logical = size(px(lw), px(lh));
+                        let scaled_backing = (st.extra_flags.0 & WindowFlags::SCALED_BACKING.0) != 0;
+                        let render_scale =
+                            compute_backing_render_scale(lw, lh, s, scaled_backing);
                         st.bounds.size = logical;
+                        st.render_scale = render_scale;
                         // Keep the active 3D underlay live across resize so app_server
                         // hardware-scales it smoothly until the newly rendered scanout
                         // token swaps in atomically (zero flicker / zero black bars).
-                        st.renderer.resize(width, height);
-                        (logical, s)
+                        let rw = physical_dim(lw, render_scale);
+                        let rh = physical_dim(lh, render_scale);
+                        st.renderer.resize(rw, rh);
+                        (logical, render_scale)
                     };
                     invoke_callback(
                         &self.callbacks,
                         |c| &mut c.resize,
-                        |cb| cb(new_size, scale),
+                        |cb| cb(new_size, render_scale),
                     );
                 }
                 RenkuEvent::MouseMoved { x, y } => {
@@ -932,8 +1015,12 @@ impl PlatformWindow for RenkuWindow {
         self.set_frame(f32::from(origin.x), f32::from(origin.y), w, h);
     }
 
+    // GPUI uses `scale_factor()` as the device-pixel backing ratio (`render_scale`),
+    // which may be 0.5x on HiDPI `SCALED_BACKING` surfaces while `scale_factor`
+    // stays 1.0 for native Haiku BWindow/pointer coordinates.
+    #[allow(clippy::misnamed_getters)]
     fn scale_factor(&self) -> f32 {
-        self.state.lock().scale_factor
+        self.state.lock().render_scale
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -1951,6 +2038,90 @@ mod tests {
                         win.take_frame_requested(),
                         "schedule_frame() must mark window frame_requested"
                     );
+                    flag.set(true);
+                }
+            })
+            .detach();
+        });
+        assert!(verified.get());
+    }
+
+    #[test]
+    fn scaled_backing_caps_hidpi_render_target_while_preserving_standard_screens() {
+        // Disabled -> always returns base scale unchanged
+        assert_eq!(compute_backing_render_scale(2880.0, 1800.0, 1.0, false), 1.0);
+        // Standard HD / QEMU screens stay 1:1
+        assert_eq!(compute_backing_render_scale(1280.0, 800.0, 1.0, true), 1.0);
+        assert_eq!(compute_backing_render_scale(1920.0, 1080.0, 1.0, true), 1.0);
+        assert_eq!(compute_backing_render_scale(2048.0, 1280.0, 1.0, true), 1.0);
+        // 2880x1800 Retina MacBook Pro -> exact 0.5x (1440x900 backing surface, 4x fewer pixels)
+        let s_mac = compute_backing_render_scale(2880.0, 1800.0, 1.0, true);
+        assert!((s_mac - 0.5).abs() < 1e-4, "got {s_mac}");
+        assert_eq!(physical_dim(2880.0, s_mac), 1440);
+        assert_eq!(physical_dim(1800.0, s_mac), 900);
+        // Non-finite inputs never produce NaN
+        assert_eq!(compute_backing_render_scale(f32::NAN, 1800.0, 1.0, true), 1.0);
+        assert_eq!(compute_backing_render_scale(2880.0, 1800.0, f32::NAN, true), 0.5);
+    }
+
+    #[test]
+    fn start_hidden_and_scaled_backing_window_reveals_with_frame_request() {
+        use gpui::{
+            AppContext, Application, Context, IntoElement, Render, Styled, Window, WindowBounds,
+            WindowOptions, div,
+        };
+        use std::cell::Cell;
+
+        struct StaticView;
+        impl Render for StaticView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().w_full().h_full()
+            }
+        }
+
+        let plat = crate::RenkuPlatform::new_headless_software(2);
+        let plat_run = plat.clone();
+        let verified = Rc::new(Cell::new(false));
+        let verified_cb = verified.clone();
+        Application::with_platform(plat).run(move |cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(2880.0), px(1800.0)),
+                ))),
+                ..Default::default()
+            };
+            let flags = WindowFlags(
+                WindowFlags::BORDERLESS.0
+                    | WindowFlags::SCALED_BACKING.0
+                    | WindowFlags::START_HIDDEN.0,
+            );
+            let plat_inner = plat_run.clone();
+            let flag = verified_cb.clone();
+            let task = plat_run.open_window_with_flags(flags, opts, cx, |_, cx| {
+                cx.new(|_| StaticView)
+            });
+            cx.spawn(async move |_| {
+                if let Ok(handle) = task.await {
+                    let any: AnyWindowHandle = handle.into();
+                    let win = plat_inner.find_window_for_test(any).unwrap();
+                    assert!(win.is_hidden(), "START_HIDDEN window must start hidden");
+                    assert_eq!(win.bounds().size, size(px(2880.0), px(1800.0)));
+                    assert!((win.scale_factor() - 0.5).abs() < 1e-4);
+                    {
+                        let st = win.state.lock();
+                        assert_eq!(st.frames_drawn, 0, "START_HIDDEN must not draw while hidden");
+                        assert_eq!(st.renderer.width(), 1440);
+                        assert_eq!(st.renderer.height(), 900);
+                    }
+                    // Clear any initial dirty flag, then verify set_visible(true)
+                    // arms pending_reveal AND wakes frame_requested.
+                    win.clear_frame_requested();
+                    assert!(!win.is_frame_requested());
+                    win.set_visible(true);
+                    assert!(!win.is_hidden());
+                    assert!(win.has_pending_reveal());
+                    assert!(win.is_frame_requested());
                     flag.set(true);
                 }
             })

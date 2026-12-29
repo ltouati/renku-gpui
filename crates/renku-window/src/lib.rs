@@ -110,6 +110,14 @@ impl WindowFlags {
     /// non-rectangular floating surfaces composite cleanly over the desktop
     /// without black corner triangles or square decorator borders.
     pub const TRANSPARENT: Self = Self(1 << 7);
+    /// Allows `gpui-renku` to render HiDPI full-screen overlays (e.g. `2880×1800`)
+    /// into a hardware-scaled backing target (`1440×900`) while keeping the
+    /// native `BWindow` frame and pointer coordinates 1:1 on screen.
+    pub const SCALED_BACKING: Self = Self(1 << 8);
+    /// Creates the GPUI window in the hidden state (0 Hz idle, no initial
+    /// reveal) so resident daemons can warm up Vulkan/shaders in the background
+    /// and reveal instantaneously on the first trigger.
+    pub const START_HIDDEN: Self = Self(1 << 9);
 
     /// Bitmask of all defined native `RenkuWindowFlags` bits.
     pub const ALL_KNOWN_BITS: u32 = Self::BORDERLESS.0
@@ -119,7 +127,9 @@ impl WindowFlags {
         | Self::AVOID_FOCUS.0
         | Self::MATCH_SCREEN.0
         | Self::SHADOW.0
-        | Self::TRANSPARENT.0;
+        | Self::TRANSPARENT.0
+        | Self::SCALED_BACKING.0
+        | Self::START_HIDDEN.0;
 
     /// Masks off any unrecognized high flag bits before crossing the C-ABI boundary.
     pub const fn sanitized(self) -> Self {
@@ -1345,7 +1355,7 @@ mod tests {
         // WindowFlags::sanitized masks out unknown high bits; create_at rejects non-finite coords.
         let app2 = App::init("application/x-vnd.RenkuOS-Test2").unwrap();
         assert_eq!(
-            WindowFlags(WindowFlags::DESKBAR.0 | 0xffff_ff00).sanitized(),
+            WindowFlags(WindowFlags::DESKBAR.0 | !WindowFlags::ALL_KNOWN_BITS).sanitized(),
             WindowFlags::DESKBAR
         );
         assert!(Window::create_at(&app2, "nan", f32::NAN, 0.0, 100, 100, WindowFlags::TITLED).is_err());

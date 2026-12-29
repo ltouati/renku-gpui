@@ -277,6 +277,12 @@ impl RenkuPlatform {
         }
     }
 
+    /// Wakes the event-driven 0 Hz main loop immediately from any thread or
+    /// callback (e.g. when a resident daemon receives external toggle IPC).
+    pub fn wake(&self) {
+        self.waker.wake();
+    }
+
     pub fn set_window_always_on_top(&self, handle: AnyWindowHandle, on_top: bool) {
         if let Some(win) = self.find_window(handle) {
             win.set_always_on_top(on_top);
