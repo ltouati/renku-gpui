@@ -7,11 +7,12 @@ Supports:
   - Self-signed P-256 TLS certificate with optional client-cert auth (mTLS)
   - GET  /api/localsend/v2/info
   - POST /api/localsend/v2/register
-  - POST /api/localsend/v2/prepare-upload
+  - POST /api/localsend/v2/prepare-upload (?pin=..., configurable PIN / decline)
   - POST /api/localsend/v2/upload?sessionId=...&fileId=...&token=...
-  - POST /api/localsend/v2/cancel
+  - POST /api/localsend/v2/cancel?sessionId=...
   - GET  /_mock/report             (JSON summary of all interactions & SHA-256s)
-  - POST /_mock/push-to-guest      (Register + optionally push file/text to guest Drop)
+  - POST /_mock/config             (configure pin, decline, or reset counters)
+  - POST /_mock/push-to-guest      (register, send_text, send_file, prepare_and_cancel)
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -71,7 +73,15 @@ def generate_self_signed_p256(cert_dir: pathlib.Path) -> tuple[pathlib.Path, pat
 
 
 class MockLocalSendState:
-    def __init__(self, alias: str, port: int, fingerprint: str, out_dir: pathlib.Path, cert_path: pathlib.Path, key_path: pathlib.Path):
+    def __init__(
+        self,
+        alias: str,
+        port: int,
+        fingerprint: str,
+        out_dir: pathlib.Path,
+        cert_path: pathlib.Path,
+        key_path: pathlib.Path,
+    ):
         self.lock = threading.Lock()
         self.alias = alias
         self.port = port
@@ -80,11 +90,15 @@ class MockLocalSendState:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.cert_path = cert_path
         self.key_path = key_path
+        self.require_pin: str | None = None
+        self.decline: bool = False
         self.sessions: dict[str, dict[str, Any]] = {}
         self.registrations: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
         self.text_offers: list[dict[str, Any]] = []
         self.cancellations: list[str] = []
+        self.rejected_pins: int = 0
+        self.declined_offers: int = 0
 
     def info_dto(self) -> dict[str, Any]:
         return {
@@ -104,10 +118,14 @@ class MockLocalSendState:
                 "alias": self.alias,
                 "port": self.port,
                 "fingerprint": self.fingerprint,
+                "require_pin": self.require_pin,
+                "decline": self.decline,
                 "registrations": list(self.registrations),
                 "uploads": list(self.uploads),
                 "text_offers": list(self.text_offers),
                 "cancellations": list(self.cancellations),
+                "rejected_pins": self.rejected_pins,
+                "declined_offers": self.declined_offers,
             }
 
     def write_report(self, path: pathlib.Path | None) -> None:
@@ -122,23 +140,40 @@ def push_to_guest(state: MockLocalSendState, payload: dict[str, Any]) -> dict[st
     target_host = payload.get("host", "127.0.0.1")
     target_port = int(payload["port"])
     action = payload.get("action", "register")
+    pin = payload.get("pin")
+    pin_qs = f"?pin={urllib.parse.quote(str(pin))}" if pin is not None and str(pin) != "" else ""
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.load_cert_chain(certfile=str(state.cert_path), keyfile=str(state.key_path))
 
-    def post_json(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def post_raw(path: str, data: bytes, content_type: str) -> tuple[int, bytes]:
         url = f"https://{target_host}:{target_port}{path}"
         req = urllib.request.Request(
             url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            data=data,
+            headers={"Content-Type": content_type},
             method="POST",
         )
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, (json.loads(raw) if raw.strip() else {})
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as err:
+            try:
+                err_body = err.read()
+            except Exception:
+                err_body = b""
+            return err.code, err_body
+
+    def post_json(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        status, raw_bytes = post_raw(path, json.dumps(body).encode("utf-8"), "application/json")
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"raw": raw}
+        return status, parsed
 
     if action == "register":
         status, data = post_json("/api/localsend/v2/register", state.info_dto())
@@ -158,12 +193,63 @@ def push_to_guest(state: MockLocalSendState, payload: dict[str, Any]) -> dict[st
                 }
             },
         }
-        status, data = post_json("/api/localsend/v2/prepare-upload", prep)
+        status, data = post_json(f"/api/localsend/v2/prepare-upload{pin_qs}", prep)
         return {"ok": status in (200, 204), "status": status, "response": data}
 
     if action == "send_file":
-        filename = str(payload.get("fileName", "from_mock.txt"))
-        content = str(payload.get("content", "RenkuDrop E2E file payload")).encode("utf-8")
+        files_spec = payload.get("files")
+        if not files_spec:
+            files_spec = [
+                {
+                    "id": "f1",
+                    "fileName": str(payload.get("fileName", "from_mock.txt")),
+                    "content": str(payload.get("content", "RenkuDrop E2E file payload")),
+                }
+            ]
+        files_map: dict[str, dict[str, Any]] = {}
+        contents: dict[str, bytes] = {}
+        for idx, item in enumerate(files_spec):
+            fid = str(item.get("id", f"f{idx + 1}"))
+            raw_content = str(item.get("content", "")).encode("utf-8")
+            contents[fid] = raw_content
+            files_map[fid] = {
+                "id": fid,
+                "fileName": str(item.get("fileName", f"file_{idx + 1}.txt")),
+                "size": len(raw_content),
+                "fileType": str(item.get("fileType", "text/plain")),
+            }
+
+        prep = {"info": state.info_dto(), "files": files_map}
+        status, data = post_json(f"/api/localsend/v2/prepare-upload{pin_qs}", prep)
+        if status != 200 or "sessionId" not in data or "files" not in data:
+            return {"ok": False, "status": status, "response": data}
+
+        sid = urllib.parse.quote(str(data["sessionId"]))
+        uploaded: list[dict[str, Any]] = []
+        for fid, raw_content in contents.items():
+            tok = urllib.parse.quote(str(data["files"][fid]))
+            up_path = f"/api/localsend/v2/upload?sessionId={sid}&fileId={urllib.parse.quote(fid)}&token={tok}"
+            up_status, _ = post_raw(up_path, raw_content, "application/octet-stream")
+            if up_status != 200:
+                return {"ok": False, "status": up_status, "failed_file": fid}
+            uploaded.append(
+                {
+                    "fileId": fid,
+                    "bytes": len(raw_content),
+                    "sha256": hashlib.sha256(raw_content).hexdigest(),
+                }
+            )
+        return {
+            "ok": True,
+            "status": 200,
+            "bytes": uploaded[0]["bytes"] if uploaded else 0,
+            "sha256": uploaded[0]["sha256"] if uploaded else "",
+            "uploaded": uploaded,
+        }
+
+    if action == "prepare_and_cancel":
+        filename = str(payload.get("fileName", "cancelled.txt"))
+        content = str(payload.get("content", "should-never-land")).encode("utf-8")
         prep = {
             "info": state.info_dto(),
             "files": {
@@ -175,25 +261,23 @@ def push_to_guest(state: MockLocalSendState, payload: dict[str, Any]) -> dict[st
                 }
             },
         }
-        status, data = post_json("/api/localsend/v2/prepare-upload", prep)
+        status, data = post_json(f"/api/localsend/v2/prepare-upload{pin_qs}", prep)
         if status != 200 or "sessionId" not in data or "files" not in data:
             return {"ok": False, "status": status, "response": data}
         sid = urllib.parse.quote(str(data["sessionId"]))
         tok = urllib.parse.quote(str(data["files"]["f1"]))
-        up_url = f"https://{target_host}:{target_port}/api/localsend/v2/upload?sessionId={sid}&fileId=f1&token={tok}"
-        req = urllib.request.Request(
-            up_url,
-            data=content,
-            headers={"Content-Type": "application/octet-stream"},
-            method="POST",
+        cancel_status, _ = post_raw(f"/api/localsend/v2/cancel?sessionId={sid}", b"", "application/json")
+        # Attempt upload with cancelled token — guest MUST reject with 403
+        up_status, _ = post_raw(
+            f"/api/localsend/v2/upload?sessionId={sid}&fileId=f1&token={tok}",
+            content,
+            "application/octet-stream",
         )
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            return {
-                "ok": resp.status == 200,
-                "status": resp.status,
-                "sha256": hashlib.sha256(content).hexdigest(),
-                "bytes": len(content),
-            }
+        return {
+            "ok": cancel_status == 200 and up_status in (400, 403, 404),
+            "cancel_status": cancel_status,
+            "upload_after_cancel_status": up_status,
+        }
 
     return {"ok": False, "error": f"unknown action {action}"}
 
@@ -232,6 +316,30 @@ def make_handler(state: MockLocalSendState, report_path: pathlib.Path | None):
             qs = urllib.parse.parse_qs(parsed.query)
             raw = self._read_body()
 
+            if parsed.path == "/_mock/config":
+                try:
+                    cfg = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    self._send_json(400, {"error": "invalid json"})
+                    return
+                with state.lock:
+                    if "pin" in cfg:
+                        p = cfg["pin"]
+                        state.require_pin = str(p) if p not in (None, "") else None
+                    if "decline" in cfg:
+                        state.decline = bool(cfg["decline"])
+                    if cfg.get("reset"):
+                        state.sessions.clear()
+                        state.registrations.clear()
+                        state.uploads.clear()
+                        state.text_offers.clear()
+                        state.cancellations.clear()
+                        state.rejected_pins = 0
+                        state.declined_offers = 0
+                state.write_report(report_path)
+                self._send_json(200, {"ok": True, "require_pin": state.require_pin, "decline": state.decline})
+                return
+
             if parsed.path == "/api/localsend/v2/register":
                 try:
                     info = json.loads(raw.decode("utf-8"))
@@ -250,6 +358,24 @@ def make_handler(state: MockLocalSendState, report_path: pathlib.Path | None):
                 except Exception:
                     self._send_json(400, {"error": "invalid json"})
                     return
+                with state.lock:
+                    req_pin = state.require_pin
+                    decline = state.decline
+                if req_pin is not None:
+                    got_pin = qs.get("pin", [""])[0]
+                    if got_pin != req_pin:
+                        with state.lock:
+                            state.rejected_pins += 1
+                        state.write_report(report_path)
+                        self._send_json(401, {"message": "Invalid PIN"})
+                        return
+                if decline:
+                    with state.lock:
+                        state.declined_offers += 1
+                    state.write_report(report_path)
+                    self._send_json(403, {"message": "Declined by mock user"})
+                    return
+
                 info = body.get("info", {})
                 files = body.get("files", {})
                 if not info.get("alias") or not info.get("port") or not info.get("protocol"):
@@ -335,7 +461,8 @@ def make_handler(state: MockLocalSendState, report_path: pathlib.Path | None):
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
                 state.write_report(report_path)
-                self._send_json(200 if res.get("ok") else 502, res)
+                # Always return HTTP 200 with structured JSON so guest tests can inspect res["status"] (401/403/429)
+                self._send_json(200, res)
                 return
 
             self._send_json(404, {"error": "not found"})

@@ -32,7 +32,7 @@ Usage: run-qemu-e2e.sh --image <img|img.zst> --script <run-e2e.sh> [options]
   --hpkg <path>        Path to .hpkg package to install in guest (repeatable)
   --script <path>      Path to guest E2E shell script (run-e2e.sh)
   --fixtures <dir>     Optional directory copied into /RENKU_E2E/fixtures/
-  --mocks <csv>        Comma-separated host mocks: localsend,airplay,ipp,mdns
+  --mocks <csv>        Comma-separated host mocks: localsend,airplay,castv2,ipp,mdns
   --hostfwd <spec>     QEMU SLIRP hostfwd (e.g. tcp::15331-:53317, repeatable)
   --out-dir <dir>      Directory to save logs, screenshots, and mock reports
   --timeout <secs>     Maximum QEMU execution time in seconds
@@ -117,6 +117,7 @@ EOF
 
 LS_PORT=15317
 AP_PORT=17000
+CASTV2_PORT=18009
 IPP_PORT=16310
 MDNS_PORT=15353
 
@@ -176,24 +177,42 @@ if [[ -n "$MOCKS_CSV" ]]; then
         } >> "$MOCK_ENV_FILE"
         echo "[e2e-host] Started mock_airplay on port $AP_PORT"
         ;;
+      castv2)
+        info="$(start_mock castv2 python3 "$MOCKS_DIR/mock_castv2.py" \
+          --bind 0.0.0.0 --port 0 --name "Mock Chromecast" \
+          --report "$OUT_DIR/mocks/castv2_report.json")"
+        CASTV2_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["port"])' "$info")"
+        CASTV2_REP_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["report_port"])' "$info")"
+        {
+          echo "export RENKU_MOCK_CASTV2_PORT=$CASTV2_PORT"
+          echo "export RENKU_MOCK_CASTV2_REPORT_PORT=$CASTV2_REP_PORT"
+          echo "export RENKU_MOCK_CASTV2_REPORT_URL=http://10.0.2.2:$CASTV2_REP_PORT/_mock/report"
+        } >> "$MOCK_ENV_FILE"
+        echo "[e2e-host] Started mock_castv2 on TLS port $CASTV2_PORT (report=$CASTV2_REP_PORT)"
+        ;;
       ipp)
         mkdir -p "$OUT_DIR/mocks/ipp_jobs"
         info="$(start_mock ipp python3 "$MOCKS_DIR/mock_ipp_printer.py" \
-          --bind 0.0.0.0 --port 0 --name "Mock AirPrint Laser" \
+          --bind 0.0.0.0 --port 0 --tls-port 0 --name "Mock AirPrint Laser" \
           --out-dir "$OUT_DIR/mocks/ipp_jobs" \
           --report "$OUT_DIR/mocks/ipp_report.json")"
         IPP_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["port"])' "$info")"
+        IPPS_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tls_port"])' "$info")"
+        IPPS_FP="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tls_fingerprint"])' "$info")"
         {
           echo "export RENKU_MOCK_IPP_PORT=$IPP_PORT"
           echo "export RENKU_MOCK_IPP_URL=http://10.0.2.2:$IPP_PORT/ipp/print"
           echo "export RENKU_MOCK_IPP_REPORT_URL=http://10.0.2.2:$IPP_PORT/_mock/report"
+          echo "export RENKU_MOCK_IPPS_PORT=$IPPS_PORT"
+          echo "export RENKU_MOCK_IPPS_FP=$IPPS_FP"
         } >> "$MOCK_ENV_FILE"
-        echo "[e2e-host] Started mock_ipp_printer on port $IPP_PORT"
+        echo "[e2e-host] Started mock_ipp_printer on HTTP:$IPP_PORT + IPPS:$IPPS_PORT (fp=${IPPS_FP:0:8}...)"
         ;;
       mdns)
         info="$(start_mock mdns python3 "$MOCKS_DIR/mock_mdns_peer.py" \
           --bind 0.0.0.0 --port 0 --target-ip 10.0.2.2 \
-          --airplay-port "$AP_PORT" --ipp-port "$IPP_PORT" --localsend-port "$LS_PORT" \
+          --airplay-port "$AP_PORT" --castv2-port "$CASTV2_PORT" \
+          --ipp-port "$IPP_PORT" --localsend-port "$LS_PORT" \
           --report "$OUT_DIR/mocks/mdns_report.json")"
         MDNS_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["port"])' "$info")"
         {
@@ -202,7 +221,7 @@ if [[ -n "$MOCKS_CSV" ]]; then
         echo "[e2e-host] Started mock_mdns_peer on UDP port $MDNS_PORT"
         ;;
       *)
-        echo "Error: unknown mock '$m' (supported: localsend, airplay, ipp, mdns)" >&2
+        echo "Error: unknown mock '$m' (supported: localsend, airplay, castv2, ipp, mdns)" >&2
         exit 2
         ;;
     esac

@@ -5,7 +5,8 @@
 
 Answers standard RFC 6762/6763 PTR, SRV, TXT, and A queries over unicast UDP
 (works seamlessly across QEMU SLIRP 10.0.2.2:<port> without requiring host root
-or multicast bridge configuration).
+or multicast bridge configuration) and records incoming QR=1 announcements and
+TTL=0 goodbye packets in its JSON report.
 """
 
 from __future__ import annotations
@@ -85,7 +86,14 @@ def encode_txt(items: list[str]) -> bytes:
 
 
 class MockMdnsResponder:
-    def __init__(self, bind: str, port: int, target_ip: str, services: list[dict[str, Any]], report_path: pathlib.Path | None):
+    def __init__(
+        self,
+        bind: str,
+        port: int,
+        target_ip: str,
+        services: list[dict[str, Any]],
+        report_path: pathlib.Path | None,
+    ):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((bind, port))
@@ -96,22 +104,59 @@ class MockMdnsResponder:
         self.report_path = report_path
         self.stop_event = threading.Event()
         self.queries: list[dict[str, Any]] = []
+        self.announcements: list[dict[str, Any]] = []
+        self.goodbyes: list[dict[str, Any]] = []
         self._write_report()
 
     def _write_report(self) -> None:
         if self.report_path is None:
             return
         self.report_path.parent.mkdir(parents=True, exist_ok=True)
-        self.report_path.write_text(
-            json.dumps({"port": self.port, "queries": self.queries, "services": self.services}, indent=2),
+        tmp = self.report_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "port": self.port,
+                    "queries": list(self.queries),
+                    "announcements": list(self.announcements),
+                    "goodbyes": list(self.goodbyes),
+                    "services": self.services,
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
+        tmp.replace(self.report_path)
+
+    def _record_response_packet(self, pkt: bytes, qdcount: int, ancount: int) -> None:
+        offset = 12
+        for _ in range(qdcount):
+            _, offset = decode_dns_name(pkt, offset)
+            offset += 4
+        for _ in range(ancount):
+            if offset >= len(pkt):
+                break
+            name, offset = decode_dns_name(pkt, offset)
+            if offset + 10 > len(pkt):
+                break
+            rtype, _rclass, ttl, rdlen = struct.unpack(">HHIH", pkt[offset : offset + 10])
+            offset += 10 + rdlen
+            entry = {"name": name, "rtype": rtype, "ttl": ttl}
+            if ttl == 0:
+                self.goodbyes.append(entry)
+            else:
+                self.announcements.append(entry)
+        self._write_report()
 
     def build_response(self, pkt: bytes) -> bytes | None:
         if len(pkt) < 12:
             return None
-        txid, flags, qdcount, _an, _ns, _ar = struct.unpack(">HHHHHH", pkt[:12])
-        if (flags & 0x8000) != 0 or qdcount == 0:
+        txid, flags, qdcount, ancount, _ns, _ar = struct.unpack(">HHHHHH", pkt[:12])
+        if (flags & 0x8000) != 0:
+            if ancount > 0:
+                self._record_response_packet(pkt, qdcount, ancount)
+            return None
+        if qdcount == 0:
             return None
         offset = 12
         answers = bytearray()
@@ -171,7 +216,9 @@ class MockMdnsResponder:
         self._write_report()
 
 
-def default_services(airplay_port: int, ipp_port: int, localsend_port: int) -> list[dict[str, Any]]:
+def default_services(
+    airplay_port: int, ipp_port: int, localsend_port: int, castv2_port: int = 18009
+) -> list[dict[str, Any]]:
     return [
         {
             "instance": "Mock Apple TV",
@@ -181,11 +228,27 @@ def default_services(airplay_port: int, ipp_port: int, localsend_port: int) -> l
             "txt": ["deviceid=AA:BB:CC:DD:EE:01", "features=0x5A7FFFF7", "model=AppleTV5,3"],
         },
         {
+            "instance": "Mock Chromecast",
+            "type": "_googlecast._tcp.local",
+            "host": "mock-chromecast.local",
+            "port": castv2_port,
+            "txt": ["id=mockcast01", "md=Chromecast", "fn=Mock Chromecast"],
+        },
+        {
             "instance": "Mock AirPrint Laser",
             "type": "_ipp._tcp.local",
             "host": "mock-printer.local",
             "port": ipp_port,
-            "txt": ["txtvers=1", "rp=ipp/print", "pdl=application/pdf,image/urf", "URF=V1.4,CP1,W8"],
+            "txt": [
+                "txtvers=1",
+                "ty=Mock AirPrint Laser",
+                "uuid=11111111-2222-3333-4444-555555555555",
+                "rp=ipp/print",
+                "color=T",
+                "duplex=T",
+                "pdl=application/pdf,image/urf,image/pwg-raster",
+                "URF=V1.4,CP1,W8,SRGB24,RS300",
+            ],
         },
         {
             "instance": "Mock iPhone",
@@ -203,12 +266,13 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=15353)
     ap.add_argument("--target-ip", default="10.0.2.2")
     ap.add_argument("--airplay-port", type=int, default=17000)
+    ap.add_argument("--castv2-port", type=int, default=18009)
     ap.add_argument("--ipp-port", type=int, default=16310)
     ap.add_argument("--localsend-port", type=int, default=15317)
     ap.add_argument("--report", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
-    svcs = default_services(args.airplay_port, args.ipp_port, args.localsend_port)
+    svcs = default_services(args.airplay_port, args.ipp_port, args.localsend_port, args.castv2_port)
     resp = MockMdnsResponder(args.bind, args.port, args.target_ip, svcs, args.report)
     sys.stdout.write(json.dumps({"port": resp.port, "target_ip": args.target_ip}) + "\n")
     sys.stdout.flush()
