@@ -1,16 +1,17 @@
-# Canonical GitHub Actions CI & Release Workflow Template
+# Canonical GitHub Actions CI, QEMU E2E & Release Workflow Template
 
-Every new RenkuOS GPUI app must be hosted under `ltouati/Renku<AppName>` and include `.github/workflows/ci.yml` implementing the 3-job pipeline below:
+Every new RenkuOS GPUI app must be hosted under `ltouati/Renku<AppName>` and include `.github/workflows/ci.yml` implementing the **4-job cached pipeline** below plus `tests/e2e/run-e2e.sh`:
 
-1. `test-and-lint` — Host unit tests, `clippy --all-targets -D warnings`, SPDX headers, `#![forbid(unsafe_code)]`, `embed-rdef.py --self-test`, and 5-locale `.catkeys` parity validation.
-2. `package-renku-x86_64` — Cross-compile in the pinned `ghcr.io/renkuos/cross-compiler` container, auto-increment semver from git tags, package `.hpkg` + `.sha256`, and upload artifacts.
-3. `publish-release` — Verify `.sha256`, create & push `v<VERSION>` tag, and publish the GitHub Release consumed by `renku-auto-update`.
+1. `test-and-lint` (parallel) — Host unit/integration tests via `ltouati/renku-gpui/.github/actions/rust-test-summary@main` (publishes the full per-test `✅`/`❌`/`⏭️` Rust test list directly to `$GITHUB_STEP_SUMMARY`), `clippy --all-targets -D warnings`, SPDX headers, `#![forbid(unsafe_code)]`, `embed-rdef.py --self-test`, and 5-locale `.catkeys` parity validation.
+2. `package-renku-x86_64` (parallel) — Cross-compile in the pinned `ghcr.io/renkuos/cross-compiler` container with cached `~/.rustup` + `~/.cargo/bin`, `Swatinem/rust-cache@v2` (`cache-bin: false`), and `CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true` (preserving `-Z build-std` cache), auto-increment semver from git tags, package `.hpkg` + `.sha256`, and upload artifacts.
+3. `qemu-e2e` — Calls the shared reusable workflow `ltouati/renku-gpui/.github/workflows/qemu-e2e.yml@main` (`permissions: contents: write`) to boot the rolling `ci-qemu-x86_64` RenkuOS image (`renku-reverse-venus`), install the built `.hpkg`, run `tests/e2e/run-e2e.sh`, publish captured PNGs to the rolling single-commit `e2e-screenshots` orphan branch, and render the E2E `✅`/`❌` table + clickable inline screenshot gallery + `qemu-e2e-artifacts` download link in `$GITHUB_STEP_SUMMARY`.
+4. `publish-release` — Gated on `needs: [test-and-lint, package-renku-x86_64, qemu-e2e]`; verifies `.sha256`, creates & pushes `v<VERSION>` tag, and publishes the GitHub Release consumed by `renku-auto-update`.
 
 ## Placeholders to Replace
 
-- `<AppName>` — e.g. `Preview`, `Cast`, `Capture`
-- `<crate-name>` — e.g. `renku-preview`
-- `<pkg_name>` — e.g. `renku_preview`
+- `<AppName>` — e.g. `Preview`, `Cast`, `Capture`, `Passwords`
+- `<crate-name>` — e.g. `renku-preview`, `renku-passwords`
+- `<pkg_name>` — e.g. `renku_preview`, `renku_passwords`
 - `<app-signature>` — e.g. `application/x-vnd.RenkuOS-Preview`
 
 ## `.github/workflows/ci.yml`
@@ -39,6 +40,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_UNSTABLE_CHECKSUM_FRESHNESS: true
 
 jobs:
   test-and-lint:
@@ -47,6 +50,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned nightly toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.rustup/toolchains/nightly-*
+          key: rustup-nightly-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Install pinned nightly toolchain & clippy
         run: |
@@ -57,10 +68,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run unit tests
-        run: cargo test --locked --target x86_64-unknown-linux-gnu
+        uses: ltouati/renku-gpui/.github/actions/rust-test-summary@main
+        with:
+          command: cargo test --locked --workspace --target x86_64-unknown-linux-gnu
+          title: Rust Tests (Renku<AppName>)
 
       - name: Run Clippy (-D warnings)
-        run: cargo clippy --locked --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
       - name: Validate SPDX headers, packaging scripts, and .catkeys catalogs
         run: |
@@ -71,6 +85,7 @@ jobs:
           grep -q '^#!\[forbid(unsafe_code)\]' src/main.rs
           grep -q '^#!\[forbid(unsafe_code)\]' src/lib.rs
           bash -n scripts/build-hpkg.sh
+          bash -n tests/e2e/run-e2e.sh
           python3 scripts/embed-rdef.py --self-test
           test -f packaging/PackageInfo.in
           test -f packaging/Renku<AppName>.rdef
@@ -87,6 +102,7 @@ jobs:
                   assert line.strip() != "", f"{path}:{lineno}: blank line"
                   parts = line.split("\t")
                   assert len(parts) == 4, f"{path}:{lineno}: expected 4 columns"
+                  assert parts[3].strip() != "", f"{path}:{lineno}: empty translation"
                   assert parts[0] not in seen, f"{path}:{lineno}: duplicate key"
                   seen.add(parts[0])
               keys_by_loc[path.name] = seen
@@ -98,7 +114,6 @@ jobs:
 
   package-renku-x86_64:
     name: Cross-Build & Package RenkuOS x86_64 .hpkg
-    needs: test-and-lint
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -113,6 +128,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine package version
         id: version
@@ -133,7 +149,17 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Cache cross-build Rust toolchain
+        id: rustup-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/bin
+          key: rustup-cross-v2-x86_64-${{ hashFiles('rust-toolchain.toml') }}
+
       - name: Install pinned Rust nightly (verified rustup-init)
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
         env:
           DEBIAN_FRONTEND: noninteractive
           RUSTUP_INIT_VERSION: "1.28.2"
@@ -149,19 +175,17 @@ jobs:
           printf '%s  %s\n' "${RUSTUP_INIT_SHA256}" "${TMP_RUSTUP}/rustup-init" | sha256sum -c -
           chmod 0755 "${TMP_RUSTUP}/rustup-init"
           "${TMP_RUSTUP}/rustup-init" -y --default-toolchain "${CHANNEL}" --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" component add rust-src
 
+      - name: Add Cargo bin to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Cache Cargo registry and cross target
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: renku-x86_64-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: |
-            renku-x86_64-cargo-
+          shared-key: renku-x86_64-cross
+          cache-targets: true
+          cache-bin: false
 
       - name: Cross-compile Renku<AppName> for RenkuOS x86_64
         env:
@@ -175,7 +199,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_HAIKU_RUSTFLAGS: "--cfg vulkan -C link-arg=--sysroot=/tools/cross-tools-x86_64/sysroot -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib"
         run: |
           set -euo pipefail
-          cargo build --locked -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
+          cargo build --locked --workspace -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
 
       - name: Package RenkuOS .hpkg & SHA-256 checksum
         env:
@@ -225,9 +249,23 @@ jobs:
             dist/<pkg_name>-${{ steps.version.outputs.version }}-1-x86_64.hpkg.sha256
           if-no-files-found: error
 
+  qemu-e2e:
+    name: QEMU E2E (RenkuOS renku-reverse-venus)
+    needs: package-renku-x86_64
+    permissions:
+      contents: write
+    uses: ltouati/renku-gpui/.github/workflows/qemu-e2e.yml@main
+    with:
+      hpkg_artifact: <crate-name>-x86_64-hpkg
+      e2e_script: tests/e2e/run-e2e.sh
+      # Optional inputs when needed:
+      # mocks: localsend,airplay,castv2,ipp,mdns
+      # hostfwd: tcp::15331-:53317
+      # companion_repos: ltouati/RenkuMdns
+
   publish-release:
     name: Tag & Publish GitHub Release
-    needs: package-renku-x86_64
+    needs: [test-and-lint, package-renku-x86_64, qemu-e2e]
     concurrency:
       group: release-publish-<crate-name>
       cancel-in-progress: false
@@ -286,4 +324,48 @@ jobs:
             --title "Renku<AppName> ${VERSION}" \
             --generate-notes \
             --notes "$(printf 'Automated RenkuOS `x86_64` release of `%s`.\n\n**SHA-256:** `%s`\n' "$HPKG_NAME" "$SHA256")"
+```
+
+## Canonical `tests/e2e/run-e2e.sh` Skeleton
+
+Every test case uses the `e2e_run`, `e2e_wait_proc`, `e2e_screenshot`, and `e2e_kill_app` helpers injected by `renku-gpui/scripts/run-qemu-e2e.sh` (which stream `▶ Running` / `✓ PASS` / `✗ FAIL` to logs & serial, sync `cases.tsv`, and publish all captured PNGs to `e2e-screenshots`):
+
+```bash
+#!/bin/bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+# Avoid Haiku's /tmp symlink when production code checks symlink_metadata(parent).
+WORK="/boot/system/cache/tmp/<app>_e2e"
+rm -rf "$WORK" && mkdir -p "$WORK"
+
+case_cli_and_smoke() {
+  test -x /boot/system/apps/<AppName>
+  /boot/system/bin/<crate-name> --help
+}
+
+case_gui_light_and_dark_fr() {
+  /boot/system/apps/<AppName> --light < /dev/null > /tmp/<app>_light.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/<AppName>" 15
+  sleep 2.5
+  e2e_screenshot <app>_light_en
+  kill -0 "$PID"
+  e2e_kill_app "apps/<AppName>"
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/apps/<AppName> --dark --locale fr < /dev/null > /tmp/<app>_dark_fr.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/<AppName>" 15
+  sleep 2.5
+  e2e_screenshot <app>_dark_fr
+  kill -0 "$PID"
+  e2e_kill_app "apps/<AppName>"
+  wait "$PID" 2>/dev/null || true
+}
+
+e2e_run "CLI --help & binary installation" case_cli_and_smoke
+e2e_run "GUI Light EN & Dark FR rendering" case_gui_light_and_dark_fr
 ```

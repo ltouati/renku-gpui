@@ -14,7 +14,7 @@ description: >-
 Use this skill whenever creating a new native desktop application for RenkuOS using `renku-gpui` (`gpui-renku`, `renku-kit`, `renku-window`).
 
 - For detailed Haiku/GPUI gotchas, security primitives, and the live-hardware E2E harness, see [references/pitfalls-and-e2e.md](./references/pitfalls-and-e2e.md).
-- For the canonical 3-job GitHub Actions CI + `.hpkg` packaging + GitHub Release workflow template, see [references/ci-workflow-template.md](./references/ci-workflow-template.md).
+- For the canonical 4-job cached GitHub Actions CI + QEMU E2E + `.hpkg` packaging + GitHub Release workflow template (with Rust/E2E test summaries and linked screenshot gallery), see [references/ci-workflow-template.md](./references/ci-workflow-template.md).
 
 ## 1. Repository, GitHub Hosting, Naming & Architecture Conventions
 
@@ -23,7 +23,7 @@ Use this skill whenever creating a new native desktop application for RenkuOS us
     ```bash
     gh repo create ltouati/Renku<AppName> --public --source=. --remote=origin
     ```
-  - Always include `.github/workflows/ci.yml` from [references/ci-workflow-template.md](./references/ci-workflow-template.md) with all 3 jobs (`test-and-lint`, `package-renku-x86_64`, and `publish-release` publishing `<pkg>-<ver>-1-x86_64.hpkg` + `.sha256` GitHub Releases) and register the app in `renku-auto-update`.
+  - Always include `.github/workflows/ci.yml` from [references/ci-workflow-template.md](./references/ci-workflow-template.md) with all 4 jobs (parallel `test-and-lint` using `rust-test-summary`, cached `package-renku-x86_64`, `qemu-e2e` with linked `e2e-screenshots` gallery, and gated `publish-release` publishing `<pkg>-<ver>-1-x86_64.hpkg` + `.sha256` GitHub Releases) plus `tests/e2e/run-e2e.sh`, and register the app in `renku-auto-update`.
 - **Naming:**
   - Repo / crate name: `renku-<app>` (e.g. `renku-preview`, `renku-cast`)
   - Package name: `renku_<app>` (`renku_preview-0.1.0-1-x86_64.hpkg`)
@@ -116,5 +116,5 @@ Run every step in order before committing or releasing:
 4. **Review, Commit, GitHub Repo, Full CI Release & Mandatory `renku-auto-update` Sync:**
    - Before committing/pushing any new C++/`libbe` FFI bridge, persistent file/network I/O, or major feature, run `/strict-code-reviewer` and `/security-reviewer` and add TDD regression tests for all Critical/High/Medium findings.
    - Commit with `subsystem: short imperative summary` (`<= 72` chars), `git commit -s`, and `Assisted-by: Antigravity`.
-   - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 3 jobs: `test-and-lint`, `package-renku-x86_64`, `publish-release`), push `main`, and wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release.
+   - Ensure the repo exists under `ltouati/Renku<AppName>` with `.github/workflows/ci.yml` (all 4 jobs: `test-and-lint`, `package-renku-x86_64`, `qemu-e2e`, `publish-release`) and `tests/e2e/run-e2e.sh`, push `main`, and wait for CI to pass green and publish the `.hpkg` + `.sha256` GitHub Release.
    - **Sync `renku-auto-update` before considering the app shipped:** add the new repo to `COMPONENT_SPECS` (and `launch_roster restart` if it ships a daemon) in `ltouati/RenkuShell` (`packaging/renku-auto-update` + `tests/test_renku_auto_update.sh`), push/release `RenkuShell`, and verify `renku-auto-update --check --with-rsl` on hardware.
