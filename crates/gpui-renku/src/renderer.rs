@@ -714,7 +714,8 @@ impl SceneFrameScratch {
         limits: Option<(usize, usize, usize)>,
     ) -> bool {
         let (q_lim, s_lim, p_lim) = limits.unwrap_or((usize::MAX, usize::MAX, usize::MAX));
-        let truncated = scene.quads.len() > q_lim
+        let total_quads = scene.quads.len().saturating_add(scene.underlines.len());
+        let truncated = total_quads > q_lim
             || scene.monochrome_sprites.len() > s_lim
             || scene.polychrome_sprites.len() > p_lim;
 
@@ -723,6 +724,10 @@ impl SceneFrameScratch {
             let bg_rgba = self.extract_cached_bg(&q.background);
             self.order_and_quad
                 .push((q.order, quad_to_gpu_with_bg(q, bg_rgba)));
+        }
+        let underline_rem = q_lim.saturating_sub(self.order_and_quad.len());
+        for u in scene.underlines.iter().take(underline_rem) {
+            self.order_and_quad.push((u.order, underline_to_gpu(u)));
         }
         self.order_and_quad.sort_by_key(|(order, _)| *order);
         self.quad_orders.clear();
@@ -918,6 +923,32 @@ fn quad_to_gpu_with_bg(quad: &Quad, bg_rgba: [f32; 4]) -> GpuQuad {
 
 pub fn quad_to_gpu(quad: &Quad) -> GpuQuad {
     quad_to_gpu_with_bg(quad, extract_solid_rgba(quad))
+}
+
+#[inline]
+pub fn underline_to_gpu(underline: &gpui::Underline) -> GpuQuad {
+    let rgba: Rgba = underline.color.into();
+    let h = sp_f32(underline.thickness).max(1.0);
+    let y = sp_f32(underline.bounds.origin.y)
+        + ((sp_f32(underline.bounds.size.height) - h).max(0.0) * 0.5);
+    GpuQuad {
+        bounds: [
+            sp_f32(underline.bounds.origin.x),
+            y,
+            sp_f32(underline.bounds.size.width),
+            h,
+        ],
+        clip: [
+            sp_f32(underline.content_mask.bounds.origin.x),
+            sp_f32(underline.content_mask.bounds.origin.y),
+            sp_f32(underline.content_mask.bounds.size.width),
+            sp_f32(underline.content_mask.bounds.size.height),
+        ],
+        bg_rgba: [rgba.r, rgba.g, rgba.b, rgba.a],
+        border_rgba: [0.0; 4],
+        radii: [0.0; 4],
+        borders: [0.0; 4],
+    }
 }
 
 pub fn sprite_to_gpu(sprite: &MonochromeSprite, snap_to_pixels: bool) -> GpuSprite {

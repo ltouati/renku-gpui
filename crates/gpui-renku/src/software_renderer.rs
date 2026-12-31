@@ -1160,4 +1160,88 @@ mod tests {
         }
         assert!(saw_aa_edge, "expected anti-aliased edge pixels on rounded corner");
     }
+
+    #[test]
+    fn renders_scene_underlines_and_strikethroughs_in_z_order() {
+        let atlas = RenkuAtlas::new();
+        let mut r = RenkuSoftwareRenderer::new(64, 32);
+        let mut scene = Scene::default();
+
+        // White opaque backdrop (order 1)
+        scene.quads.push(Quad {
+            order: 1,
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(0.0),
+                    y: ScaledPixels(0.0),
+                },
+                size: Size {
+                    width: ScaledPixels(64.0),
+                    height: ScaledPixels(32.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(0.0),
+                        y: ScaledPixels(0.0),
+                    },
+                    size: Size {
+                        width: ScaledPixels(64.0),
+                        height: ScaledPixels(32.0),
+                    },
+                },
+            },
+            background: gpui::rgb(0xffffff).into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_style: Default::default(),
+        });
+
+        // Crimson strikethrough/underline primitive clipped to x=[8..40) (order 5)
+        scene.underlines.push(gpui::Underline {
+            order: 5,
+            pad: 0,
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(4.0),
+                    y: ScaledPixels(14.0),
+                },
+                size: Size {
+                    width: ScaledPixels(50.0),
+                    height: ScaledPixels(2.0),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(8.0),
+                        y: ScaledPixels(0.0),
+                    },
+                    size: Size {
+                        width: ScaledPixels(32.0),
+                        height: ScaledPixels(32.0),
+                    },
+                },
+            },
+            color: gpui::rgb(0xdc4c46).into(),
+            thickness: ScaledPixels(2.0),
+            wavy: Default::default(),
+        });
+
+        let buf = r.draw_scene(&scene, &atlas);
+        // Inside clip & bounds: crimson BGRA (~[0x46, 0x4c, 0xdc, 0xff])
+        let hit = px_at(buf, 64, 20, 14);
+        assert!(
+            hit[2] > 200 && hit[1] < 100 && hit[0] < 100,
+            "strikethrough pixel must be painted crimson, got {hit:?}"
+        );
+        // Outside content_mask clip (x=5 and x=45): must stay white
+        assert_eq!(px_at(buf, 64, 5, 14), [255, 255, 255, 255]);
+        assert_eq!(px_at(buf, 64, 45, 14), [255, 255, 255, 255]);
+        // Above and below strike line: must stay white
+        assert_eq!(px_at(buf, 64, 20, 10), [255, 255, 255, 255]);
+        assert_eq!(px_at(buf, 64, 20, 18), [255, 255, 255, 255]);
+    }
 }
