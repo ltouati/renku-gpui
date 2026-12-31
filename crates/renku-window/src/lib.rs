@@ -118,6 +118,10 @@ impl WindowFlags {
     /// reveal) so resident daemons can warm up Vulkan/shaders in the background
     /// and reveal instantaneously on the first trigger.
     pub const START_HIDDEN: Self = Self(1 << 9);
+    /// Allows `create_at` to position the window just outside a screen boundary
+    /// (within one window width/height of the screen rect) so drawers and
+    /// popovers can slide in smoothly from the nearest screen edge.
+    pub const ALLOW_OFFSCREEN: Self = Self(1 << 10);
 
     /// Bitmask of all defined native `RenkuWindowFlags` bits.
     pub const ALL_KNOWN_BITS: u32 = Self::BORDERLESS.0
@@ -129,7 +133,8 @@ impl WindowFlags {
         | Self::SHADOW.0
         | Self::TRANSPARENT.0
         | Self::SCALED_BACKING.0
-        | Self::START_HIDDEN.0;
+        | Self::START_HIDDEN.0
+        | Self::ALLOW_OFFSCREEN.0;
 
     /// Masks off any unrecognized high flag bits before crossing the C-ABI boundary.
     pub const fn sanitized(self) -> Self {
@@ -284,6 +289,7 @@ mod sys {
         pub fn renku_window_destroy(handle: *mut RenkuWindowHandle);
         pub fn renku_window_set_title(handle: *mut RenkuWindowHandle, title: *const c_char);
         pub fn renku_window_set_position(handle: *mut RenkuWindowHandle, x: f32, y: f32);
+        pub fn renku_window_set_slide_position(handle: *mut RenkuWindowHandle, x: f32, y: f32);
         pub fn renku_window_set_frame(
             handle: *mut RenkuWindowHandle,
             x: f32,
@@ -916,6 +922,24 @@ impl Window {
         }
     }
 
+    /// Moves the native window to `(x, y)` within the one-window offscreen
+    /// slide envelope (`[-w, screen_w]` × `[-h, screen_h]`) for smooth
+    /// screen-edge drawer/popover slide animations.
+    pub fn set_slide_position(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        #[cfg(target_os = "haiku")]
+        // SAFETY: `self.raw` is a live `RenkuWindowHandle` exclusively owned by `&mut self`.
+        unsafe {
+            sys::renku_window_set_slide_position(self.raw, x, y);
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (x, y);
+        }
+    }
+
     pub fn set_frame(&mut self, x: f32, y: f32, width: u32, height: u32) {
         if width == 0 || height == 0 || !x.is_finite() || !y.is_finite() {
             return;
@@ -1308,6 +1332,23 @@ mod tests {
             0
         );
         assert_eq!(WindowFlags::TRANSPARENT.0, 1 << 7);
+        assert_eq!(WindowFlags::ALLOW_OFFSCREEN.0, 1 << 10);
+        assert_eq!(
+            WindowFlags::ALLOW_OFFSCREEN.0
+                & (others
+                    | WindowFlags::MATCH_SCREEN.0
+                    | WindowFlags::SHADOW.0
+                    | WindowFlags::TRANSPARENT.0
+                    | WindowFlags::SCALED_BACKING.0
+                    | WindowFlags::START_HIDDEN.0),
+            0
+        );
+        assert_eq!(
+            WindowFlags::ALLOW_OFFSCREEN.sanitized(),
+            WindowFlags::ALLOW_OFFSCREEN
+        );
+        win.set_slide_position(-360.0, 8.0);
+        win.set_slide_position(f32::NAN, f32::INFINITY);
 
         assert!(!WindowFlags::TITLED.uses_bordered_shadow_look());
         assert!(!WindowFlags::BORDERLESS.uses_bordered_shadow_look());

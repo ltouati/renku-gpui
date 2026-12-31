@@ -265,6 +265,15 @@ impl RenkuPlatform {
         }
     }
 
+    /// Moves a floating window along a screen-edge slide path without resizing
+    /// or re-rendering its surface, allowing positions within the one-window
+    /// offscreen slide envelope.
+    pub fn set_window_slide_position(&self, handle: AnyWindowHandle, x: f32, y: f32) {
+        if let Some(win) = self.find_window(handle) {
+            win.set_slide_position(x, y);
+        }
+    }
+
     pub fn set_window_title(&self, handle: AnyWindowHandle, title: &str) {
         if let Some(win) = self.find_window(handle) {
             win.set_window_title_native(title);
@@ -1032,6 +1041,28 @@ mod tests {
                 assert_eq!(f_forged.0, 0, "forged app_id must not spoof native flags");
                 assert_eq!(f_deskbar.0, deskbar_flags.0, "unknown flag bits must be masked");
                 assert_eq!(f_popup.0, popup_flags.0);
+
+                // Verify set_window_slide_position updates bounds origin cleanly and rejects NaN
+                plat_check.set_window_slide_position(h_popup.into(), 1280.0, 48.0);
+                let orig = plat_check
+                    .find_window_for_test(h_popup.into())
+                    .expect("popup")
+                    .state
+                    .lock()
+                    .bounds
+                    .origin;
+                assert_eq!(f32::from(orig.x), 1280.0);
+                assert_eq!(f32::from(orig.y), 48.0);
+                plat_check.set_window_slide_position(h_popup.into(), f32::NAN, f32::INFINITY);
+                let orig2 = plat_check
+                    .find_window_for_test(h_popup.into())
+                    .expect("popup")
+                    .state
+                    .lock()
+                    .bounds
+                    .origin;
+                assert_eq!(f32::from(orig2.x), 1280.0);
+                assert_eq!(f32::from(orig2.y), 48.0);
                 done.set(true);
             })
             .detach();

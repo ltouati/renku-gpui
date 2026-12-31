@@ -748,8 +748,10 @@ public:
 			return;
 		const bool hasFallback = (fView != nullptr && fView->HasFallbackBitmap());
 		const BRect origFrame = Frame();
+		const bool startsOffscreen = fScreenFrame.IsValid() && !fScreenFrame.Contains(origFrame);
 		float offX = 0.0f;
-		if (renku_win::should_offscreen_preblit_on_reveal(false, hasFallback,
+		if (!startsOffscreen
+			&& renku_win::should_offscreen_preblit_on_reveal(false, hasFallback,
 				fScreenFrame.IsValid(), fScreenFrame.right, &offX)) {
 			MoveTo(offX, origFrame.top);
 			Show();
@@ -1155,6 +1157,17 @@ renku_app_shutdown(void)
 	sAppInitLock.Unlock();
 }
 
+static inline void
+clamp_to_slide_envelope(const BRect& sf, float w, float h, float* x, float* y)
+{
+	float min_x = sf.left - w;
+	float max_x = sf.right + 1.0f;
+	float min_y = sf.top - h;
+	float max_y = sf.bottom + 1.0f;
+	*x = std::max(min_x, std::min(*x, max_x));
+	*y = std::max(min_y, std::min(*y, max_y));
+}
+
 static RenkuWindowHandle*
 create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 	uint32_t width, uint32_t height, uint32_t flags)
@@ -1217,10 +1230,15 @@ create_window_impl(const char* title, bool has_pos, float pos_x, float pos_y,
 		top = pos_y;
 		if (screen.IsValid()) {
 			BRect sf = screen.Frame();
-			float max_left = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
-			float max_top = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
-			left = std::max(sf.left, std::min(left, max_left));
-			top = std::max(sf.top, std::min(top, max_top));
+			if ((flags & RENKU_WINDOW_FLAG_ALLOW_OFFSCREEN) != 0) {
+				clamp_to_slide_envelope(sf, static_cast<float>(width),
+					static_cast<float>(height), &left, &top);
+			} else {
+				float max_left = std::max(sf.left, sf.right - static_cast<float>(width) + 1.0f);
+				float max_top = std::max(sf.top, sf.bottom - static_cast<float>(height) + 1.0f);
+				left = std::max(sf.left, std::min(left, max_left));
+				top = std::max(sf.top, std::min(top, max_top));
+			}
 		}
 	} else if ((flags & RENKU_WINDOW_FLAG_BORDERLESS) != 0) {
 		if (screen.IsValid()) {
@@ -1294,6 +1312,26 @@ renku_window_set_position(RenkuWindowHandle* handle, float x, float y)
 		y = std::max(sf.top, std::min(y, max_y));
 	}
 	lw.Get()->MoveTo(x, y);
+}
+
+void
+renku_window_set_slide_position(RenkuWindowHandle* handle, float x, float y)
+{
+	if (!std::isfinite(x) || !std::isfinite(y))
+		return;
+	LockedWindow lw(handle);
+	if (!lw)
+		return;
+	BRect frame = lw.Get()->Frame();
+	float w = frame.Width() + 1.0f;
+	float h = frame.Height() + 1.0f;
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (screen.IsValid()) {
+		BRect sf = screen.Frame();
+		clamp_to_slide_envelope(sf, w, h, &x, &y);
+	}
+	lw.Get()->MoveTo(x, y);
+	lw.Get()->Sync();
 }
 
 void

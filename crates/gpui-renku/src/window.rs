@@ -334,7 +334,8 @@ impl RenkuWindow {
                     & (WindowFlags::DESKBAR.0
                         | WindowFlags::ALL_WORKSPACES.0
                         | WindowFlags::AVOID_FOCUS.0
-                        | WindowFlags::MATCH_SCREEN.0))
+                        | WindowFlags::MATCH_SCREEN.0
+                        | WindowFlags::ALLOW_OFFSCREEN.0))
                     != 0;
             if positioned {
                 let x = f32::from(params.bounds.origin.x) * scale_factor;
@@ -521,6 +522,25 @@ impl RenkuWindow {
         let close_cb = self.callbacks.borrow_mut().close.take();
         if let Some(cb) = close_cb {
             cb();
+        }
+    }
+
+    /// Moves the window origin smoothly within the one-window offscreen slide
+    /// envelope without resizing or reallocating the GPU backing surface.
+    pub fn set_slide_position(&self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let mut st = self.state.lock();
+        let s = st.scale_factor;
+        let pos_changed = (f32::from(st.bounds.origin.x) - x).abs() >= 0.5
+            || (f32::from(st.bounds.origin.y) - y).abs() >= 0.5;
+        if !pos_changed {
+            return;
+        }
+        st.bounds.origin = gpui::point(px(x), px(y));
+        if let Some(native) = st.native.as_mut() {
+            native.set_slide_position(x * s, y * s);
         }
     }
 

@@ -27,6 +27,7 @@ enum RenkuWindowFlags {
 	RENKU_WINDOW_FLAG_TRANSPARENT    = 1 << 7,
 	RENKU_WINDOW_FLAG_SCALED_BACKING = 1 << 8,
 	RENKU_WINDOW_FLAG_START_HIDDEN   = 1 << 9,
+	RENKU_WINDOW_FLAG_ALLOW_OFFSCREEN = 1 << 10,
 };
 
 enum RenkuEventKind {
@@ -145,6 +146,7 @@ RenkuWindowHandle* renku_window_create_at(const char* title, float x, float y,
 void    renku_window_destroy(RenkuWindowHandle* handle);
 void    renku_window_set_title(RenkuWindowHandle* handle, const char* title);
 void    renku_window_set_position(RenkuWindowHandle* handle, float x, float y);
+void    renku_window_set_slide_position(RenkuWindowHandle* handle, float x, float y);
 void    renku_window_set_frame(RenkuWindowHandle* handle, float x, float y,
 	uint32_t width, uint32_t height);
 void    renku_window_set_visible(RenkuWindowHandle* handle, int32_t visible);
