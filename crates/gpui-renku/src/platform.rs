@@ -61,12 +61,15 @@ pub struct RenkuPlatform {
     use_software_renderer: bool,
     clipboard: RefCell<Option<ClipboardItem>>,
     on_quit_cb: RefCell<Option<Box<dyn FnMut() -> bool>>>,
+    on_external_quit_cb: RefCell<Option<Box<dyn FnMut() -> bool>>>,
     on_open_urls_cb: RefCell<Option<OpenUrlsCallback>>,
     next_window_flags: Cell<u32>,
     window_flags_nonce: u64,
     next_window_flag_id: Cell<u64>,
     pending_window_flags: RefCell<HashMap<u64, (WindowFlags, Option<String>)>>,
     quit_requested: Cell<bool>,
+    #[cfg(test)]
+    external_quit_test_flag: Cell<bool>,
 }
 
 impl Drop for RenkuPlatform {
@@ -192,12 +195,15 @@ impl RenkuPlatform {
             use_software_renderer,
             clipboard: RefCell::new(None),
             on_quit_cb: RefCell::new(None),
+            on_external_quit_cb: RefCell::new(None),
             on_open_urls_cb: RefCell::new(None),
             next_window_flags: Cell::new(0),
             window_flags_nonce: make_platform_nonce(),
             next_window_flag_id: Cell::new(1),
             pending_window_flags: RefCell::new(HashMap::new()),
             quit_requested: Cell::new(false),
+            #[cfg(test)]
+            external_quit_test_flag: Cell::new(false),
         })
     }
 
@@ -272,6 +278,22 @@ impl RenkuPlatform {
         if let Some(win) = self.find_window(handle) {
             win.set_slide_position(x, y);
         }
+    }
+
+    /// Returns the window's current logical origin `(x, y)` in screen coordinates.
+    pub fn window_origin(&self, handle: AnyWindowHandle) -> Option<(f32, f32)> {
+        self.find_window(handle).map(|win| {
+            let orig = win.state.lock().bounds.origin;
+            (f32::from(orig.x), f32::from(orig.y))
+        })
+    }
+
+    /// Registers an optional intercept hook for external native quit requests
+    /// (e.g. `B_QUIT_REQUESTED` from Deskbar toggle or sibling panel switches).
+    /// Returning `false` defers shutdown so the caller can complete a smooth
+    /// async slide-out animation and invoke `cx.quit()` when done.
+    pub fn on_external_quit_request(&self, callback: Box<dyn FnMut() -> bool>) {
+        *self.on_external_quit_cb.borrow_mut() = Some(callback);
     }
 
     pub fn set_window_title(&self, handle: AnyWindowHandle, title: &str) {
@@ -365,12 +387,30 @@ impl Platform for RenkuPlatform {
             self.inbox.borrow_mut().clear_woken();
             self.inbox.borrow_mut().drain_main_thread();
             self.dispatch_pending_open_urls();
-            if self.quit_requested.get()
+            #[cfg(test)]
+            let test_ext_quit = self.external_quit_test_flag.replace(false);
+            #[cfg(not(test))]
+            let test_ext_quit = false;
+            let external_quit = test_ext_quit
                 || self
                     .native_app
                     .as_ref()
-                    .is_some_and(|app| app.quit_requested())
-            {
+                    .is_some_and(|app| app.quit_requested());
+            if external_quit {
+                let allow_external = {
+                    let mut cb = self.on_external_quit_cb.borrow_mut().take();
+                    let ok = cb.as_mut().is_none_or(|f| f());
+                    let mut slot = self.on_external_quit_cb.borrow_mut();
+                    if slot.is_none() {
+                        *slot = cb;
+                    }
+                    ok
+                };
+                if allow_external {
+                    self.quit_requested.set(true);
+                }
+            }
+            if self.quit_requested.get() {
                 let allow_quit = {
                     let mut cb = self.on_quit_cb.borrow_mut().take();
                     let ok = cb.as_mut().is_none_or(|f| f());
@@ -1063,11 +1103,69 @@ mod tests {
                     .origin;
                 assert_eq!(f32::from(orig2.x), 1280.0);
                 assert_eq!(f32::from(orig2.y), 48.0);
+                assert_eq!(plat_check.window_origin(h_popup.into()), Some((1280.0, 48.0)));
                 done.set(true);
             })
             .detach();
         });
         assert!(verified.get());
+    }
+
+    #[test]
+    fn external_quit_intercept_defers_shutdown_until_async_quit() {
+        use gpui::{
+            AppContext, Application, Bounds, Context, IntoElement, Render, Window, WindowBounds,
+            WindowOptions, div, point, px, size,
+        };
+
+        struct DummyView;
+        impl Render for DummyView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let plat = RenkuPlatform::new_headless_software(200);
+        let plat_run = plat.clone();
+        let intercepted = Rc::new(Cell::new(0u32));
+        let intercepted_cb = intercepted.clone();
+        let finished = Rc::new(Cell::new(false));
+        let finished_cb = finished.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let async_cx = cx.to_async();
+            let fin_inner = finished_cb.clone();
+            plat_run.on_external_quit_request(Box::new(move || {
+                intercepted_cb.set(intercepted_cb.get() + 1);
+                let async_cx = async_cx.clone();
+                let fin = fin_inner.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        fin.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                false
+            }));
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(120.0), px(80.0)),
+                ))),
+                titlebar: None,
+                ..Default::default()
+            };
+            let plat_trig = plat_run.clone();
+            let t = cx.open_window(opts, |_, cx| cx.new(|_| DummyView));
+            cx.spawn(async move |_cx| {
+                let _ = t.await;
+                plat_trig.external_quit_test_flag.set(true);
+            })
+            .detach();
+        });
+
+        assert_eq!(intercepted.get(), 1);
+        assert!(finished.get());
     }
 
     #[test]
