@@ -226,6 +226,223 @@ class MockServiceTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_airplay_rfc_vectors_and_full_m1_m6_pair_verify_and_backoff(self) -> None:
+        # RFC 7748 Section 6.1 X25519 vector
+        alice_priv = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        alice_pub = bytes.fromhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        bob_priv = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        bob_pub = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        expected_shared = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        self.assertEqual(mock_airplay.x25519_public_key(alice_priv), alice_pub)
+        self.assertEqual(mock_airplay.x25519_public_key(bob_priv), bob_pub)
+        self.assertEqual(mock_airplay.x25519_scalarmult(alice_priv, bob_pub), expected_shared)
+        self.assertEqual(mock_airplay.x25519_scalarmult(bob_priv, alice_pub), expected_shared)
+
+        # RFC 8032 Section 7.1 Ed25519 vector 1 (empty message)
+        ed_seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        ed_pub = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        ed_sig = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        self.assertEqual(mock_airplay.ed25519_public_key(ed_seed), ed_pub)
+        self.assertEqual(mock_airplay.ed25519_sign(ed_seed, b""), ed_sig)
+        self.assertTrue(mock_airplay.ed25519_verify(ed_pub, b"", ed_sig))
+        self.assertFalse(mock_airplay.ed25519_verify(ed_pub, b"x", ed_sig))
+
+        with tempfile.TemporaryDirectory() as td:
+            report = pathlib.Path(td) / "airplay_full.json"
+            srv, state = mock_airplay.start_server("127.0.0.1", 0, "Mock tvOS 27", report, pin="4242")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Non-transient Pair-Setup M1-M6 with /pair-pin-start + X-Apple-Client-Name
+                client_seed = secrets.token_bytes(32)
+                client_ltpk = mock_airplay.ed25519_public_key(client_seed)
+                client_id = b"11111111-2222-4333-8444-555555555555"
+
+                with socket.create_connection(("127.0.0.1", state.port), timeout=5) as s:
+                    buf = bytearray()
+                    s.sendall(
+                        b"POST /pair-pin-start HTTP/1.1\r\n"
+                        b"User-Agent: AirPlay/320.20\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"X-Apple-HKP: 3\r\n"
+                        b"X-Apple-Client-Name: RenkuOS\r\n"
+                        b"Content-Length: 0\r\n\r\n"
+                    )
+                    line0, _h0, _b0 = mock_airplay._read_message(s, buf, None)
+                    self.assertIn("200 OK", line0)
+
+                    # M1 without TLV_FLAGS (non-transient)
+                    m1 = mock_airplay.tlv8_encode([(mock_airplay.TLV_METHOD, b"\x00"), (mock_airplay.TLV_STATE, b"\x01")])
+                    s.sendall(
+                        f"POST /pair-setup HTTP/1.1\r\nX-Apple-HKP: 3\r\nX-Apple-Client-Name: RenkuOS\r\n"
+                        f"Content-Length: {len(m1)}\r\n\r\n".encode("ascii") + m1
+                    )
+                    line2, _h2, m2_body = mock_airplay._read_message(s, buf, None)
+                    self.assertIn("200 OK", line2)
+                    m2 = mock_airplay.tlv8_decode(m2_body)
+                    salt = m2[mock_airplay.TLV_SALT]
+                    pub_b = m2[mock_airplay.TLV_PUBLIC_KEY]
+
+                    n = mock_airplay.SRP_3072_N
+                    g = mock_airplay.SRP_3072_G
+                    a_priv = int.from_bytes(secrets.token_bytes(32), "big") | 1
+                    pub_a_int = pow(g, a_priv, n)
+                    pub_a = mock_airplay._int_to_be(pub_a_int)
+                    pub_a_pad = mock_airplay._int_to_be(pub_a_int, mock_airplay.SRP_3072_BYTES)
+                    b_int = int.from_bytes(pub_b, "big")
+                    pub_b_pad = mock_airplay._int_to_be(b_int, mock_airplay.SRP_3072_BYTES)
+                    n_pad = mock_airplay._int_to_be(n, mock_airplay.SRP_3072_BYTES)
+                    g_pad = mock_airplay._int_to_be(g, mock_airplay.SRP_3072_BYTES)
+                    k = int.from_bytes(mock_airplay._sha512(n_pad, g_pad), "big")
+                    u = int.from_bytes(mock_airplay._sha512(pub_a_pad, pub_b_pad), "big")
+                    x = int.from_bytes(mock_airplay._sha512(salt, mock_airplay._sha512(b"Pair-Setup:4242")), "big")
+                    s_int = pow((b_int - k * pow(g, x, n)) % n, a_priv + u * x, n)
+                    session_key = mock_airplay._sha512(mock_airplay._int_to_be(s_int))
+                    h_ng = bytes(a ^ b for a, b in zip(mock_airplay._sha512(n_pad), mock_airplay._sha512(bytes([g]))))
+                    m1_proof = mock_airplay._sha512(
+                        h_ng, mock_airplay._sha512(b"Pair-Setup"), salt, pub_a, pub_b, session_key
+                    )
+                    expected_m2 = mock_airplay._sha512(pub_a, m1_proof, session_key)
+
+                    m3 = mock_airplay.tlv8_encode(
+                        [
+                            (mock_airplay.TLV_STATE, b"\x03"),
+                            (mock_airplay.TLV_PUBLIC_KEY, pub_a),
+                            (mock_airplay.TLV_PROOF, m1_proof),
+                        ]
+                    )
+                    s.sendall(
+                        f"POST /pair-setup HTTP/1.1\r\nX-Apple-HKP: 3\r\nContent-Length: {len(m3)}\r\n\r\n".encode("ascii") + m3
+                    )
+                    line4, _h4, m4_body = mock_airplay._read_message(s, buf, None)
+                    self.assertIn("200 OK", line4)
+                    self.assertEqual(mock_airplay.tlv8_decode(m4_body)[mock_airplay.TLV_PROOF], expected_m2)
+
+                    # M5 in plaintext -> M6 with server Ed25519 identity
+                    ios_x = mock_airplay.hkdf_sha512(
+                        b"Pair-Setup-Controller-Sign-Salt", session_key, b"Pair-Setup-Controller-Sign-Info", 32
+                    )
+                    enc_key = mock_airplay.hkdf_sha512(
+                        b"Pair-Setup-Encrypt-Salt", session_key, b"Pair-Setup-Encrypt-Info", 32
+                    )
+                    cli_sig = mock_airplay.ed25519_sign(client_seed, ios_x + client_id + client_ltpk)
+                    sub_m5 = mock_airplay.tlv8_encode(
+                        [
+                            (mock_airplay.TLV_IDENTIFIER, client_id),
+                            (mock_airplay.TLV_PUBLIC_KEY, client_ltpk),
+                            (mock_airplay.TLV_SIGNATURE, cli_sig),
+                        ]
+                    )
+                    enc_m5 = mock_airplay.aead_chacha20_poly1305_encrypt(enc_key, b"\x00\x00\x00\x00PS-Msg05", sub_m5, b"")
+                    m5 = mock_airplay.tlv8_encode(
+                        [(mock_airplay.TLV_STATE, b"\x05"), (mock_airplay.TLV_ENCRYPTED_DATA, enc_m5)]
+                    )
+                    s.sendall(
+                        f"POST /pair-setup HTTP/1.1\r\nX-Apple-HKP: 3\r\nContent-Length: {len(m5)}\r\n\r\n".encode("ascii") + m5
+                    )
+                    line6, _h6, m6_body = mock_airplay._read_message(s, buf, None)
+                    self.assertIn("200 OK", line6)
+                    m6 = mock_airplay.tlv8_decode(m6_body)
+                    plain_m6 = mock_airplay.aead_chacha20_poly1305_decrypt(
+                        enc_key, b"\x00\x00\x00\x00PS-Msg06", m6[mock_airplay.TLV_ENCRYPTED_DATA], b""
+                    )
+                    sub_m6 = mock_airplay.tlv8_decode(plain_m6)
+                    atv_id = sub_m6[mock_airplay.TLV_IDENTIFIER]
+                    atv_ltpk = sub_m6[mock_airplay.TLV_PUBLIC_KEY]
+                    atv_sig = sub_m6[mock_airplay.TLV_SIGNATURE]
+                    acc_x = mock_airplay.hkdf_sha512(
+                        b"Pair-Setup-Accessory-Sign-Salt", session_key, b"Pair-Setup-Accessory-Sign-Info", 32
+                    )
+                    self.assertTrue(mock_airplay.ed25519_verify(atv_ltpk, acc_x + atv_id + atv_ltpk, atv_sig))
+
+                # 2. Fresh TCP socket: Pair-Verify M1-M4 -> encrypted OPTIONS *
+                with socket.create_connection(("127.0.0.1", state.port), timeout=5) as s2:
+                    buf2 = bytearray()
+                    c_xpriv = secrets.token_bytes(32)
+                    c_xpub = mock_airplay.x25519_public_key(c_xpriv)
+                    pv_m1 = mock_airplay.tlv8_encode(
+                        [(mock_airplay.TLV_STATE, b"\x01"), (mock_airplay.TLV_PUBLIC_KEY, c_xpub)]
+                    )
+                    s2.sendall(
+                        f"POST /pair-verify HTTP/1.1\r\nX-Apple-HKP: 3\r\nContent-Length: {len(pv_m1)}\r\n\r\n".encode("ascii")
+                        + pv_m1
+                    )
+                    l2, _h2, pv_m2_body = mock_airplay._read_message(s2, buf2, None)
+                    self.assertIn("200 OK", l2)
+                    pv_m2 = mock_airplay.tlv8_decode(pv_m2_body)
+                    s_xpub = pv_m2[mock_airplay.TLV_PUBLIC_KEY]
+                    shared = mock_airplay.x25519_scalarmult(c_xpriv, s_xpub)
+                    pv_key = mock_airplay.hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared, b"Pair-Verify-Encrypt-Info", 32)
+                    dec_m2 = mock_airplay.aead_chacha20_poly1305_decrypt(
+                        pv_key, b"\x00\x00\x00\x00PV-Msg02", pv_m2[mock_airplay.TLV_ENCRYPTED_DATA], b""
+                    )
+                    sub_pv2 = mock_airplay.tlv8_decode(dec_m2)
+                    self.assertEqual(sub_pv2[mock_airplay.TLV_IDENTIFIER], atv_id)
+                    self.assertTrue(
+                        mock_airplay.ed25519_verify(atv_ltpk, s_xpub + atv_id + c_xpub, sub_pv2[mock_airplay.TLV_SIGNATURE])
+                    )
+
+                    pv_sig = mock_airplay.ed25519_sign(client_seed, c_xpub + client_id + s_xpub)
+                    sub_pv3 = mock_airplay.tlv8_encode(
+                        [(mock_airplay.TLV_IDENTIFIER, client_id), (mock_airplay.TLV_SIGNATURE, pv_sig)]
+                    )
+                    enc_pv3 = mock_airplay.aead_chacha20_poly1305_encrypt(pv_key, b"\x00\x00\x00\x00PV-Msg03", sub_pv3, b"")
+                    pv_m3 = mock_airplay.tlv8_encode(
+                        [(mock_airplay.TLV_STATE, b"\x03"), (mock_airplay.TLV_ENCRYPTED_DATA, enc_pv3)]
+                    )
+                    s2.sendall(
+                        f"POST /pair-verify HTTP/1.1\r\nX-Apple-HKP: 3\r\nContent-Length: {len(pv_m3)}\r\n\r\n".encode("ascii")
+                        + pv_m3
+                    )
+                    l4, _h4, pv_m4_body = mock_airplay._read_message(s2, buf2, None)
+                    self.assertIn("200 OK", l4)
+                    self.assertEqual(mock_airplay.tlv8_decode(pv_m4_body)[mock_airplay.TLV_STATE], b"\x04")
+
+                    # Encrypted OPTIONS * over Pair-Verify keys
+                    cli_w = mock_airplay.hkdf_sha512(b"Control-Salt", shared, b"Control-Write-Encryption-Key", 32)
+                    cli_r = mock_airplay.hkdf_sha512(b"Control-Salt", shared, b"Control-Read-Encryption-Key", 32)
+                    plain_opt = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+                    aad = struct.pack("<H", len(plain_opt))
+                    s2.sendall(aad + mock_airplay.aead_chacha20_poly1305_encrypt(cli_w, b"\x00" * 12, plain_opt, aad))
+                    r_aad = mock_airplay._recv_exact(s2, 2)
+                    r_len = struct.unpack("<H", r_aad)[0]
+                    r_body = mock_airplay._recv_exact(s2, r_len + 16)
+                    self.assertIn(
+                        b"RTSP/1.0 200 OK",
+                        mock_airplay.aead_chacha20_poly1305_decrypt(cli_r, b"\x00" * 12, r_body, r_aad),
+                    )
+
+                # 3. Backoff config returns HAP error [03] + retry delay
+                cfg_req = urllib.request.Request(
+                    f"http://127.0.0.1:{state.port}/_mock/config",
+                    data=json.dumps({"backoff_secs": 180}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(cfg_req) as r:
+                    self.assertEqual(r.status, 200)
+                with socket.create_connection(("127.0.0.1", state.port), timeout=5) as s3:
+                    buf3 = bytearray()
+                    m1 = mock_airplay.tlv8_encode([(mock_airplay.TLV_METHOD, b"\x00"), (mock_airplay.TLV_STATE, b"\x01")])
+                    s3.sendall(f"POST /pair-setup HTTP/1.1\r\nContent-Length: {len(m1)}\r\n\r\n".encode("ascii") + m1)
+                    _l, _h, b_body = mock_airplay._read_message(s3, buf3, None)
+                    btlv = mock_airplay.tlv8_decode(b_body)
+                    self.assertEqual(btlv[mock_airplay.TLV_ERROR], b"\x03")
+                    self.assertEqual(struct.unpack("<H", btlv[mock_airplay.TLV_RETRY_DELAY])[0], 180)
+
+                rep = json.loads(report.read_text())
+                self.assertEqual(rep["pair_pin_starts"], 1)
+                self.assertIn("RenkuOS", rep["pair_client_names"])
+                self.assertEqual(rep["pair_setup_m5_successes"], 1)
+                self.assertEqual(rep["pair_verify_successes"], 1)
+                self.assertEqual(rep["encrypted_requests"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
     def test_castv2_tls_ping_launch_load_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             report = pathlib.Path(td) / "castv2.json"

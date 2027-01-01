@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
-"""Mock AirPlay 2 / RAOP HTTP+RTSP receiver with real HAP SRP-6a & ChaCha20-Poly1305.
+"""Mock AirPlay 2 / RAOP HTTP+RTSP receiver with real HAP SRP-6a, Ed25519/X25519 & ChaCha20-Poly1305.
 
 Supports:
-  - HTTP/RTSP `GET /info` (binary plist with configurable statusFlags)
-  - Full RFC 5054 3072-bit SRP-6a (SHA-512) `POST /pair-setup` M1-M4
-  - HKDF-SHA512 + RFC 8439 ChaCha20-Poly1305 encrypted HAP RTSP channel
+  - HTTP/RTSP `GET /info` (binary plist with configurable statusFlags and real Ed25519 pk)
+  - `POST /pair-pin-start` with `X-Apple-Client-Name` tracking (tvOS 27 requirement)
+  - Full RFC 5054 3072-bit SRP-6a (SHA-512) `POST /pair-setup` M1-M4 (transient) and M1-M6 (full)
+  - Full X25519 + Ed25519 `POST /pair-verify` M1-M4 against paired client keys
+  - HKDF-SHA512 + RFC 8439 ChaCha20-Poly1305 encrypted HAP RTSP/HTTP channel
   - Encrypted/plaintext `OPTIONS *`, `PUT /photo`, `POST /play`, `POST /stop`,
-    `POST /pair-pin-start`, `ANNOUNCE`, `SETUP`, `RECORD`, `TEARDOWN`
-  - `GET /_mock/report` & `POST /_mock/config` (`{"pin": "3939"|"4242", "status_flags": 0x44}`)
+    `ANNOUNCE`, `SETUP`, `RECORD`, `TEARDOWN`
+  - `GET /_mock/report` & `POST /_mock/config` (`{"pin": "3939"|"4242", "status_flags": 0x44, "backoff_secs": 0}`)
 """
 
 from __future__ import annotations
@@ -48,11 +50,183 @@ SRP_3072_N = int(
 SRP_3072_G = 5
 SRP_3072_BYTES = 384
 
+TLV_METHOD = 0x00
+TLV_IDENTIFIER = 0x01
 TLV_SALT = 0x02
 TLV_PUBLIC_KEY = 0x03
 TLV_PROOF = 0x04
+TLV_ENCRYPTED_DATA = 0x05
 TLV_STATE = 0x06
 TLV_ERROR = 0x07
+TLV_RETRY_DELAY = 0x08
+TLV_SIGNATURE = 0x0A
+TLV_NAME = 0x11
+TLV_FLAGS = 0x13
+
+HAP_FLAG_TRANSIENT = 0x10
+
+# --- Pure-stdlib RFC 7748 (X25519) & RFC 8032 (Ed25519) ---
+
+_P25519 = (1 << 255) - 19
+_X25519_BASEPOINT = b"\x09" + b"\x00" * 31
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _P25519 - 2, _P25519)) % _P25519
+_ED_I = pow(2, (_P25519 - 1) // 4, _P25519)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _P25519:
+        return None
+    u = (y * y - 1) % _P25519
+    v = (_ED_D * y * y + 1) % _P25519
+    x = (u * pow(v, 3, _P25519) * pow((u * pow(v, 7, _P25519)) % _P25519, (_P25519 - 5) // 8, _P25519)) % _P25519
+    vx2 = (v * x * x) % _P25519
+    if vx2 == (-u) % _P25519:
+        x = (x * _ED_I) % _P25519
+    elif vx2 != u:
+        return None
+    if x == 0 and sign:
+        return None
+    if (x & 1) != sign:
+        x = _P25519 - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _P25519 - 2, _P25519)) % _P25519
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+assert _ED_BX is not None
+_ED_BASE = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _P25519)
+
+
+def x25519_scalarmult(scalar_bytes: bytes, u_bytes: bytes) -> bytes:
+    if len(scalar_bytes) != 32 or len(u_bytes) != 32:
+        raise ValueError("X25519 inputs must be 32 bytes")
+    k = bytearray(scalar_bytes)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k_int = int.from_bytes(k, "little")
+    u_arr = bytearray(u_bytes)
+    u_arr[31] &= 127
+    x_1 = int.from_bytes(u_arr, "little") % _P25519
+    x_2, z_2 = 1, 0
+    x_3, z_3 = x_1, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        k_t = (k_int >> t) & 1
+        swap ^= k_t
+        if swap:
+            x_2, x_3 = x_3, x_2
+            z_2, z_3 = z_3, z_2
+        swap = k_t
+        a = (x_2 + z_2) % _P25519
+        aa = (a * a) % _P25519
+        b = (x_2 - z_2) % _P25519
+        bb = (b * b) % _P25519
+        e = (aa - bb) % _P25519
+        c = (x_3 + z_3) % _P25519
+        d = (x_3 - z_3) % _P25519
+        da = (d * a) % _P25519
+        cb = (c * b) % _P25519
+        x_3 = pow(da + cb, 2, _P25519)
+        z_3 = (x_1 * pow(da - cb, 2, _P25519)) % _P25519
+        x_2 = (aa * bb) % _P25519
+        z_2 = (e * (aa + 121665 * e)) % _P25519
+    if swap:
+        x_2, x_3 = x_3, x_2
+        z_2, z_3 = z_3, z_2
+    res = (x_2 * pow(z_2, _P25519 - 2, _P25519)) % _P25519
+    return res.to_bytes(32, "little")
+
+
+def x25519_public_key(priv_bytes: bytes) -> bytes:
+    return x25519_scalarmult(priv_bytes, _X25519_BASEPOINT)
+
+
+def _ed_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _P25519
+    b = ((y1 + x1) * (y2 + x2)) % _P25519
+    c = (t1 * 2 * _ED_D * t2) % _P25519
+    d = (z1 * 2 * z2) % _P25519
+    e = (b - a) % _P25519
+    f = (d - c) % _P25519
+    g = (d + c) % _P25519
+    h = (b + a) % _P25519
+    return ((e * f) % _P25519, (g * h) % _P25519, (f * g) % _P25519, (e * h) % _P25519)
+
+
+def _ed_mul(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = pt
+    s = scalar
+    while s > 0:
+        if s & 1:
+            acc = _ed_add(acc, cur)
+        cur = _ed_add(cur, cur)
+        s >>= 1
+    return acc
+
+
+def _ed_encode(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _t = pt
+    inv_z = pow(z, _P25519 - 2, _P25519)
+    ax = (x * inv_z) % _P25519
+    ay = (y * inv_z) % _P25519
+    return (ay | ((ax & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode(raw: bytes) -> tuple[int, int, int, int] | None:
+    if len(raw) != 32:
+        return None
+    val = int.from_bytes(raw, "little")
+    sign = val >> 255
+    y = val & ((1 << 255) - 1)
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _P25519)
+
+
+def _ed_clamp_secret(seed: bytes) -> tuple[int, bytes]:
+    digest = hashlib.sha512(seed).digest()
+    a = bytearray(digest[:32])
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return int.from_bytes(a, "little"), digest[32:]
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    s, _ = _ed_clamp_secret(seed)
+    return _ed_encode(_ed_mul(_ED_BASE, s))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    s, prefix = _ed_clamp_secret(seed)
+    pub = _ed_encode(_ed_mul(_ED_BASE, s))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
+    r_enc = _ed_encode(_ed_mul(_ED_BASE, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _ED_L
+    sig_s = (r + k * s) % _ED_L
+    return r_enc + sig_s.to_bytes(32, "little")
+
+
+def ed25519_verify(pub_bytes: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(pub_bytes) != 32 or len(sig) != 64:
+        return False
+    pt_a = _ed_decode(pub_bytes)
+    pt_r = _ed_decode(sig[:32])
+    sig_s = int.from_bytes(sig[32:], "little")
+    if pt_a is None or pt_r is None or sig_s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub_bytes + msg).digest(), "little") % _ED_L
+    lhs = _ed_mul(_ED_BASE, sig_s)
+    rhs = _ed_add(pt_r, _ed_mul(pt_a, k))
+    return (lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _P25519 == 0 and (
+        lhs[1] * rhs[2] - rhs[1] * lhs[2]
+    ) % _P25519 == 0
 
 
 def _sha512(*parts: bytes) -> bytes:
@@ -269,12 +443,22 @@ class MockAirPlayState:
         self.lock = threading.Lock()
         self.name = name
         self.port = port
+        self.device_id = "AA:BB:CC:DD:EE:01"
+        self.ed25519_seed = secrets.token_bytes(32)
+        self.ed25519_pub = ed25519_public_key(self.ed25519_seed)
+        self.paired_clients: dict[bytes, bytes] = {}
         self.require_pin = require_pin
         self.status_flags = 0x44
+        self.backoff_secs = 0
         self.requests: list[dict[str, Any]] = []
+        self.pair_pin_starts: int = 0
+        self.pair_client_names: list[str] = []
         self.pair_setup_attempts: int = 0
         self.pair_setup_successes: int = 0
+        self.pair_setup_m5_successes: int = 0
         self.pair_setup_failures: int = 0
+        self.pair_verify_successes: int = 0
+        self.pair_verify_failures: int = 0
         self.encrypted_requests: int = 0
         self.photos_received: int = 0
         self.play_requests: int = 0
@@ -286,12 +470,12 @@ class MockAirPlayState:
             flags = self.status_flags
         return plistlib.dumps(
             {
-                "deviceid": "AA:BB:CC:DD:EE:01",
+                "deviceid": self.device_id,
                 "features": 0x5A7FFFF7,
                 "model": "AppleTV5,3",
                 "name": self.name,
                 "pi": "11111111-2222-3333-4444-555555555555",
-                "pk": b"\x01" * 32,
+                "pk": self.ed25519_pub,
                 "srcvers": "366.0",
                 "statusFlags": flags,
                 "vv": 2,
@@ -306,9 +490,16 @@ class MockAirPlayState:
                 "port": self.port,
                 "require_pin": self.require_pin,
                 "status_flags": self.status_flags,
+                "backoff_secs": self.backoff_secs,
+                "pair_pin_starts": self.pair_pin_starts,
+                "pair_client_names": list(self.pair_client_names),
                 "pair_setup_attempts": self.pair_setup_attempts,
                 "pair_setup_successes": self.pair_setup_successes,
+                "pair_setup_m5_successes": self.pair_setup_m5_successes,
                 "pair_setup_failures": self.pair_setup_failures,
+                "pair_verify_successes": self.pair_verify_successes,
+                "pair_verify_failures": self.pair_verify_failures,
+                "paired_client_count": len(self.paired_clients),
                 "encrypted_requests": self.encrypted_requests,
                 "photos_received": self.photos_received,
                 "play_requests": self.play_requests,
@@ -384,6 +575,9 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
             buf = bytearray()
             cipher: HapServerCipher | None = None
             srp_session: SrpServerSession | None = None
+            srp_transient: bool = True
+            pending_m5_key: bytes | None = None
+            pv_state: tuple[bytes, bytes, bytes, bytes] | None = None
 
             def send_raw(data: bytes) -> None:
                 if cipher is not None:
@@ -435,8 +629,19 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                             state.require_pin = str(cfg["pin"]) if cfg["pin"] else "3939"
                         if "status_flags" in cfg:
                             state.status_flags = int(cfg["status_flags"])
+                        if "backoff_secs" in cfg:
+                            state.backoff_secs = max(0, int(cfg["backoff_secs"]))
+                        if cfg.get("clear_pairings"):
+                            state.paired_clients.clear()
                     state.write_report(report_path)
-                    payload = json.dumps({"ok": True, "pin": state.require_pin, "status_flags": state.status_flags}).encode("utf-8")
+                    payload = json.dumps(
+                        {
+                            "ok": True,
+                            "pin": state.require_pin,
+                            "status_flags": state.status_flags,
+                            "backoff_secs": state.backoff_secs,
+                        }
+                    ).encode("utf-8")
                     send_raw(
                         f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                         f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii") + payload
@@ -452,15 +657,46 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                     state.write_report(report_path)
                     continue
 
+                if method == "POST" and path == "/pair-pin-start":
+                    client_name = headers.get("x-apple-client-name", "").strip()
+                    with state.lock:
+                        state.pair_pin_starts += 1
+                        if client_name:
+                            state.pair_client_names.append(client_name)
+                    state.write_report(report_path)
+                    send_raw(f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Length: 0\r\n\r\n".encode("ascii"))
+                    continue
+
                 if method == "POST" and path == "/pair-setup":
                     tlv = tlv8_decode(body)
                     st_bytes = tlv.get(TLV_STATE, b"")
                     step = st_bytes[0] if len(st_bytes) == 1 else 0
+                    client_name = headers.get("x-apple-client-name", "").strip()
                     with state.lock:
                         pin = state.require_pin
+                        backoff_secs = state.backoff_secs
                         state.pair_setup_attempts += 1
+                        if step == 1 and client_name:
+                            state.pair_client_names.append(client_name)
 
                     if step == 1:
+                        if backoff_secs > 0:
+                            err_tlv = tlv8_encode(
+                                [
+                                    (TLV_STATE, b"\x02"),
+                                    (TLV_ERROR, b"\x03"),
+                                    (TLV_RETRY_DELAY, struct.pack("<H", min(backoff_secs, 65535))),
+                                ]
+                            )
+                            state.write_report(report_path)
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                            )
+                            continue
+                        flags = int.from_bytes(tlv.get(TLV_FLAGS, b""), "little")
+                        srp_transient = bool(flags & HAP_FLAG_TRANSIENT)
+                        pending_m5_key = None
                         srp_session = SrpServerSession("Pair-Setup", pin)
                         m2 = tlv8_encode(
                             [
@@ -490,16 +726,87 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                             )
                             continue
                         server_m2, session_key = verified
-                        with state.lock:
-                            state.pair_setup_successes += 1
-                        state.write_report(report_path)
                         m4 = tlv8_encode([(TLV_STATE, b"\x04"), (TLV_PROOF, server_m2)])
-                        # Send M4 in plaintext, then upgrade this TCP connection to encrypted HAP!
+                        if srp_transient:
+                            with state.lock:
+                                state.pair_setup_successes += 1
+                            state.write_report(report_path)
+                            # Send M4 in plaintext, then upgrade this TCP connection to encrypted HAP!
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(m4)}\r\n\r\n".encode("ascii") + m4
+                            )
+                            cipher = HapServerCipher(session_key)
+                        else:
+                            # Non-transient interactive PIN Pair-Setup: keep plaintext for M5->M6!
+                            pending_m5_key = session_key
+                            state.write_report(report_path)
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(m4)}\r\n\r\n".encode("ascii") + m4
+                            )
+                        continue
+
+                    if step == 5 and pending_m5_key is not None:
+                        sess_key = pending_m5_key
+                        pending_m5_key = None
+                        enc_m5 = tlv.get(TLV_ENCRYPTED_DATA, b"")
+                        enc_key = hkdf_sha512(b"Pair-Setup-Encrypt-Salt", sess_key, b"Pair-Setup-Encrypt-Info", 32)
+                        ok_m5 = False
+                        try:
+                            plain_m5 = aead_chacha20_poly1305_decrypt(enc_key, b"\x00\x00\x00\x00PS-Msg05", enc_m5, b"")
+                            sub_m5 = tlv8_decode(plain_m5)
+                            client_id = sub_m5.get(TLV_IDENTIFIER, b"")
+                            client_ltpk = sub_m5.get(TLV_PUBLIC_KEY, b"")
+                            client_sig = sub_m5.get(TLV_SIGNATURE, b"")
+                            ios_x = hkdf_sha512(
+                                b"Pair-Setup-Controller-Sign-Salt",
+                                sess_key,
+                                b"Pair-Setup-Controller-Sign-Info",
+                                32,
+                            )
+                            if client_id and ed25519_verify(client_ltpk, ios_x + client_id + client_ltpk, client_sig):
+                                ok_m5 = True
+                        except ValueError:
+                            ok_m5 = False
+
+                        if not ok_m5:
+                            with state.lock:
+                                state.pair_setup_failures += 1
+                            state.write_report(report_path)
+                            err_tlv = tlv8_encode([(TLV_STATE, b"\x06"), (TLV_ERROR, b"\x02")])
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                            )
+                            continue
+
+                        acc_x = hkdf_sha512(
+                            b"Pair-Setup-Accessory-Sign-Salt",
+                            sess_key,
+                            b"Pair-Setup-Accessory-Sign-Info",
+                            32,
+                        )
+                        atv_id = state.device_id.encode("ascii")
+                        atv_sig = ed25519_sign(state.ed25519_seed, acc_x + atv_id + state.ed25519_pub)
+                        sub_m6 = tlv8_encode(
+                            [
+                                (TLV_IDENTIFIER, atv_id),
+                                (TLV_PUBLIC_KEY, state.ed25519_pub),
+                                (TLV_SIGNATURE, atv_sig),
+                            ]
+                        )
+                        enc_m6 = aead_chacha20_poly1305_encrypt(enc_key, b"\x00\x00\x00\x00PS-Msg06", sub_m6, b"")
+                        m6 = tlv8_encode([(TLV_STATE, b"\x06"), (TLV_ENCRYPTED_DATA, enc_m6)])
+                        with state.lock:
+                            state.paired_clients[client_id] = client_ltpk
+                            state.pair_setup_successes += 1
+                            state.pair_setup_m5_successes += 1
+                        state.write_report(report_path)
                         send_raw(
                             f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
-                            f"Content-Length: {len(m4)}\r\n\r\n".encode("ascii") + m4
+                            f"Content-Length: {len(m6)}\r\n\r\n".encode("ascii") + m6
                         )
-                        cipher = HapServerCipher(session_key)
                         continue
 
                     with state.lock:
@@ -509,6 +816,105 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                     status_str = "200 OK" if is_rtsp else "403 Forbidden"
                     send_raw(
                         f"{proto_out} {status_str}\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                        f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                    )
+                    continue
+
+                if method == "POST" and path == "/pair-verify":
+                    tlv = tlv8_decode(body)
+                    st_bytes = tlv.get(TLV_STATE, b"")
+                    step = st_bytes[0] if len(st_bytes) == 1 else 0
+
+                    if step == 1:
+                        client_pub = tlv.get(TLV_PUBLIC_KEY, b"")
+                        if len(client_pub) != 32 or client_pub == b"\x00" * 32:
+                            with state.lock:
+                                state.pair_verify_failures += 1
+                            err_tlv = tlv8_encode([(TLV_STATE, b"\x02"), (TLV_ERROR, b"\x02")])
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                            )
+                            continue
+                        s_priv = secrets.token_bytes(32)
+                        s_pub = x25519_public_key(s_priv)
+                        shared = x25519_scalarmult(s_priv, client_pub)
+                        if shared == b"\x00" * 32:
+                            with state.lock:
+                                state.pair_verify_failures += 1
+                            err_tlv = tlv8_encode([(TLV_STATE, b"\x02"), (TLV_ERROR, b"\x02")])
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                            )
+                            continue
+                        pv_key = hkdf_sha512(b"Pair-Verify-Encrypt-Salt", shared, b"Pair-Verify-Encrypt-Info", 32)
+                        atv_id = state.device_id.encode("ascii")
+                        atv_sig = ed25519_sign(state.ed25519_seed, s_pub + atv_id + client_pub)
+                        sub_m2 = tlv8_encode([(TLV_IDENTIFIER, atv_id), (TLV_SIGNATURE, atv_sig)])
+                        enc_m2 = aead_chacha20_poly1305_encrypt(pv_key, b"\x00\x00\x00\x00PV-Msg02", sub_m2, b"")
+                        pv_state = (shared, pv_key, s_pub, client_pub)
+                        m2 = tlv8_encode(
+                            [
+                                (TLV_STATE, b"\x02"),
+                                (TLV_PUBLIC_KEY, s_pub),
+                                (TLV_ENCRYPTED_DATA, enc_m2),
+                            ]
+                        )
+                        state.write_report(report_path)
+                        send_raw(
+                            f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                            f"Content-Length: {len(m2)}\r\n\r\n".encode("ascii") + m2
+                        )
+                        continue
+
+                    if step == 3 and pv_state is not None:
+                        shared, pv_key, s_pub, client_pub = pv_state
+                        pv_state = None
+                        enc_m3 = tlv.get(TLV_ENCRYPTED_DATA, b"")
+                        ok_pv = False
+                        try:
+                            plain_m3 = aead_chacha20_poly1305_decrypt(pv_key, b"\x00\x00\x00\x00PV-Msg03", enc_m3, b"")
+                            sub_m3 = tlv8_decode(plain_m3)
+                            client_id = sub_m3.get(TLV_IDENTIFIER, b"")
+                            client_sig = sub_m3.get(TLV_SIGNATURE, b"")
+                            with state.lock:
+                                client_ltpk = state.paired_clients.get(client_id)
+                            if client_ltpk is not None and ed25519_verify(
+                                client_ltpk, client_pub + client_id + s_pub, client_sig
+                            ):
+                                ok_pv = True
+                        except ValueError:
+                            ok_pv = False
+
+                        if not ok_pv:
+                            with state.lock:
+                                state.pair_verify_failures += 1
+                            state.write_report(report_path)
+                            err_tlv = tlv8_encode([(TLV_STATE, b"\x04"), (TLV_ERROR, b"\x02")])
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                                f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
+                            )
+                            continue
+
+                        with state.lock:
+                            state.pair_verify_successes += 1
+                        state.write_report(report_path)
+                        m4 = tlv8_encode([(TLV_STATE, b"\x04")])
+                        send_raw(
+                            f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
+                            f"Content-Length: {len(m4)}\r\n\r\n".encode("ascii") + m4
+                        )
+                        cipher = HapServerCipher(shared)
+                        continue
+
+                    with state.lock:
+                        state.pair_verify_failures += 1
+                    state.write_report(report_path)
+                    err_tlv = tlv8_encode([(TLV_STATE, b"\x04"), (TLV_ERROR, b"\x02")])
+                    send_raw(
+                        f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
                         f"Content-Length: {len(err_tlv)}\r\n\r\n".encode("ascii") + err_tlv
                     )
                     continue
