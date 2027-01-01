@@ -404,16 +404,101 @@ class MockServiceTests(unittest.TestCase):
                     # Encrypted OPTIONS * over Pair-Verify keys
                     cli_w = mock_airplay.hkdf_sha512(b"Control-Salt", shared, b"Control-Write-Encryption-Key", 32)
                     cli_r = mock_airplay.hkdf_sha512(b"Control-Salt", shared, b"Control-Read-Encryption-Key", 32)
-                    plain_opt = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"
-                    aad = struct.pack("<H", len(plain_opt))
-                    s2.sendall(aad + mock_airplay.aead_chacha20_poly1305_encrypt(cli_w, b"\x00" * 12, plain_opt, aad))
-                    r_aad = mock_airplay._recv_exact(s2, 2)
-                    r_len = struct.unpack("<H", r_aad)[0]
-                    r_body = mock_airplay._recv_exact(s2, r_len + 16)
-                    self.assertIn(
-                        b"RTSP/1.0 200 OK",
-                        mock_airplay.aead_chacha20_poly1305_decrypt(cli_r, b"\x00" * 12, r_body, r_aad),
+                    wn = 0
+                    rn = 0
+
+                    def send_enc(raw_msg: bytes) -> tuple[str, dict[str, str], bytes]:
+                        nonlocal wn, rn
+                        enc_out = bytearray()
+                        for off in range(0, len(raw_msg), 1024):
+                            ch = raw_msg[off : off + 1024]
+                            aad = struct.pack("<H", len(ch))
+                            nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", wn)
+                            wn += 1
+                            enc_out.extend(aad + mock_airplay.aead_chacha20_poly1305_encrypt(cli_w, nonce, ch, aad))
+                        s2.sendall(enc_out)
+                        # Read encrypted response
+                        r_buf = bytearray()
+                        while b"\r\n\r\n" not in r_buf:
+                            r_aad = mock_airplay._recv_exact(s2, 2)
+                            r_len = struct.unpack("<H", r_aad)[0]
+                            r_body = mock_airplay._recv_exact(s2, r_len + 16)
+                            r_nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", rn)
+                            rn += 1
+                            r_buf.extend(mock_airplay.aead_chacha20_poly1305_decrypt(cli_r, r_nonce, r_body, r_aad))
+                        idx = r_buf.index(b"\r\n\r\n")
+                        head_lines = bytes(r_buf[:idx]).decode("iso-8859-1").split("\r\n")
+                        hdrs: dict[str, str] = {}
+                        for hl in head_lines[1:]:
+                            if ":" in hl:
+                                hk, hv = hl.split(":", 1)
+                                hdrs[hk.strip().lower()] = hv.strip()
+                        cl = int(hdrs.get("content-length", "0"))
+                        del r_buf[: idx + 4]
+                        while len(r_buf) < cl:
+                            r_aad = mock_airplay._recv_exact(s2, 2)
+                            r_len = struct.unpack("<H", r_aad)[0]
+                            r_body = mock_airplay._recv_exact(s2, r_len + 16)
+                            r_nonce = b"\x00\x00\x00\x00" + struct.pack("<Q", rn)
+                            rn += 1
+                            r_buf.extend(mock_airplay.aead_chacha20_poly1305_decrypt(cli_r, r_nonce, r_body, r_aad))
+                        return head_lines[0], hdrs, bytes(r_buf[:cl])
+
+                    opt_line, _, _ = send_enc(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+                    self.assertIn("200 OK", opt_line)
+
+                    # AirPlay 2 SETUP #1 -> eventPort + encrypted EventChannel -> SETUP #2 (type 130) -> POST /command
+                    s1_pl = plistlib.dumps({"sessionUUID": "TEST-SID", "timingProtocol": "NTP"}, fmt=plistlib.FMT_BINARY)
+                    s1_line, _, s1_body = send_enc(
+                        f"SETUP rtsp://127.0.0.1/1 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {len(s1_pl)}\r\n\r\n".encode("ascii")
+                        + s1_pl
                     )
+                    self.assertIn("200 OK", s1_line)
+                    ev_port = plistlib.loads(s1_body)["eventPort"]
+                    with socket.create_connection(("127.0.0.1", ev_port), timeout=3) as evs:
+                        ev_w = mock_airplay.hkdf_sha512(b"Events-Salt", shared, b"Events-Read-Encryption-Key", 32)
+                        ev_r = mock_airplay.hkdf_sha512(b"Events-Salt", shared, b"Events-Write-Encryption-Key", 32)
+                        e_aad = mock_airplay._recv_exact(evs, 2)
+                        e_len = struct.unpack("<H", e_aad)[0]
+                        e_pt = mock_airplay.aead_chacha20_poly1305_decrypt(
+                            ev_r, b"\x00" * 12, mock_airplay._recv_exact(evs, e_len + 16), e_aad
+                        )
+                        self.assertIn(b"POST /command RTSP/1.0", e_pt)
+                        ok_ev = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"
+                        o_aad = struct.pack("<H", len(ok_ev))
+                        evs.sendall(o_aad + mock_airplay.aead_chacha20_poly1305_encrypt(ev_w, b"\x00" * 12, ok_ev, o_aad))
+
+                    s2_pl = plistlib.dumps({"streams": [{"type": 130, "controlType": 1}]}, fmt=plistlib.FMT_BINARY)
+                    s2_line, _, s2_body = send_enc(
+                        f"SETUP rtsp://127.0.0.1/1 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {len(s2_pl)}\r\n\r\n".encode("ascii")
+                        + s2_pl
+                    )
+                    self.assertIn("200 OK", s2_line)
+                    self.assertEqual(plistlib.loads(s2_body)["streams"][0]["streamID"], 1)
+
+                    cmd_pl = plistlib.dumps(
+                        {
+                            "params": {
+                                "data": plistlib.dumps(
+                                    {
+                                        "type": "insertPlayQueueItem",
+                                        "item": {
+                                            "uuid": "ITEM-1",
+                                            "mediaType": "file",
+                                            "Content-Location": "http://127.0.0.1:9999/tok/stream.m3u8",
+                                        },
+                                    },
+                                    fmt=plistlib.FMT_BINARY,
+                                )
+                            }
+                        },
+                        fmt=plistlib.FMT_BINARY,
+                    )
+                    cmd_line, _, _ = send_enc(
+                        f"POST /command HTTP/1.1\r\nContent-Type: application/x-apple-binary-plist\r\nX-Apple-StreamID: 1\r\nContent-Length: {len(cmd_pl)}\r\n\r\n".encode("ascii")
+                        + cmd_pl
+                    )
+                    self.assertIn("200 OK", cmd_line)
 
                 # 3. Backoff config returns HAP error [03] + retry delay
                 cfg_req = urllib.request.Request(
@@ -438,7 +523,11 @@ class MockServiceTests(unittest.TestCase):
                 self.assertIn("RenkuOS", rep["pair_client_names"])
                 self.assertEqual(rep["pair_setup_m5_successes"], 1)
                 self.assertEqual(rep["pair_verify_successes"], 1)
-                self.assertEqual(rep["encrypted_requests"], 1)
+                self.assertEqual(rep["airplay2_stream_setups"], 1)
+                self.assertEqual(rep["event_channel_connections"], 1)
+                self.assertIn("insertPlayQueueItem", rep["command_types"])
+                self.assertIn("http://127.0.0.1:9999/tok/stream.m3u8", rep["play_urls"])
+                self.assertEqual(rep["encrypted_requests"], 4)
             finally:
                 srv.shutdown()
                 srv.server_close()

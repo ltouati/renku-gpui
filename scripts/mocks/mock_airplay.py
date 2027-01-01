@@ -366,9 +366,15 @@ def aead_chacha20_poly1305_decrypt(key: bytes, nonce: bytes, ct_and_tag: bytes, 
 class HapServerCipher:
     """Server-side HAP Control-Channel ChaCha20-Poly1305 cipher (swapped keys)."""
 
-    def __init__(self, session_key: bytes):
-        self.write_key = hkdf_sha512(b"Control-Salt", session_key, b"Control-Read-Encryption-Key", 32)
-        self.read_key = hkdf_sha512(b"Control-Salt", session_key, b"Control-Write-Encryption-Key", 32)
+    def __init__(
+        self,
+        session_key: bytes,
+        salt: bytes = b"Control-Salt",
+        write_info: bytes = b"Control-Read-Encryption-Key",
+        read_info: bytes = b"Control-Write-Encryption-Key",
+    ):
+        self.write_key = hkdf_sha512(salt, session_key, write_info, 32)
+        self.read_key = hkdf_sha512(salt, session_key, read_info, 32)
         self.write_nonce = 0
         self.read_nonce = 0
 
@@ -450,6 +456,7 @@ class MockAirPlayState:
         self.require_pin = require_pin
         self.status_flags = 0x44
         self.backoff_secs = 0
+        self.photo_not_implemented = False
         self.requests: list[dict[str, Any]] = []
         self.pair_pin_starts: int = 0
         self.pair_client_names: list[str] = []
@@ -459,6 +466,10 @@ class MockAirPlayState:
         self.pair_setup_failures: int = 0
         self.pair_verify_successes: int = 0
         self.pair_verify_failures: int = 0
+        self.airplay2_stream_setups: int = 0
+        self.event_channel_connections: int = 0
+        self.command_types: list[str] = []
+        self.play_urls: list[str] = []
         self.encrypted_requests: int = 0
         self.photos_received: int = 0
         self.play_requests: int = 0
@@ -500,6 +511,11 @@ class MockAirPlayState:
                 "pair_verify_successes": self.pair_verify_successes,
                 "pair_verify_failures": self.pair_verify_failures,
                 "paired_client_count": len(self.paired_clients),
+                "photo_not_implemented": self.photo_not_implemented,
+                "airplay2_stream_setups": self.airplay2_stream_setups,
+                "event_channel_connections": self.event_channel_connections,
+                "command_types": list(self.command_types),
+                "play_urls": list(self.play_urls),
                 "encrypted_requests": self.encrypted_requests,
                 "photos_received": self.photos_received,
                 "play_requests": self.play_requests,
@@ -574,6 +590,8 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
             self.request.settimeout(10.0)
             buf = bytearray()
             cipher: HapServerCipher | None = None
+            shared_secret: bytes | None = None
+            event_listener: socket.socket | None = None
             srp_session: SrpServerSession | None = None
             srp_transient: bool = True
             pending_m5_key: bytes | None = None
@@ -631,6 +649,8 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                             state.status_flags = int(cfg["status_flags"])
                         if "backoff_secs" in cfg:
                             state.backoff_secs = max(0, int(cfg["backoff_secs"]))
+                        if "photo_not_implemented" in cfg:
+                            state.photo_not_implemented = bool(cfg["photo_not_implemented"])
                         if cfg.get("clear_pairings"):
                             state.paired_clients.clear()
                     state.write_report(report_path)
@@ -640,6 +660,7 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                             "pin": state.require_pin,
                             "status_flags": state.status_flags,
                             "backoff_secs": state.backoff_secs,
+                            "photo_not_implemented": state.photo_not_implemented,
                         }
                     ).encode("utf-8")
                     send_raw(
@@ -906,6 +927,7 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                             f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/octet-stream\r\n"
                             f"Content-Length: {len(m4)}\r\n\r\n".encode("ascii") + m4
                         )
+                        shared_secret = shared
                         cipher = HapServerCipher(shared)
                         continue
 
@@ -919,11 +941,129 @@ def make_handler(state: MockAirPlayState, report_path: pathlib.Path | None):
                     )
                     continue
 
-                if method == "PUT" and path == "/photo":
+                if method == "SETUP":
+                    parsed_setup: dict[str, Any] = {}
+                    if body:
+                        try:
+                            parsed_setup = plistlib.loads(body)
+                        except Exception:
+                            parsed_setup = {}
+                    if isinstance(parsed_setup.get("streams"), list):
+                        streams = parsed_setup["streams"]
+                        has_130 = any(isinstance(s, dict) and s.get("type") == 130 for s in streams)
+                        if has_130:
+                            with state.lock:
+                                state.airplay2_stream_setups += 1
+                            resp_pl = plistlib.dumps(
+                                {"streams": [{"type": 130, "streamID": 1}]},
+                                fmt=plistlib.FMT_BINARY,
+                            )
+                            state.write_report(report_path)
+                            send_raw(
+                                f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/x-apple-binary-plist\r\n"
+                                f"Content-Length: {len(resp_pl)}\r\n\r\n".encode("ascii") + resp_pl
+                            )
+                            continue
+                    # Base AirPlay 2 session SETUP: open ephemeral eventPort listener
+                    if event_listener is not None:
+                        try:
+                            event_listener.close()
+                        except OSError:
+                            pass
+                    ev_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    ev_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    ev_srv.bind((self.server.server_address[0], 0))
+                    ev_srv.listen(1)
+                    ev_port = ev_srv.getsockname()[1]
+                    event_listener = ev_srv
+                    ev_secret = shared_secret
+
+                    def _accept_event_channel(lsock: socket.socket, sec: bytes | None) -> None:
+                        try:
+                            lsock.settimeout(5.0)
+                            conn, _ = lsock.accept()
+                            with state.lock:
+                                state.event_channel_connections += 1
+                            state.write_report(report_path)
+                            conn.settimeout(5.0)
+                            if sec is not None:
+                                ev_cipher = HapServerCipher(
+                                    sec,
+                                    salt=b"Events-Salt",
+                                    write_info=b"Events-Write-Encryption-Key",
+                                    read_info=b"Events-Read-Encryption-Key",
+                                )
+                                ev_pl = plistlib.dumps(
+                                    {
+                                        "params": {
+                                            "data": plistlib.dumps(
+                                                {"type": "playbackState", "name": "playing"},
+                                                fmt=plistlib.FMT_BINARY,
+                                            )
+                                        }
+                                    },
+                                    fmt=plistlib.FMT_BINARY,
+                                )
+                                ev_req = (
+                                    f"POST /command RTSP/1.0\r\nCSeq: 1\r\n"
+                                    f"Content-Type: application/x-apple-binary-plist\r\n"
+                                    f"Content-Length: {len(ev_pl)}\r\n\r\n".encode("ascii")
+                                    + ev_pl
+                                )
+                                conn.sendall(ev_cipher.encrypt_blocks(ev_req))
+                                _read_message(conn, bytearray(), ev_cipher)
+                            conn.close()
+                        except Exception:
+                            pass
+                        finally:
+                            try:
+                                lsock.close()
+                            except OSError:
+                                pass
+
+                    threading.Thread(target=_accept_event_channel, args=(ev_srv, ev_secret), daemon=True).start()
+                    resp_pl = plistlib.dumps({"skipRecord": True, "eventPort": ev_port}, fmt=plistlib.FMT_BINARY)
+                    state.write_report(report_path)
+                    send_raw(
+                        f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Type: application/x-apple-binary-plist\r\n"
+                        f"Content-Length: {len(resp_pl)}\r\n\r\n".encode("ascii") + resp_pl
+                    )
+                    continue
+
+                if method == "POST" and path == "/command":
+                    try:
+                        outer = plistlib.loads(body) if body else {}
+                        inner_raw = outer.get("params", {}).get("data", b"")
+                        cmd = plistlib.loads(inner_raw) if isinstance(inner_raw, bytes) and inner_raw else {}
+                    except Exception:
+                        cmd = {}
+                    cmd_type = str(cmd.get("type", ""))
                     with state.lock:
-                        state.photos_received += 1
+                        if cmd_type:
+                            state.command_types.append(cmd_type)
+                        if cmd_type == "insertPlayQueueItem":
+                            state.play_requests += 1
+                            loc = cmd.get("item", {}).get("Content-Location")
+                            if isinstance(loc, str):
+                                state.play_urls.append(loc)
+                        elif cmd_type == "removePlayQueueItem":
+                            state.stop_requests += 1
                     state.write_report(report_path)
                     send_raw(f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Length: 0\r\n\r\n".encode("ascii"))
+                    continue
+
+                if method == "PUT" and path == "/photo":
+                    with state.lock:
+                        reject_photo = state.photo_not_implemented
+                        if not reject_photo:
+                            state.photos_received += 1
+                    state.write_report(report_path)
+                    if reject_photo:
+                        send_raw(
+                            f"{proto_out} 501 Not Implemented\r\n{cseq_hdr}Content-Length: 0\r\n\r\n".encode("ascii")
+                        )
+                    else:
+                        send_raw(f"{proto_out} 200 OK\r\n{cseq_hdr}Content-Length: 0\r\n\r\n".encode("ascii"))
                     continue
 
                 if method == "POST" and path == "/play":
