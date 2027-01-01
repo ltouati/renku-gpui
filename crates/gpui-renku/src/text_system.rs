@@ -77,14 +77,97 @@ fn user_font_dir() -> PathBuf {
     PathBuf::from("/boot/home/config/non-packaged/data/fonts")
 }
 
+/// Live RenkuOS Appearance -> Antialiasing configuration applied during glyph
+/// layout (hinting) and rasterization (LCD subpixel edge-filter weight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntialiasingConfig {
+    pub subpixel_antialiasing: bool,
+    pub hinting_mode: renku_window::HintingMode,
+    pub average_weight: u8,
+    pub subpixel_ordering_regular: bool,
+}
+
+impl Default for AntialiasingConfig {
+    fn default() -> Self {
+        Self {
+            subpixel_antialiasing: true,
+            hinting_mode: renku_window::HintingMode::On,
+            average_weight: 120,
+            subpixel_ordering_regular: true,
+        }
+    }
+}
+
+impl AntialiasingConfig {
+    pub fn from_system() -> Self {
+        if let Some(raw) = renku_window::query_system_theme() {
+            Self {
+                subpixel_antialiasing: raw.subpixel_antialiasing != 0,
+                hinting_mode: renku_window::HintingMode::from_raw(raw.hinting_mode),
+                average_weight: raw.average_weight.min(255) as u8,
+                subpixel_ordering_regular: raw.subpixel_ordering_regular != 0,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 struct LoadedFont {
     family: String,
     bold: bool,
+    is_monospaced: bool,
+    is_custom: bool,
     font: fontdue::Font,
 }
 
 pub struct RenkuTextSystem {
     fonts: RwLock<Vec<LoadedFont>>,
+    aa: RwLock<AntialiasingConfig>,
+    system_font_prefs: RwLock<[Option<(String, String)>; 4]>,
+}
+
+fn family_is_monospaced(family: &str) -> bool {
+    let low = family.to_ascii_lowercase();
+    low.contains("mono")
+        || low.contains("courier")
+        || low.contains("console")
+        || low.contains("fixed")
+        || low.contains("code")
+}
+
+/// Applies Haiku's horizontal 3-tap FIR low-pass filter controlled by
+/// `average_weight` (`0..=255`) in LCD subpixel mode to smooth horizontal
+/// glyph stem edges without blurring vertical metrics.
+pub(crate) fn apply_subpixel_average_filter(
+    bitmap: &mut [u8],
+    width: usize,
+    height: usize,
+    average_weight: u8,
+) {
+    if average_weight == 0 || width < 3 || height == 0 || bitmap.len() < width * height {
+        return;
+    }
+    // Side tap weight reaches 0.25 at average_weight = 255 (classic [0.25, 0.5, 0.25] FIR).
+    let side = (average_weight as f32 / 255.0) * 0.25;
+    let center = 1.0 - 2.0 * side;
+    let mut row_tmp = vec![0u8; width];
+    for y in 0..height {
+        let row_off = y * width;
+        let row = &bitmap[row_off..row_off + width];
+        row_tmp[0] = ((row[0] as f32) * (center + side) + (row[1] as f32) * side + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        for x in 1..width - 1 {
+            let v = (row[x - 1] as f32) * side
+                + (row[x] as f32) * center
+                + (row[x + 1] as f32) * side;
+            row_tmp[x] = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        row_tmp[width - 1] =
+            ((row[width - 2] as f32) * side + (row[width - 1] as f32) * (center + side) + 0.5)
+                .clamp(0.0, 255.0) as u8;
+        bitmap[row_off..row_off + width].copy_from_slice(&row_tmp);
+    }
 }
 
 fn font_stem_matches_family(stem: &str, family: &str) -> bool {
@@ -109,138 +192,166 @@ impl Default for RenkuTextSystem {
 }
 
 impl RenkuTextSystem {
-    pub fn new() -> Self {
+    fn query_all_system_font_prefs() -> [Option<(String, String)>; 4] {
+        [
+            renku_window::query_system_font(renku_window::SystemFontKind::Plain),
+            renku_window::query_system_font(renku_window::SystemFontKind::Bold),
+            renku_window::query_system_font(renku_window::SystemFontKind::Fixed),
+            renku_window::query_system_font(renku_window::SystemFontKind::Menu),
+        ]
+    }
+
+    fn load_system_fonts(prefs: &[Option<(String, String)>; 4]) -> Vec<LoadedFont> {
         let mut loaded = Vec::new();
-
-        // 1. Query live RenkuOS/Haiku configured system fonts (`be_plain_font`,
-        // `be_bold_font`, `be_fixed_font`) and match them against installed font files.
-        let plain_pref = renku_window::query_system_font(renku_window::SystemFontKind::Plain);
-        let bold_pref = renku_window::query_system_font(renku_window::SystemFontKind::Bold);
-        let fixed_pref = renku_window::query_system_font(renku_window::SystemFontKind::Fixed);
-
         let font_dirs = [
             user_font_dir(),
             PathBuf::from("/boot/system/data/fonts/ttfonts"),
             PathBuf::from("/boot/system/data/fonts/otfonts"),
         ];
 
-        let mut try_load_match = |target: &Option<(String, String)>, is_bold: bool| {
-            let Some((fam, sty)) = target else {
-                return;
-            };
-            let sty_lower = sty.to_ascii_lowercase();
-            let want_regular = !is_bold
-                && (sty_lower.contains("regular")
-                    || sty_lower.contains("book")
-                    || sty_lower.contains("roman")
-                    || sty_lower.is_empty());
-
-            for dir in &font_dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    continue;
+        let mut try_load_match =
+            |target: &Option<(String, String)>, is_bold: bool, force_mono: bool| {
+                let Some((fam, sty)) = target else {
+                    return;
                 };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                if loaded
+                    .iter()
+                    .any(|f: &LoadedFont| f.family.eq_ignore_ascii_case(fam) && f.bold == is_bold)
+                {
+                    return;
+                }
+                let sty_lower = sty.to_ascii_lowercase();
+                let want_regular = !is_bold
+                    && (sty_lower.contains("regular")
+                        || sty_lower.contains("book")
+                        || sty_lower.contains("roman")
+                        || sty_lower.is_empty());
+
+                for dir in &font_dirs {
+                    let Ok(entries) = std::fs::read_dir(dir) else {
                         continue;
                     };
-                    if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
-                        continue;
-                    }
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default();
-                    if !font_stem_matches_family(stem, fam) {
-                        continue;
-                    }
-                    let stem_low = stem.to_ascii_lowercase();
-                    let is_italic = stem_low.contains("italic") || stem_low.contains("oblique");
-                    if is_italic && !sty_lower.contains("italic") {
-                        continue;
-                    }
-                    let file_is_bold = stem_low.contains("bold") && !stem_low.contains("semibold");
-                    let matches_style = if is_bold {
-                        file_is_bold
-                    } else if want_regular {
-                        stem_low.contains("regular")
-                            || stem_low.contains("book")
-                            || (!stem_low.contains("bold")
-                                && !stem_low.contains("light")
-                                && !stem_low.contains("thin")
-                                && !stem_low.contains("medium")
-                                && !stem_low.contains("condensed"))
-                    } else {
-                        stem_low.contains(&sty_lower)
-                    };
-                    if !matches_style {
-                        continue;
-                    }
-                    if let Some(bytes) = read_bounded_font_file(&path)
-                        && let Ok(font) =
-                            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-                    {
-                        loaded.push(LoadedFont {
-                            family: fam.clone(),
-                            bold: is_bold,
-                            font,
-                        });
-                        return;
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                            continue;
+                        };
+                        if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
+                            continue;
+                        }
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        if !font_stem_matches_family(stem, fam) {
+                            continue;
+                        }
+                        let stem_low = stem.to_ascii_lowercase();
+                        let is_italic =
+                            stem_low.contains("italic") || stem_low.contains("oblique");
+                        if is_italic && !sty_lower.contains("italic") {
+                            continue;
+                        }
+                        let file_is_bold =
+                            stem_low.contains("bold") && !stem_low.contains("semibold");
+                        let matches_style = if is_bold {
+                            file_is_bold
+                        } else if want_regular {
+                            stem_low.contains("regular")
+                                || stem_low.contains("book")
+                                || (!stem_low.contains("bold")
+                                    && !stem_low.contains("light")
+                                    && !stem_low.contains("thin")
+                                    && !stem_low.contains("medium")
+                                    && !stem_low.contains("condensed"))
+                        } else {
+                            stem_low.contains(&sty_lower)
+                        };
+                        if !matches_style {
+                            continue;
+                        }
+                        if let Some(bytes) = read_bounded_font_file(&path)
+                            && let Ok(font) =
+                                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                        {
+                            loaded.push(LoadedFont {
+                                family: fam.clone(),
+                                bold: is_bold,
+                                is_monospaced: force_mono || family_is_monospaced(fam),
+                                is_custom: false,
+                                font,
+                            });
+                            return;
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        try_load_match(&plain_pref, false);
-        try_load_match(&bold_pref, true);
-        try_load_match(&fixed_pref, false);
+        try_load_match(&prefs[0], false, false);
+        try_load_match(&prefs[1], true, false);
+        try_load_match(&prefs[2], false, true);
+        try_load_match(&prefs[3], false, false);
 
         // 2. Standard RenkuOS / Haiku & Linux host fallbacks
-        let candidates: &[(&str, &str, bool)] = &[
+        let candidates: &[(&str, &str, bool, bool)] = &[
             (
                 "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf",
                 "Noto Sans",
+                false,
                 false,
             ),
             (
                 "/boot/system/data/fonts/ttfonts/NotoSans-Bold.ttf",
                 "Noto Sans",
                 true,
+                false,
             ),
             (
                 "/boot/system/data/fonts/ttfonts/NotoSans-SemiBold.ttf",
                 "Noto Sans",
                 true,
+                false,
             ),
             (
                 "/boot/system/data/fonts/ttfonts/NotoSansMono-Regular.ttf",
                 "Noto Sans Mono",
                 false,
+                true,
             ),
             // Linux host fallbacks for TDD unit tests
             (
                 "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
                 "Noto Sans",
                 false,
+                false,
             ),
             (
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "Noto Sans",
+                false,
                 false,
             ),
             (
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                 "Noto Sans",
                 true,
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "Noto Sans Mono",
+                false,
+                true,
             ),
             (
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                 "Noto Sans",
                 false,
+                false,
             ),
         ];
 
-        for &(path, family, bold) in candidates {
+        for &(path, family, bold, is_monospaced) in candidates {
             if loaded
                 .iter()
                 .any(|f| f.family.eq_ignore_ascii_case(family) && f.bold == bold)
@@ -253,14 +364,65 @@ impl RenkuTextSystem {
                 loaded.push(LoadedFont {
                     family: family.to_string(),
                     bold,
+                    is_monospaced,
+                    is_custom: false,
                     font,
                 });
             }
         }
+        loaded
+    }
 
+    pub fn new() -> Self {
+        let prefs = Self::query_all_system_font_prefs();
+        let loaded = Self::load_system_fonts(&prefs);
         Self {
             fonts: RwLock::new(loaded),
+            aa: RwLock::new(AntialiasingConfig::from_system()),
+            system_font_prefs: RwLock::new(prefs),
         }
+    }
+
+    /// Returns the active antialiasing & hinting configuration.
+    pub fn antialiasing(&self) -> AntialiasingConfig {
+        *self.aa.read()
+    }
+
+    /// Updates the antialiasing & hinting configuration; returns `true` if it changed.
+    pub fn set_antialiasing(&self, config: AntialiasingConfig) -> bool {
+        let mut guard = self.aa.write();
+        if *guard == config {
+            return false;
+        }
+        *guard = config;
+        true
+    }
+
+    /// Re-queries live system fonts (`be_plain_font`, `be_bold_font`, `be_fixed_font`,
+    /// `menu_info`) and Appearance antialiasing preferences. Returns `true` if either
+    /// system fonts or antialiasing configuration changed (caller should invalidate
+    /// cached glyph atlas tiles).
+    pub fn reload_system_preferences(&self) -> bool {
+        let mut changed = self.set_antialiasing(AntialiasingConfig::from_system());
+        let next_prefs = Self::query_all_system_font_prefs();
+        let fonts_changed = {
+            let mut prefs_guard = self.system_font_prefs.write();
+            if *prefs_guard != next_prefs {
+                *prefs_guard = next_prefs.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if fonts_changed {
+            let mut fresh = Self::load_system_fonts(&next_prefs);
+            let mut guard = self.fonts.write();
+            let custom: Vec<LoadedFont> = guard.drain(..).filter(|f| f.is_custom).collect();
+            fresh.extend(custom);
+            *guard = fresh;
+            changed = true;
+        }
+        changed
     }
 
     fn resolve_font_index(fonts: &[LoadedFont], font_id: FontId) -> usize {
@@ -284,7 +446,14 @@ impl PlatformTextSystem for RenkuTextSystem {
                 .unwrap_or_else(|| "Custom".to_string());
             let low = family.to_ascii_lowercase();
             let bold = low.contains("bold") || low.contains("heavy") || low.contains("black");
-            guard.push(LoadedFont { family, bold, font });
+            let is_monospaced = family_is_monospaced(&family);
+            guard.push(LoadedFont {
+                family,
+                bold,
+                is_monospaced,
+                is_custom: true,
+                font,
+            });
         }
         Ok(())
     }
@@ -440,7 +609,16 @@ impl PlatformTextSystem for RenkuTextSystem {
             .get(Self::resolve_font_index(&guard, params.font_id))
             .ok_or_else(|| anyhow!("invalid font_id"))?;
         let px_size = sanitize_px_size(params.font_size, params.scale_factor);
-        let (metrics, bitmap) = loaded.font.rasterize_indexed(glyph_idx, px_size);
+        let (metrics, mut bitmap) = loaded.font.rasterize_indexed(glyph_idx, px_size);
+        let aa = *self.aa.read();
+        if aa.subpixel_antialiasing && aa.average_weight > 0 {
+            apply_subpixel_average_filter(
+                &mut bitmap,
+                metrics.width,
+                metrics.height,
+                aa.average_weight,
+            );
+        }
         Ok((
             Size {
                 width: DevicePixels(metrics.width as i32),
@@ -452,6 +630,7 @@ impl PlatformTextSystem for RenkuTextSystem {
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
         let guard = self.fonts.read();
+        let hinting = self.aa.read().hinting_mode;
         let size_f = sanitize_px_size(font_size, 1.0);
         let mut shaped_runs = Vec::with_capacity(runs.len());
         let mut x = 0.0f32;
@@ -468,6 +647,11 @@ impl PlatformTextSystem for RenkuTextSystem {
             let mut glyphs = Vec::new();
 
             if let Some(loaded) = guard.get(font_idx) {
+                let snap_advance = match hinting {
+                    renku_window::HintingMode::Off => false,
+                    renku_window::HintingMode::On => true,
+                    renku_window::HintingMode::MonospacedOnly => loaded.is_monospaced,
+                };
                 if let Some(lm) = loaded.font.horizontal_line_metrics(size_f) {
                     max_ascent = max_ascent.max(lm.ascent);
                     min_descent = min_descent.min(lm.descent);
@@ -477,20 +661,25 @@ impl PlatformTextSystem for RenkuTextSystem {
                     if let Some(prev) = prev_char
                         && let Some(kern) = loaded.font.horizontal_kern(prev, ch, size_f)
                     {
-                        x += kern;
+                        x += if snap_advance { kern.round() } else { kern };
                     }
                     let gid = loaded.font.lookup_glyph_index(ch);
                     let m = loaded.font.metrics_indexed(gid, size_f);
+                    let pos_x = if snap_advance { x.round() } else { x };
                     glyphs.push(ShapedGlyph {
                         id: GlyphId(gid as u32),
                         position: Point {
-                            x: px(x),
+                            x: px(pos_x),
                             y: px(0.0),
                         },
                         index: start + rel_idx,
                         is_emoji: false,
                     });
-                    x += m.advance_width;
+                    x += if snap_advance {
+                        m.advance_width.round()
+                    } else {
+                        m.advance_width
+                    };
                     prev_char = Some(ch);
                 }
             }
@@ -668,5 +857,66 @@ mod tests {
         assert_eq!(read_bounded_font_file(&link), None);
         assert_eq!(read_bounded_font_file(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hinting_modes_and_subpixel_filter_modify_layout_and_rasterization() {
+        let ts = RenkuTextSystem::new();
+        let fid = ts.font_id(&gpui::font("Noto Sans")).unwrap();
+
+        // Hinting On snaps every glyph position to integer pixels
+        ts.set_antialiasing(AntialiasingConfig {
+            subpixel_antialiasing: true,
+            hinting_mode: renku_window::HintingMode::On,
+            average_weight: 0,
+            subpixel_ordering_regular: true,
+        });
+        let hinted = ts.layout_line(
+            "AVATAR Wa",
+            px(13.0),
+            &[FontRun {
+                len: "AVATAR Wa".len(),
+                font_id: fid,
+            }],
+        );
+        for g in &hinted.runs[0].glyphs {
+            let x = f32::from(g.position.x);
+            assert!(
+                (x - x.round()).abs() < 1e-4,
+                "HintingMode::On must snap glyph x to integers, got {x}"
+            );
+        }
+
+        // Hinting Off allows fractional glyph positions
+        ts.set_antialiasing(AntialiasingConfig {
+            subpixel_antialiasing: false,
+            hinting_mode: renku_window::HintingMode::Off,
+            average_weight: 0,
+            subpixel_ordering_regular: true,
+        });
+        let unhinted = ts.layout_line(
+            "AVATAR Wa",
+            px(13.0),
+            &[FontRun {
+                len: "AVATAR Wa".len(),
+                font_id: fid,
+            }],
+        );
+        assert!(unhinted.width > px(30.0));
+
+        // Subpixel 3-tap average filter smooths sharp edges proportionally to average_weight
+        let mut sharp = vec![0, 0, 255, 0, 0];
+        apply_subpixel_average_filter(&mut sharp, 5, 1, 0);
+        assert_eq!(sharp, vec![0, 0, 255, 0, 0]);
+
+        let mut filtered = vec![0, 0, 255, 0, 0];
+        apply_subpixel_average_filter(&mut filtered, 5, 1, 255);
+        assert!(filtered[1] > 50 && filtered[3] > 50);
+        assert!(filtered[2] < 200 && filtered[2] > 100);
+
+        // Flat constant row stays identical under filtering
+        let mut flat = vec![128; 12];
+        apply_subpixel_average_filter(&mut flat, 6, 2, 200);
+        assert!(flat.iter().all(|&b| b == 128));
     }
 }

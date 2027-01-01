@@ -918,6 +918,15 @@ fn main() -> std::process::ExitCode {
                 let view = cx.new(|cx| {
                     GalleryApp::new(initial_tab, show_alert, open_menu, no_text, cx)
                 });
+                let view_app = view.clone();
+                window
+                    .observe_window_appearance(move |_win, cx| {
+                        view_app.update(cx, |this, cx| {
+                            this.theme = HaikuTheme::from_system();
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 let focus = view.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
                 view

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::simd::prelude::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub use renku_window::{MAX_ICON_SIZE, validated_icon_buf_len};
+pub use renku_window::{
+    ControlLookStyle, HintingMode, MAX_ICON_SIZE, validated_icon_buf_len,
+};
 
 // Exact tint constants from headers/os/interface/InterfaceDefs.h
 pub const B_LIGHTEN_MAX_TINT: f32 = 0.0;
@@ -151,17 +153,50 @@ pub struct HaikuTheme {
     pub control_highlight: u32,
     pub control_mark: u32,
     pub navigation_base: u32,
+    pub navigation_pulse: u32,
+    pub shine: u32,
+    pub shadow: u32,
+    pub link_text: u32,
+    pub link_hover: u32,
+    pub link_visited: u32,
+    pub link_active: u32,
+    pub menu_bg: u32,
+    pub menu_selected_bg: u32,
+    pub menu_item_text: u32,
+    pub menu_selected_item_text: u32,
+    pub menu_selected_border: u32,
     pub list_bg: u32,
     pub list_selected_bg: u32,
     pub list_text: u32,
     pub list_selected_text: u32,
     pub scrollbar_thumb: u32,
+    pub tooltip_bg: u32,
+    pub tooltip_text: u32,
+    pub status_bar: u32,
+    pub success: u32,
+    pub failure: u32,
+    pub window_tab: u32,
+    pub window_text: u32,
+    pub window_inactive_tab: u32,
+    pub window_inactive_text: u32,
+    pub window_border: u32,
+    pub window_inactive_border: u32,
     pub plain_font_size: f32,
     pub bold_font_size: f32,
+    /// `0.0` inherits `plain_font_size`; populated from `be_fixed_font->Size()` by `from_system()`.
+    pub fixed_font_size: f32,
+    /// `0.0` inherits `plain_font_size`; populated from `menu_info.font_size` by `from_system()`.
+    pub menu_font_size: f32,
     pub double_arrows: bool,
     pub proportional_scrollbar: bool,
     pub knob_style: u32,
     pub min_knob_size: u32,
+    pub zsnake_menus: bool,
+    pub control_look: ControlLookStyle,
+    pub subpixel_antialiasing: bool,
+    pub hinting_mode: HintingMode,
+    pub average_weight: u8,
+    pub subpixel_ordering_regular: bool,
 }
 
 impl Default for HaikuTheme {
@@ -177,17 +212,48 @@ impl Default for HaikuTheme {
             control_highlight: 0x336698,
             control_mark: 0x1b528c,
             navigation_base: 0x336698,
+            navigation_pulse: 0x000000,
+            shine: 0xffffff,
+            shadow: 0x000000,
+            link_text: 0x3366bb,
+            link_hover: 0x6698cb,
+            link_visited: 0x91709b,
+            link_active: 0x798ecb,
+            menu_bg: 0xd8d8d8,
+            menu_selected_bg: 0xd4d4d4,
+            menu_item_text: 0x000000,
+            menu_selected_item_text: 0x000000,
+            menu_selected_border: 0x000000,
             list_bg: 0xffffff,
             list_selected_bg: 0xd4d4d4,
             list_text: 0x000000,
             list_selected_text: 0x000000,
             scrollbar_thumb: 0xd8d8d8,
+            tooltip_bg: 0xffffd8,
+            tooltip_text: 0x000000,
+            status_bar: 0x3296ff,
+            success: 0x2ecc40,
+            failure: 0xff2836,
+            window_tab: 0xffcb00,
+            window_text: 0x000000,
+            window_inactive_tab: 0xe8e8e8,
+            window_inactive_text: 0x505050,
+            window_border: 0xe0e0e0,
+            window_inactive_border: 0xe8e8e8,
             plain_font_size: 12.0,
             bold_font_size: 12.0,
+            fixed_font_size: 0.0,
+            menu_font_size: 0.0,
             double_arrows: false,
             proportional_scrollbar: true,
             knob_style: 1,
             min_knob_size: 15,
+            zsnake_menus: false,
+            control_look: ControlLookStyle::Haiku,
+            subpixel_antialiasing: true,
+            hinting_mode: HintingMode::On,
+            average_weight: 120,
+            subpixel_ordering_regular: true,
         }
     }
 }
@@ -195,6 +261,9 @@ impl Default for HaikuTheme {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ControlLookMetrics {
     pub plain_font: f32,
+    pub bold_font: f32,
+    pub fixed_font: f32,
+    pub menu_font: f32,
     pub sub_font: f32,
     pub heading_font: f32,
     pub label_spacing: f32,
@@ -425,11 +494,34 @@ impl HaikuTheme {
             control_highlight: 0x336698,
             control_mark: 0x336698,
             navigation_base: 0x336698,
+            navigation_pulse: 0x5588bb,
+            shine: 0xffffff,
+            shadow: 0x000000,
+            link_text: 0x6a9ff5,
+            link_hover: 0x8cb8ff,
+            link_visited: 0xb191d1,
+            link_active: 0x99c2ff,
+            menu_bg: 0x2b2b2b,
+            menu_selected_bg: 0x336698,
+            menu_item_text: 0xececec,
+            menu_selected_item_text: 0xffffff,
+            menu_selected_border: 0x5a5a5a,
             list_bg: 0x1e1e1e,
             list_selected_bg: 0x336698,
             list_text: 0xececec,
             list_selected_text: 0xffffff,
             scrollbar_thumb: 0x4e4e4e,
+            tooltip_bg: 0x3a3a3c,
+            tooltip_text: 0xf0f0f0,
+            status_bar: 0x3296ff,
+            success: 0x2ecc40,
+            failure: 0xff453a,
+            window_tab: 0x336698,
+            window_text: 0xffffff,
+            window_inactive_tab: 0x3a3a3c,
+            window_inactive_text: 0xd0d0d0,
+            window_border: 0x3a3a3c,
+            window_inactive_border: 0x3a3a3c,
             ..Self::default()
         }
     }
@@ -464,6 +556,9 @@ impl HaikuTheme {
         if self.is_dark() {
             self.list_selected_bg = accent_rgb;
             self.list_selected_text = 0xffffff;
+            self.menu_selected_bg = accent_rgb;
+            self.menu_selected_item_text = 0xffffff;
+            self.window_tab = accent_rgb;
             self.control_mark = tint_color(accent_rgb, 0.65);
         } else {
             self.control_mark = tint_color(accent_rgb, B_DARKEN_2_TINT);
@@ -474,6 +569,28 @@ impl HaikuTheme {
     /// Returns `true` when panel text is brighter than panel background (mirrors `ui_is_dark()`).
     pub fn is_dark(&self) -> bool {
         relative_luminance(self.panel_text) > relative_luminance(self.panel_bg)
+    }
+
+    /// Effective `be_fixed_font` size (falls back to `plain_font_size` when unset/0).
+    pub fn effective_fixed_font_size(&self) -> f32 {
+        if self.fixed_font_size.is_finite() && self.fixed_font_size > 0.0 {
+            self.fixed_font_size.clamp(8.0, 72.0)
+        } else if self.plain_font_size.is_finite() {
+            self.plain_font_size.clamp(8.0, 72.0)
+        } else {
+            12.0
+        }
+    }
+
+    /// Effective `menu_info` font size (falls back to `plain_font_size` when unset/0).
+    pub fn effective_menu_font_size(&self) -> f32 {
+        if self.menu_font_size.is_finite() && self.menu_font_size > 0.0 {
+            self.menu_font_size.clamp(8.0, 72.0)
+        } else if self.plain_font_size.is_finite() {
+            self.plain_font_size.clamp(8.0, 72.0)
+        } else {
+            12.0
+        }
     }
 
     /// Converts this theme into the FFI-safe `SystemThemeRaw` layout.
@@ -489,17 +606,48 @@ impl HaikuTheme {
             control_highlight: self.control_highlight,
             control_mark: self.control_mark,
             navigation_base: self.navigation_base,
+            navigation_pulse: self.navigation_pulse,
+            shine: self.shine,
+            shadow: self.shadow,
+            link_text: self.link_text,
+            link_hover: self.link_hover,
+            link_visited: self.link_visited,
+            link_active: self.link_active,
+            menu_bg: self.menu_bg,
+            menu_selected_bg: self.menu_selected_bg,
+            menu_item_text: self.menu_item_text,
+            menu_selected_item_text: self.menu_selected_item_text,
+            menu_selected_border: self.menu_selected_border,
             list_bg: self.list_bg,
             list_selected_bg: self.list_selected_bg,
             list_text: self.list_text,
             list_selected_text: self.list_selected_text,
             scrollbar_thumb: self.scrollbar_thumb,
+            tooltip_bg: self.tooltip_bg,
+            tooltip_text: self.tooltip_text,
+            status_bar: self.status_bar,
+            success: self.success,
+            failure: self.failure,
+            window_tab: self.window_tab,
+            window_text: self.window_text,
+            window_inactive_tab: self.window_inactive_tab,
+            window_inactive_text: self.window_inactive_text,
+            window_border: self.window_border,
+            window_inactive_border: self.window_inactive_border,
             plain_font_size: self.plain_font_size,
             bold_font_size: self.bold_font_size,
+            fixed_font_size: self.effective_fixed_font_size(),
+            menu_font_size: self.effective_menu_font_size(),
             double_arrows: u32::from(self.double_arrows),
             proportional: u32::from(self.proportional_scrollbar),
             knob_style: self.knob_style,
             min_knob_size: self.min_knob_size,
+            zsnake: u32::from(self.zsnake_menus),
+            control_look: self.control_look as u32,
+            subpixel_antialiasing: u32::from(self.subpixel_antialiasing),
+            hinting_mode: self.hinting_mode as u32,
+            average_weight: u32::from(self.average_weight),
+            subpixel_ordering_regular: u32::from(self.subpixel_ordering_regular),
         }
     }
 
@@ -508,40 +656,77 @@ impl HaikuTheme {
         renku_window::apply_system_theme(&self.to_system_raw(), self.is_dark())
     }
 
-    /// Query live configured Haiku/RenkuOS colors, font sizes, and scrollbar preferences.
+    /// Constructs a `HaikuTheme` from a raw FFI `SystemThemeRaw` snapshot.
+    pub fn from_system_raw(raw: renku_window::SystemThemeRaw) -> Self {
+        let clamp_font = |v: f32, fallback: f32| -> f32 {
+            if v.is_finite() && v > 0.0 {
+                v.clamp(9.0, 36.0)
+            } else {
+                fallback
+            }
+        };
+        let plain = clamp_font(raw.plain_font_size, 12.0);
+        Self {
+            panel_bg: raw.panel_bg,
+            panel_text: raw.panel_text,
+            doc_bg: raw.doc_bg,
+            doc_text: raw.doc_text,
+            control_bg: raw.control_bg,
+            control_text: raw.control_text,
+            control_border: raw.control_border,
+            control_highlight: raw.control_highlight,
+            control_mark: raw.control_mark,
+            navigation_base: raw.navigation_base,
+            navigation_pulse: raw.navigation_pulse,
+            shine: raw.shine,
+            shadow: raw.shadow,
+            link_text: raw.link_text,
+            link_hover: raw.link_hover,
+            link_visited: raw.link_visited,
+            link_active: raw.link_active,
+            menu_bg: raw.menu_bg,
+            menu_selected_bg: raw.menu_selected_bg,
+            menu_item_text: raw.menu_item_text,
+            menu_selected_item_text: raw.menu_selected_item_text,
+            menu_selected_border: raw.menu_selected_border,
+            list_bg: raw.list_bg,
+            list_selected_bg: raw.list_selected_bg,
+            list_text: raw.list_text,
+            list_selected_text: raw.list_selected_text,
+            scrollbar_thumb: raw.scrollbar_thumb,
+            tooltip_bg: raw.tooltip_bg,
+            tooltip_text: raw.tooltip_text,
+            status_bar: raw.status_bar,
+            success: raw.success,
+            failure: raw.failure,
+            window_tab: raw.window_tab,
+            window_text: raw.window_text,
+            window_inactive_tab: raw.window_inactive_tab,
+            window_inactive_text: raw.window_inactive_text,
+            window_border: raw.window_border,
+            window_inactive_border: raw.window_inactive_border,
+            plain_font_size: plain,
+            bold_font_size: clamp_font(raw.bold_font_size, plain),
+            fixed_font_size: clamp_font(raw.fixed_font_size, plain),
+            menu_font_size: clamp_font(raw.menu_font_size, plain),
+            double_arrows: raw.double_arrows != 0,
+            proportional_scrollbar: raw.proportional != 0,
+            knob_style: raw.knob_style,
+            min_knob_size: raw.min_knob_size.max(9),
+            zsnake_menus: raw.zsnake != 0,
+            control_look: ControlLookStyle::from_raw(raw.control_look),
+            subpixel_antialiasing: raw.subpixel_antialiasing != 0,
+            hinting_mode: HintingMode::from_raw(raw.hinting_mode),
+            average_weight: raw.average_weight.min(255) as u8,
+            subpixel_ordering_regular: raw.subpixel_ordering_regular != 0,
+        }
+    }
+
+    /// Query live configured Haiku/RenkuOS colors, font sizes, Look & Feel,
+    /// scrollbar preferences, and antialiasing settings.
     pub fn from_system() -> Self {
         if let Some(raw) = renku_window::query_system_theme() {
-            return Self {
-                panel_bg: raw.panel_bg,
-                panel_text: raw.panel_text,
-                doc_bg: raw.doc_bg,
-                doc_text: raw.doc_text,
-                control_bg: raw.control_bg,
-                control_text: raw.control_text,
-                control_border: raw.control_border,
-                control_highlight: raw.control_highlight,
-                control_mark: raw.control_mark,
-                navigation_base: raw.navigation_base,
-                list_bg: raw.list_bg,
-                list_selected_bg: raw.list_selected_bg,
-                list_text: raw.list_text,
-                list_selected_text: raw.list_selected_text,
-                scrollbar_thumb: raw.scrollbar_thumb,
-                plain_font_size: if raw.plain_font_size.is_finite() {
-                    raw.plain_font_size.clamp(9.0, 24.0)
-                } else {
-                    12.0
-                },
-                bold_font_size: if raw.bold_font_size.is_finite() {
-                    raw.bold_font_size.clamp(9.0, 24.0)
-                } else {
-                    12.0
-                },
-                double_arrows: raw.double_arrows != 0,
-                proportional_scrollbar: raw.proportional != 0,
-                knob_style: raw.knob_style,
-                min_knob_size: raw.min_knob_size.max(9),
-            };
+            return Self::from_system_raw(raw);
         }
         Self::default()
     }
@@ -553,11 +738,21 @@ impl HaikuTheme {
         } else {
             12.0
         };
+        let bold_fs = if self.bold_font_size.is_finite() && self.bold_font_size > 0.0 {
+            self.bold_font_size.clamp(8.0, 72.0)
+        } else {
+            fs
+        };
+        let fixed_fs = self.effective_fixed_font_size();
+        let menu_fs = self.effective_menu_font_size();
         let scale = (fs / 12.0).max(1.0);
         let label_spacing = (fs / 2.0).ceil();
         let item_spacing = (fs * 0.92).round().max(11.0);
         ControlLookMetrics {
             plain_font: fs,
+            bold_font: bold_fs,
+            fixed_font: fixed_fs,
+            menu_font: menu_fs,
             sub_font: (fs - 2.0).max(10.0),
             heading_font: fs + 4.0,
             label_spacing,
@@ -981,5 +1176,80 @@ mod tests {
         assert_eq!(dark.panel_text, 0xececec);
         let light = HaikuTheme::toggle_system_light_dark(true);
         assert!(!light.is_dark());
+    }
+
+    #[test]
+    fn full_appearance_theme_roundtrips_all_colors_fonts_look_and_antialiasing() {
+        let custom = HaikuTheme {
+            panel_bg: 0x24262b,
+            panel_text: 0xf1f3f5,
+            doc_bg: 0x181a1f,
+            doc_text: 0xe8eaed,
+            control_bg: 0x32353d,
+            control_text: 0xf8f9fa,
+            control_border: 0x5c606a,
+            control_highlight: 0x2d6e42,
+            control_mark: 0x45a066,
+            navigation_base: 0x2d6e42,
+            navigation_pulse: 0x66cc88,
+            shine: 0xfafafa,
+            shadow: 0x050505,
+            link_text: 0x66aaff,
+            link_hover: 0x88ccff,
+            link_visited: 0xbb88dd,
+            link_active: 0xaaddff,
+            menu_bg: 0x202227,
+            menu_selected_bg: 0x2d6e42,
+            menu_item_text: 0xf0f0f0,
+            menu_selected_item_text: 0xffffff,
+            menu_selected_border: 0x88ddaa,
+            list_bg: 0x181a1f,
+            list_selected_bg: 0x2d6e42,
+            list_text: 0xe8eaed,
+            list_selected_text: 0xffffff,
+            scrollbar_thumb: 0x52565e,
+            tooltip_bg: 0x33363c,
+            tooltip_text: 0xf5f5f5,
+            status_bar: 0x22cc55,
+            success: 0x34c759,
+            failure: 0xff3b30,
+            window_tab: 0x2d6e42,
+            window_text: 0xffffff,
+            window_inactive_tab: 0x34373d,
+            window_inactive_text: 0xc0c4cc,
+            window_border: 0x444850,
+            window_inactive_border: 0x34373d,
+            plain_font_size: 16.0,
+            bold_font_size: 17.0,
+            fixed_font_size: 14.0,
+            menu_font_size: 18.0,
+            double_arrows: true,
+            proportional_scrollbar: false,
+            knob_style: 2,
+            min_knob_size: 19,
+            zsnake_menus: true,
+            control_look: ControlLookStyle::Flat,
+            subpixel_antialiasing: false,
+            hinting_mode: HintingMode::MonospacedOnly,
+            average_weight: 185,
+            subpixel_ordering_regular: false,
+        };
+        let raw = custom.to_system_raw();
+        let restored = HaikuTheme::from_system_raw(raw);
+        assert_eq!(restored, custom);
+
+        let m = restored.metrics();
+        assert_eq!(m.plain_font, 16.0);
+        assert_eq!(m.bold_font, 17.0);
+        assert_eq!(m.fixed_font, 14.0);
+        assert_eq!(m.menu_font, 18.0);
+
+        // Unset (0.0) fixed/menu font sizes inherit plain_font_size cleanly
+        let inherit = HaikuTheme {
+            plain_font_size: 18.0,
+            ..Default::default()
+        };
+        assert_eq!(inherit.metrics().fixed_font, 18.0);
+        assert_eq!(inherit.metrics().menu_font, 18.0);
     }
 }

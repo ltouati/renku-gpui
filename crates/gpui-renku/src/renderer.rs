@@ -326,6 +326,51 @@ impl Default for TextRenderConfig {
     }
 }
 
+impl TextRenderConfig {
+    /// Maps Haiku/RenkuOS Appearance -> Antialiasing settings (`subpixel_antialiasing`,
+    /// `hinting_mode`, and `average_weight` 0..=255) to GPU/software glyph rendering
+    /// parameters.
+    pub fn from_antialiasing(
+        subpixel_antialiasing: bool,
+        hinting_mode: renku_window::HintingMode,
+        average_weight: u8,
+    ) -> Self {
+        let snap_to_pixels = hinting_mode != renku_window::HintingMode::Off;
+        if !subpixel_antialiasing {
+            // Grayscale antialiasing ignores average_weight (slider disabled in Appearance).
+            return Self {
+                gamma_dark: 0.86,
+                gamma_light: 1.00,
+                snap_to_pixels,
+            };
+        }
+        // LCD subpixel mode: average_weight 0 (sharpest stems) .. 255 (softest filter).
+        // At Haiku's default average_weight = 120, gamma_dark ≈ 0.77, gamma_light ≈ 1.04.
+        let t = (average_weight as f32) / 255.0;
+        let gamma_dark = 0.66 + 0.24 * t;
+        let gamma_light = 0.96 + 0.16 * t;
+        Self {
+            gamma_dark,
+            gamma_light,
+            snap_to_pixels,
+        }
+    }
+
+    /// Queries the active RenkuOS system antialiasing preferences via `renku_window`,
+    /// falling back to `Self::default()` on non-Haiku hosts.
+    pub fn from_system() -> Self {
+        if let Some(raw) = renku_window::query_system_theme() {
+            Self::from_antialiasing(
+                raw.subpixel_antialiasing != 0,
+                renku_window::HintingMode::from_raw(raw.hinting_mode),
+                raw.average_weight.min(255) as u8,
+            )
+        } else {
+            Self::default()
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Viewport {
@@ -2751,5 +2796,33 @@ mod tests {
         assert_eq!(out[20], 255);
         assert_eq!(out[21], 255);
         assert_eq!(out[23], 100);
+    }
+
+    #[test]
+    fn text_render_config_maps_antialiasing_hinting_and_filter_weight() {
+        let off = TextRenderConfig::from_antialiasing(true, renku_window::HintingMode::Off, 120);
+        assert!(!off.snap_to_pixels);
+
+        let on = TextRenderConfig::from_antialiasing(true, renku_window::HintingMode::On, 120);
+        assert!(on.snap_to_pixels);
+
+        let mono = TextRenderConfig::from_antialiasing(
+            false,
+            renku_window::HintingMode::MonospacedOnly,
+            255,
+        );
+        assert!(mono.snap_to_pixels);
+
+        // Grayscale ignores average_weight (matches disabled Appearance slider)
+        let gray0 = TextRenderConfig::from_antialiasing(false, renku_window::HintingMode::On, 0);
+        let gray255 =
+            TextRenderConfig::from_antialiasing(false, renku_window::HintingMode::On, 255);
+        assert_eq!(gray0, gray255);
+
+        // LCD subpixel monotonically softens gamma from weight 0 -> 255
+        let sub0 = TextRenderConfig::from_antialiasing(true, renku_window::HintingMode::On, 0);
+        let sub255 = TextRenderConfig::from_antialiasing(true, renku_window::HintingMode::On, 255);
+        assert!(sub0.gamma_dark < on.gamma_dark && on.gamma_dark < sub255.gamma_dark);
+        assert!(sub0.gamma_light < on.gamma_light && on.gamma_light < sub255.gamma_light);
     }
 }

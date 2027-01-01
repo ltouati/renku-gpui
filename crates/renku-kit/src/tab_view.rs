@@ -7,7 +7,7 @@
 
 use crate::animation::{Curve, KeyframeTimeline, RenkuAnimateExt, ms};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
-use crate::theme::{HaikuTheme, tint_color};
+use crate::theme::{ControlLookStyle, HaikuTheme, tint_color};
 use gpui::{
     Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, div, px, rgb,
@@ -66,9 +66,21 @@ where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     let m = theme.metrics();
-    let recess_tl = 0xd1d1d1;
-    let recess_br = 0xdfdfdf;
-    let frame_border = 0x979797;
+    let recess_tl = if theme.is_dark() {
+        tint_color(theme.panel_bg, 1.15)
+    } else {
+        0xd1d1d1
+    };
+    let recess_br = if theme.is_dark() {
+        tint_color(theme.panel_bg, 0.85)
+    } else {
+        0xdfdfdf
+    };
+    let frame_border = if theme.is_dark() {
+        theme.control_border
+    } else {
+        0x979797
+    };
     let active_top = tint_color(theme.panel_bg, 0.75);
     let active_bot = tint_color(theme.panel_bg, 1.03);
     let active_bevel_tl = tint_color(theme.panel_bg, 0.60);
@@ -81,6 +93,115 @@ where
     // HaikuControlLook::DrawActiveTab & DrawInactiveTab both evaluate fillGradient
     // from rect.top+3 to rect.bottom-3 (tab_h - 6 rows).
     let grad_span = (tab_h as usize).saturating_sub(6).max(8);
+
+    if theme.control_look == ControlLookStyle::Flat {
+        let label_el = div()
+            .size_full()
+            .px(px(tab_pad_x))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(m.plain_font))
+            .text_color(rgb(theme.panel_text))
+            .child(label.into());
+        return if active {
+            div()
+                .h(px(tab_h))
+                .w_full()
+                .bg(rgb(theme.panel_bg))
+                .border_t_2()
+                .border_color(rgb(theme.control_highlight))
+                .on_mouse_down(MouseButton::Left, on_click)
+                .child(
+                    div()
+                        .size_full()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(rgb(theme.control_border))
+                        .child(label_el),
+                )
+        } else {
+            div()
+                .h(px(tab_h))
+                .w_full()
+                .pt(px(4.0))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(
+                    div()
+                        .h(px(inactive_h))
+                        .w_full()
+                        .bg(rgb(tint_color(theme.panel_bg, 1.08)))
+                        .border_1()
+                        .border_color(rgb(theme.control_border))
+                        .on_mouse_down(MouseButton::Left, on_click)
+                        .child(label_el),
+                )
+        };
+    }
+
+    if theme.control_look == ControlLookStyle::Be {
+        let label_el = div()
+            .size_full()
+            .px(px(tab_pad_x))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(m.plain_font))
+            .text_color(rgb(theme.panel_text))
+            .child(label.into());
+        let bg = if active {
+            theme.panel_bg
+        } else {
+            tint_color(theme.panel_bg, 1.12)
+        };
+        let hi = tint_color(theme.panel_bg, 0.45);
+        let lo = tint_color(theme.panel_bg, 1.38);
+        return if active {
+            div()
+                .h(px(tab_h))
+                .w_full()
+                .bg(rgb(bg))
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(hi))
+                .on_mouse_down(MouseButton::Left, on_click)
+                .child(
+                    div()
+                        .size_full()
+                        .border_r_1()
+                        .border_color(rgb(lo))
+                        .child(label_el),
+                )
+        } else {
+            div()
+                .h(px(tab_h))
+                .w_full()
+                .pt(px(4.0))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(
+                    div()
+                        .h(px(inactive_h))
+                        .w_full()
+                        .bg(rgb(bg))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(hi))
+                        .on_mouse_down(MouseButton::Left, on_click)
+                        .child(
+                            div()
+                                .size_full()
+                                .border_r_1()
+                                .border_b_1()
+                                .border_color(rgb(lo))
+                                .child(label_el),
+                        ),
+                )
+        };
+    }
 
     if active {
         let mut active_rows =

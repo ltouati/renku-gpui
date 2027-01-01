@@ -7,7 +7,7 @@
 
 use crate::animation::{Motion, RenkuAnimateExt};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
-use crate::theme::{HaikuTheme, tint_color};
+use crate::theme::{ControlLookStyle, HaikuTheme, tint_color};
 use gpui::{Div, ElementId, ParentElement, Styled, div, px, rgb};
 
 /// Default Haiku `B_STATUS_BAR_COLOR` (`rgb(50, 150, 255)`).
@@ -108,7 +108,7 @@ pub fn renku_status_bar(
 ) -> Div {
     let width_px = sanitize_width_px(width_px);
     let m = theme.metrics();
-    let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
+    let fill_col = bar_color.unwrap_or(theme.status_bar);
     let frac = state.fraction();
     let filled_w = compute_filled_width(frac, width_px);
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
@@ -139,7 +139,7 @@ pub fn renku_status_bar_animated(
 ) -> Div {
     let width_px = sanitize_width_px(width_px);
     let m = theme.metrics();
-    let fill_col = bar_color.unwrap_or(B_STATUS_BAR_COLOR);
+    let fill_col = bar_color.unwrap_or(theme.status_bar);
     let frac = state.fraction();
     let filled_w = compute_filled_width(frac, width_px);
     let bar_h = (m.plain_font + 11.0).clamp(18.0, 29.0);
@@ -210,6 +210,80 @@ fn build_status_bar_box(
     flex_shrink_zero_fill: bool,
 ) -> Div {
     let (has_fill, has_unfilled) = status_bar_fill_flags(filled_w, width_px);
+
+    if theme.control_look == ControlLookStyle::Flat {
+        let track_bg = if theme.is_dark() {
+            tint_color(theme.panel_bg, 0.85)
+        } else {
+            theme.doc_bg
+        };
+        let mut bar_row = div().size_full().overflow_hidden().flex().flex_row();
+        if has_fill {
+            let mut fill = div().w(px(filled_w)).h_full().bg(rgb(fill_col));
+            if flex_shrink_zero_fill {
+                fill = fill.flex_shrink_0();
+            }
+            bar_row = bar_row.child(fill);
+        }
+        if has_unfilled {
+            bar_row = bar_row.child(div().flex_1().h_full().bg(rgb(track_bg)));
+        }
+        return div()
+            .w(px(width_px))
+            .h(px(bar_h))
+            .rounded(px(2.0))
+            .border_1()
+            .border_color(rgb(theme.control_border))
+            .overflow_hidden()
+            .child(bar_row);
+    }
+
+    if theme.control_look == ControlLookStyle::Be {
+        let outer_tl = tint_color(theme.panel_bg, 1.35);
+        let outer_br = tint_color(theme.panel_bg, 0.45);
+        let fill_hi = tint_color(fill_col, 0.65);
+        let fill_lo = tint_color(fill_col, 1.35);
+        let mut bar_row = div()
+            .size_full()
+            .bg(rgb(theme.doc_bg))
+            .overflow_hidden()
+            .flex()
+            .flex_row();
+        if has_fill {
+            let mut fill = div()
+                .w(px(filled_w))
+                .h_full()
+                .bg(rgb(fill_col))
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(fill_hi))
+                .child(
+                    div()
+                        .size_full()
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(rgb(fill_lo)),
+                );
+            if flex_shrink_zero_fill {
+                fill = fill.flex_shrink_0();
+            }
+            bar_row = bar_row.child(fill);
+        }
+        return div()
+            .w(px(width_px))
+            .h(px(bar_h))
+            .border_t_1()
+            .border_l_1()
+            .border_color(rgb(outer_tl))
+            .child(
+                div()
+                    .size_full()
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(rgb(outer_br))
+                    .child(bar_row),
+            );
+    }
 
     // Exact HaikuControlLook::DrawStatusBar border colors:
     let outer_tl = tint_color(theme.panel_bg, 1.005);

@@ -44,6 +44,7 @@ enum RenkuEventKind {
 	RENKU_EVENT_DISPLAY_BOUNDARY = 10,
 	RENKU_EVENT_ACTIVATED        = 11,
 	RENKU_EVENT_MOUSE_EXITED     = 12,
+	RENKU_EVENT_FONTS_UPDATED    = 13,
 };
 
 typedef struct RenkuEvent {
@@ -69,17 +70,48 @@ typedef struct RenkuKitThemeRaw {
 	uint32_t control_highlight;
 	uint32_t control_mark;
 	uint32_t navigation_base;
+	uint32_t navigation_pulse;
+	uint32_t shine;
+	uint32_t shadow;
+	uint32_t link_text;
+	uint32_t link_hover;
+	uint32_t link_visited;
+	uint32_t link_active;
+	uint32_t menu_bg;
+	uint32_t menu_selected_bg;
+	uint32_t menu_item_text;
+	uint32_t menu_selected_item_text;
+	uint32_t menu_selected_border;
 	uint32_t list_bg;
 	uint32_t list_selected_bg;
 	uint32_t list_text;
 	uint32_t list_selected_text;
 	uint32_t scrollbar_thumb;
+	uint32_t tooltip_bg;
+	uint32_t tooltip_text;
+	uint32_t status_bar;
+	uint32_t success;
+	uint32_t failure;
+	uint32_t window_tab;
+	uint32_t window_text;
+	uint32_t window_inactive_tab;
+	uint32_t window_inactive_text;
+	uint32_t window_border;
+	uint32_t window_inactive_border;
 	float    plain_font_size;
 	float    bold_font_size;
+	float    fixed_font_size;
+	float    menu_font_size;
 	uint32_t double_arrows;
 	uint32_t proportional;
 	uint32_t knob_style;
 	uint32_t min_knob_size;
+	uint32_t zsnake;
+	uint32_t control_look;
+	uint32_t subpixel_antialiasing;
+	uint32_t hinting_mode;
+	uint32_t average_weight;
+	uint32_t subpixel_ordering_regular;
 } RenkuKitThemeRaw;
 
 typedef struct RenkuDesktopLayoutRaw {
@@ -109,10 +141,12 @@ static_assert(offsetof(RenkuEvent, x) == 4, "RenkuEvent::x offset mismatch");
 static_assert(offsetof(RenkuEvent, width) == 12, "RenkuEvent::width offset mismatch");
 static_assert(offsetof(RenkuEvent, key_code) == 28, "RenkuEvent::key_code offset mismatch");
 static_assert(offsetof(RenkuEvent, utf8) == 32, "RenkuEvent::utf8 offset mismatch");
-static_assert(sizeof(RenkuKitThemeRaw) == 84, "RenkuKitThemeRaw ABI size mismatch");
+static_assert(sizeof(RenkuKitThemeRaw) == 208, "RenkuKitThemeRaw ABI size mismatch");
 static_assert(alignof(RenkuKitThemeRaw) == 4, "RenkuKitThemeRaw ABI align mismatch");
-static_assert(offsetof(RenkuKitThemeRaw, plain_font_size) == 60, "RenkuKitThemeRaw::plain_font_size offset mismatch");
-static_assert(offsetof(RenkuKitThemeRaw, min_knob_size) == 80, "RenkuKitThemeRaw::min_knob_size offset mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, plain_font_size) == 152, "RenkuKitThemeRaw::plain_font_size offset mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, double_arrows) == 168, "RenkuKitThemeRaw::double_arrows offset mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, subpixel_antialiasing) == 192, "RenkuKitThemeRaw::subpixel_antialiasing offset mismatch");
+static_assert(offsetof(RenkuKitThemeRaw, subpixel_ordering_regular) == 204, "RenkuKitThemeRaw::subpixel_ordering_regular offset mismatch");
 static_assert(sizeof(RenkuDesktopLayoutRaw) == 32, "RenkuDesktopLayoutRaw ABI size mismatch");
 static_assert(alignof(RenkuDesktopLayoutRaw) == 4, "RenkuDesktopLayoutRaw ABI align mismatch");
 static_assert(offsetof(RenkuDesktopLayoutRaw, deskbar_location) == 8,
@@ -170,7 +204,7 @@ int32_t renku_window_poll_event(RenkuWindowHandle* handle,
 int32_t renku_window_query_mouse_screen(RenkuWindowHandle* handle,
 	float* out_x, float* out_y, uint32_t* out_buttons);
 
-/* kind: 0 = be_plain_font, 1 = be_bold_font, 2 = be_fixed_font */
+/* kind: 0 = be_plain_font, 1 = be_bold_font, 2 = be_fixed_font, 3 = menu_info font */
 int32_t renku_window_query_system_font(int32_t kind,
 	char* out_family, uint32_t family_cap,
 	char* out_style, uint32_t style_cap);

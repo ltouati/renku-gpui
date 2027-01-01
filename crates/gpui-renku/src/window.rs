@@ -4,8 +4,9 @@
 use crate::atlas::RenkuAtlas;
 use crate::dispatcher::MainLoopWaker;
 use crate::present::{PresentController, PresentPath, UnderlaySink};
-use crate::renderer::{RenkuBladeRenderer, WindowRenderer, clamp_render_dim};
+use crate::renderer::{RenkuBladeRenderer, TextRenderConfig, WindowRenderer, clamp_render_dim};
 use crate::software_renderer::RenkuSoftwareRenderer;
+use crate::text_system::RenkuTextSystem;
 use futures::channel::oneshot;
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, DispatchEventResult, DisplayId, KeyDownEvent, Keystroke,
@@ -235,6 +236,7 @@ pub struct RenkuWindowState {
     pub hidden: bool,
     pub pending_reveal: bool,
     pub pending_resize: Option<(Size<Pixels>, f32)>,
+    pub last_system_theme: Option<renku_window::SystemThemeRaw>,
     pub closed: bool,
 }
 
@@ -242,6 +244,7 @@ pub struct RenkuWindow {
     pub(crate) state: Arc<Mutex<RenkuWindowState>>,
     pub(crate) callbacks: RefCell<WindowCallbacks>,
     display: Rc<RenkuDisplay>,
+    text_system: Arc<RenkuTextSystem>,
     frame_requested: Arc<std::sync::atomic::AtomicBool>,
     waker: MainLoopWaker,
 }
@@ -261,6 +264,7 @@ impl RenkuWindow {
         params: WindowParams,
         native_app: Option<&RenkuApp>,
         display: Rc<RenkuDisplay>,
+        text_system: Arc<RenkuTextSystem>,
         extra_flags: WindowFlags,
         shared_gpu_context: Option<Arc<blade_graphics::Context>>,
         use_software: bool,
@@ -318,6 +322,7 @@ impl RenkuWindow {
             }
         };
         renderer.set_transparent(is_transparent);
+        renderer.set_text_config(TextRenderConfig::from_system());
 
         let native = if let Some(app) = native_app {
             let mut flag_bits = if params.titlebar.is_none() {
@@ -401,6 +406,7 @@ impl RenkuWindow {
             hidden: start_hidden,
             pending_reveal: false,
             pending_resize: None,
+            last_system_theme: renku_window::query_system_theme(),
             closed: false,
         };
 
@@ -412,9 +418,48 @@ impl RenkuWindow {
             state,
             callbacks: RefCell::new(WindowCallbacks::default()),
             display,
+            text_system,
             frame_requested: Arc::new(std::sync::atomic::AtomicBool::new(!start_hidden)),
             waker,
         })
+    }
+
+    fn sync_system_appearance(&self, force_notify: bool, reload_fonts: bool) {
+        let next_theme = renku_window::query_system_theme();
+        let fonts_or_aa_changed = if reload_fonts {
+            self.text_system.reload_system_preferences()
+        } else {
+            false
+        };
+        let next_text_cfg = TextRenderConfig::from_system();
+        let next_appearance = appearance_from_dark_flag(renku_window::is_system_dark());
+        let (should_notify, invalidate_atlas) = {
+            let mut st = self.state.lock();
+            let theme_changed = next_theme.is_some() && st.last_system_theme != next_theme;
+            let text_cfg_changed = st.renderer.text_config() != next_text_cfg;
+            if theme_changed {
+                st.last_system_theme = next_theme;
+            }
+            if text_cfg_changed {
+                st.renderer.set_text_config(next_text_cfg);
+            }
+            st.appearance = next_appearance;
+            let inv = fonts_or_aa_changed || text_cfg_changed;
+            if inv {
+                st.atlas.clear_glyphs();
+            }
+            (force_notify || theme_changed || inv, inv)
+        };
+        if invalidate_atlas {
+            self.mark_frame_requested();
+        }
+        if should_notify {
+            invoke_callback(
+                &self.callbacks,
+                |c| &mut c.appearance_changed,
+                |cb| cb(),
+            );
+        }
     }
 
     pub fn mark_frame_requested(&self) {
@@ -902,13 +947,10 @@ impl RenkuWindow {
                     );
                 }
                 RenkuEvent::AppearanceChanged => {
-                    let next = appearance_from_dark_flag(renku_window::is_system_dark());
-                    self.state.lock().appearance = next;
-                    invoke_callback(
-                        &self.callbacks,
-                        |c| &mut c.appearance_changed,
-                        |cb| cb(),
-                    );
+                    self.sync_system_appearance(true, false);
+                }
+                RenkuEvent::FontsUpdated => {
+                    self.sync_system_appearance(true, true);
                 }
                 RenkuEvent::DisplayBoundaryChanged => {
                     self.state.lock().present.arm_promotion_probe();
@@ -924,6 +966,11 @@ impl RenkuWindow {
                         }
                         prev != active
                     };
+                    if active {
+                        // Pick up Appearance changes (e.g. ScrollBar, ControlLook, ZSnake,
+                        // Antialiasing) that app_server does not broadcast via B_COLORS_UPDATED.
+                        self.sync_system_appearance(false, true);
+                    }
                     if changed {
                         invoke_callback(
                             &self.callbacks,

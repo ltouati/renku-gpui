@@ -9,11 +9,51 @@
 //! - Clickable track page-up/page-down & arrow buttons
 
 use crate::controls::{ArrowDirection, renku_arrow};
-use crate::theme::{B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, HaikuTheme, tint_color};
+use crate::theme::{
+    B_DARKEN_3_TINT, B_LIGHTEN_2_TINT, ControlLookStyle, HaikuTheme, tint_color,
+};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Div, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, Styled, Window, div, px,
     rgb,
 };
+
+/// Renders the optional Haiku `scroll_bar_info::knob` grip ornament
+/// (`0 = None`, `1 = Dots`, `2 = Lines`) centered inside a scrollbar thumb.
+fn scrollbar_knob_grip(knob_style: u32, vertical: bool, thumb_bg: u32) -> Option<Div> {
+    if knob_style == 0 {
+        return None;
+    }
+    let grip_dark = tint_color(thumb_bg, 1.32);
+    let grip_light = tint_color(thumb_bg, 0.72);
+    if knob_style == 1 {
+        // Classic Haiku/BeOS square dot at thumb center
+        return Some(
+            div()
+                .w(px(4.0))
+                .h(px(4.0))
+                .bg(rgb(grip_dark))
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(grip_light)),
+        );
+    }
+    // Style 2: 3 parallel grip lines
+    let mut group = if vertical {
+        div().flex().flex_col().items_center().gap(px(2.0))
+    } else {
+        div().flex().flex_row().items_center().gap(px(2.0))
+    };
+    for _ in 0..3 {
+        let bar = if vertical {
+            div().w(px(6.0)).h(px(1.0)).bg(rgb(grip_dark))
+        } else {
+            div().w(px(1.0)).h(px(6.0)).bg(rgb(grip_dark))
+        };
+        group = group.child(bar);
+    }
+    Some(group)
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScrollBarState {
@@ -249,9 +289,13 @@ where
                     .child(
                         div()
                             .size_full()
-                            .border_t_1()
-                            .border_l_1()
-                            .border_color(rgb(thumb_hi)),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(theme.control_look != ControlLookStyle::Flat, |d| {
+                                d.border_t_1().border_l_1().border_color(rgb(thumb_hi))
+                            })
+                            .children(scrollbar_knob_grip(theme.knob_style, true, thumb_bg)),
                     ),
             )
             .child(
@@ -363,9 +407,13 @@ where
                     .child(
                         div()
                             .size_full()
-                            .border_t_1()
-                            .border_l_1()
-                            .border_color(rgb(thumb_hi)),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(theme.control_look != ControlLookStyle::Flat, |d| {
+                                d.border_t_1().border_l_1().border_color(rgb(thumb_hi))
+                            })
+                            .children(scrollbar_knob_grip(theme.knob_style, false, thumb_bg)),
                     ),
             )
             .child(

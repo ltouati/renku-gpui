@@ -9,7 +9,8 @@ use crate::frame::{
     FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
 };
 use crate::theme::{
-    B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlState, HaikuTheme, lerp_color, tint_color,
+    B_DARKEN_2_TINT, B_LIGHTEN_2_TINT, ControlLookStyle, ControlState, HaikuTheme, lerp_color,
+    tint_color,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
@@ -85,19 +86,61 @@ pub fn renku_string_view(
     row.child(text.into())
 }
 
-/// Authentic Haiku `BToolTip` popup (`B_TOOL_TIP_BACKGROUND_COLOR` = `#ffffcc`
-/// with 1px dark border and `B_TOOL_TIP_TEXT_COLOR`).
+/// Authentic Haiku `BToolTip` popup using live `B_TOOL_TIP_BACKGROUND_COLOR`
+/// and `B_TOOL_TIP_TEXT_COLOR` from `HaikuTheme`.
 pub fn renku_tooltip(theme: &HaikuTheme, text: impl Into<String>) -> Div {
     let m = theme.metrics();
+    let border_col = if theme.is_dark() {
+        theme.control_border
+    } else {
+        lerp_color(theme.tooltip_bg, theme.shadow, 0.72)
+    };
     div()
         .px(px(6.0))
         .py(px(3.0))
-        .bg(rgb(0xffffcc))
+        .bg(rgb(theme.tooltip_bg))
         .border_1()
-        .border_color(rgb(0x404040))
+        .border_color(rgb(border_col))
         .text_size(px(m.sub_font))
-        .text_color(rgb(0x000000))
+        .text_color(rgb(theme.tooltip_text))
         .child(text.into())
+}
+
+/// Visual state for a native Haiku hyperlink (`B_LINK_*_COLOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkState {
+    #[default]
+    Normal,
+    Visited,
+    Active,
+}
+
+/// Interactive hyperlink control honoring `B_LINK_TEXT_COLOR`,
+/// `B_LINK_HOVER_COLOR`, `B_LINK_VISITED_COLOR`, and `B_LINK_ACTIVE_COLOR`.
+pub fn renku_link<F>(
+    theme: &HaikuTheme,
+    label: impl Into<String>,
+    state: LinkState,
+    on_click: F,
+) -> Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let m = theme.metrics();
+    let fg = match state {
+        LinkState::Normal => theme.link_text,
+        LinkState::Visited => theme.link_visited,
+        LinkState::Active => theme.link_active,
+    };
+    let hover_fg = theme.link_hover;
+    div()
+        .cursor_pointer()
+        .underline()
+        .text_size(px(m.plain_font))
+        .text_color(rgb(fg))
+        .hover(move |s| s.text_color(rgb(hover_fg)))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label.into())
 }
 
 /// Authentic Haiku `BBox` (`B_FANCY_BORDER`) matching `HaikuControlLook::DrawGroupFrame`
@@ -335,17 +378,58 @@ where
     if checked {
         center_slot = center_slot.child(renku_checkmark_x(mark_col));
     }
-    let interior = div().size_full().relative().child(box_grad).child(center_slot);
-
-    let box_div = div()
-        .w(px(box_sz))
-        .h(px(box_sz))
-        .flex_shrink_0()
-        .child(recessed_outer_frame(
-            theme,
-            state.enabled,
-            bevel_frame(box_border, interior),
-        ));
+    let box_div = if theme.control_look == ControlLookStyle::Flat {
+        let flat_bg = if state.enabled {
+            theme.doc_bg
+        } else {
+            tint_color(theme.panel_bg, 0.92)
+        };
+        let flat_border = if state.focused && state.enabled {
+            theme.navigation_base
+        } else {
+            theme.control_border
+        };
+        div()
+            .w(px(box_sz))
+            .h(px(box_sz))
+            .flex_shrink_0()
+            .rounded(px(2.0))
+            .bg(rgb(flat_bg))
+            .border_1()
+            .border_color(rgb(flat_border))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(center_slot)
+    } else if theme.control_look == ControlLookStyle::Be {
+        let be_tl = if state.focused && state.enabled {
+            theme.navigation_base
+        } else {
+            tint_color(theme.panel_bg, 1.40)
+        };
+        let be_br = if state.focused && state.enabled {
+            theme.navigation_base
+        } else {
+            tint_color(theme.panel_bg, 0.40)
+        };
+        div()
+            .w(px(box_sz))
+            .h(px(box_sz))
+            .flex_shrink_0()
+            .bg(rgb(theme.doc_bg))
+            .child(bevel_frame(FrameColors::new(be_tl, be_br), center_slot))
+    } else {
+        let interior = div().size_full().relative().child(box_grad).child(center_slot);
+        div()
+            .w(px(box_sz))
+            .h(px(box_sz))
+            .flex_shrink_0()
+            .child(recessed_outer_frame(
+                theme,
+                state.enabled,
+                bevel_frame(box_border, interior),
+            ))
+    };
 
     let mut row = div().flex().flex_row().items_center().child(box_div);
     if state.enabled {

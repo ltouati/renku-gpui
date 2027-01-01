@@ -282,6 +282,12 @@ impl RenkuAtlas {
         self.poly.lock().len()
     }
 
+    /// Evicts all cached monochrome glyph tiles and flags `glyphs_invalidated`
+    /// so the next frame re-rasterizes glyphs after a live font or antialiasing change.
+    pub fn clear_glyphs(&self) {
+        self.remove_where(&mut |k| matches!(k, AtlasKey::Glyph(_)));
+    }
+
     /// If the monochrome glyph atlas was modified, invokes `upload` with the
     /// tight dirty sub-rect and backing `ATLAS_DIM × ATLAS_DIM` R8 buffer,
     /// clearing dirtiness only when `upload` returns `true`.

@@ -8,7 +8,7 @@ use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient};
 use crate::menu::{
     MenuItem, menu_dropdown_width, renku_popup_menu_items_animated_with_submenus,
 };
-use crate::theme::{HaikuTheme, tint_color};
+use crate::theme::{ControlLookStyle, HaikuTheme, tint_color};
 use gpui::{
     Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb,
@@ -70,7 +70,7 @@ impl MenuBarState {
 /// inclusive-`BRect` item advance in `BMenu::_ComputeRowLayout`, adjacent menu
 /// labels sit `2 * lr + 1` px apart (17 px at 12 pt, 25 px at 18 pt).
 pub fn renku_menu_bar_item_padding_x(theme: &HaikuTheme) -> f32 {
-    (theme.metrics().plain_font * (2.0 / 3.0)).round()
+    (theme.metrics().menu_font * (2.0 / 3.0)).round()
 }
 
 /// Returns the pixel height of a [`renku_menu_bar`] matching Haiku's
@@ -78,7 +78,7 @@ pub fn renku_menu_bar_item_padding_x(theme: &HaikuTheme) -> f32 {
 /// (`ceil(ascent + descent + 2 * tb) + 1`, where Noto Sans `ascent + descent`
 /// scales at `1.362 * fontSize`: 22 px at 12 pt, 32 px at 18 pt).
 pub fn renku_menu_bar_height(theme: &HaikuTheme) -> f32 {
-    let fs = theme.metrics().plain_font;
+    let fs = theme.metrics().menu_font;
     let tb = fs / 6.0;
     (fs * 1.362 + 2.0 * tb).ceil() + 1.0
 }
@@ -194,7 +194,7 @@ where
     FSS: Fn(usize, usize, usize, &MouseDownEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let m = theme.metrics();
-    let base = theme.panel_bg;
+    let base = theme.menu_bg;
     let bevel_top = tint_color(base, 0.50);
     let bevel_bot = tint_color(base, 1.08);
     let grad_top = tint_color(base, 0.69);
@@ -223,8 +223,8 @@ where
         let toggle_cb = on_toggle_menu.clone();
         let hover_cb = on_hover_menu.clone();
         let select_cb = on_select_item.clone();
-        let sel_bg = theme.list_selected_bg;
-        let sel_fg = theme.list_selected_text;
+        let sel_bg = theme.menu_selected_bg;
+        let sel_fg = theme.menu_selected_item_text;
 
         let mut item_el = div()
             .id(ElementId::Name(format!("menubar-top-{menu_idx}").into()))
@@ -233,11 +233,11 @@ where
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_size(px(m.plain_font))
+            .text_size(px(m.menu_font))
             .text_color(rgb(if is_open {
-                theme.list_selected_text
+                theme.menu_selected_item_text
             } else {
-                theme.panel_text
+                theme.menu_item_text
             }))
             .hover(move |s| s.bg(rgb(sel_bg)).text_color(rgb(sel_fg)))
             .on_hover(move |hovered, window, cx| {
@@ -252,7 +252,7 @@ where
             .child(menu.title.clone());
 
         if is_open {
-            item_el = item_el.bg(rgb(theme.list_selected_bg));
+            item_el = item_el.bg(rgb(theme.menu_selected_bg));
         }
 
         let mut slot = div().h_full().relative().child(item_el);
@@ -291,6 +291,32 @@ where
         }
 
         items_row = items_row.child(slot);
+    }
+
+    if theme.control_look == ControlLookStyle::Flat {
+        return div()
+            .w_full()
+            .h(px(bar_h))
+            .bg(rgb(base))
+            .border_b_1()
+            .border_color(rgb(theme.control_border))
+            .child(items_row);
+    }
+
+    if theme.control_look == ControlLookStyle::Be {
+        return div()
+            .w_full()
+            .h(px(bar_h))
+            .bg(rgb(base))
+            .border_t_1()
+            .border_color(rgb(tint_color(base, 0.45)))
+            .child(
+                div()
+                    .size_full()
+                    .border_b_1()
+                    .border_color(rgb(tint_color(base, 1.32)))
+                    .child(items_row),
+            );
     }
 
     div()

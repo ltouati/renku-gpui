@@ -54,6 +54,7 @@ pub struct RenkuPlatform {
     dispatcher: Arc<RenkuDispatcher>,
     inbox: RefCell<MainLoopInbox>,
     waker: MainLoopWaker,
+    renku_text_system: Arc<RenkuTextSystem>,
     text_system: Arc<dyn PlatformTextSystem>,
     display: Rc<RenkuDisplay>,
     native_app: Option<RenkuApp>,
@@ -180,6 +181,8 @@ impl RenkuPlatform {
         }
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let renku_text_system = Arc::new(RenkuTextSystem::new());
+        let text_system: Arc<dyn PlatformTextSystem> = renku_text_system.clone();
         Rc::new(Self {
             windows: RefCell::new(Vec::new()),
             shared_gpu_context: RefCell::new(None),
@@ -188,7 +191,8 @@ impl RenkuPlatform {
             dispatcher,
             inbox: RefCell::new(inbox),
             waker,
-            text_system: Arc::new(RenkuTextSystem::new()),
+            renku_text_system,
+            text_system,
             display: Rc::new(RenkuDisplay::primary()),
             native_app,
             headless_frames,
@@ -564,6 +568,7 @@ impl Platform for RenkuPlatform {
             options,
             self.native_app.as_ref(),
             self.display.clone(),
+            self.renku_text_system.clone(),
             extra,
             existing_ctx,
             self.use_software_renderer,

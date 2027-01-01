@@ -9,7 +9,10 @@ use crate::aa::{AaCanvas, aa_cache_key, cached_aa_image};
 use crate::animation::{Edge, Motion, RenkuAnimateExt, Transition, ms};
 use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame};
-use crate::theme::{B_DARKEN_3_TINT, ControlState, HaikuTheme, lerp_color, tint_color};
+use crate::theme::{
+    B_DARKEN_3_TINT, ControlLookStyle, ControlState, HaikuTheme, lerp_color, tint_color,
+};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Div, ElementId, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
@@ -134,7 +137,7 @@ pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px:
             MenuItem::Action {
                 label, shortcut, ..
             } => {
-                let label_px = estimated_menu_text_width(label, m.plain_font);
+                let label_px = estimated_menu_text_width(label, m.menu_font);
                 let sc_px = shortcut
                     .as_ref()
                     .map(|s| estimated_menu_text_width(s, m.sub_font) + 24.0)
@@ -146,7 +149,7 @@ pub fn menu_dropdown_width(theme: &HaikuTheme, items: &[MenuItem], min_width_px:
                 }
             }
             MenuItem::Submenu { label, .. } => {
-                let label_px = estimated_menu_text_width(label, m.plain_font);
+                let label_px = estimated_menu_text_width(label, m.menu_font);
                 // 16px checkmark + 6px gap + 16px horizontal padding + 24px chevron room
                 let row_px = (62.0 + label_px).ceil();
                 if row_px > best {
@@ -270,7 +273,13 @@ where
             tint_color(ind_base, 1.01),
         )
     };
-    let divider_col = if ctrl_state.enabled { 0xc6c6c6 } else { 0xdedede };
+    let divider_col = if theme.is_dark() {
+        theme.control_border
+    } else if ctrl_state.enabled {
+        0xc6c6c6
+    } else {
+        0xdedede
+    };
     let arrow_col = if ctrl_state.enabled {
         tint_color(base, 1.65)
     } else {
@@ -399,14 +408,58 @@ where
                 .child(div().w(px(1.0)).h_full().bg(rgb(divider_col)))
                 .child(right_pane),
         );
-    if ctrl_state.enabled {
-        inner_box = inner_box.on_mouse_down(MouseButton::Left, on_toggle);
-    }
-
-    let button_box = div()
-        .w(px(min_width_px))
-        .h(px(field_h))
-        .child(recessed_outer_frame(theme, ctrl_state.enabled, inner_box));
+    let button_box = if theme.control_look == ControlLookStyle::Flat {
+        let flat_border = if ctrl_state.focused && ctrl_state.enabled {
+            theme.navigation_base
+        } else {
+            theme.control_border
+        };
+        let mut flat_box = div()
+            .w(px(min_width_px))
+            .h(px(field_h))
+            .rounded(px(3.0))
+            .bg(rgb(base))
+            .border_1()
+            .border_color(rgb(flat_border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(px(m.menu_font))
+                    .text_color(rgb(text_col))
+                    .whitespace_nowrap()
+                    .child(state.selected_label().to_string()),
+            )
+            .child(div().w(px(1.0)).h_full().bg(rgb(divider_col)))
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(renku_arrow(ArrowDirection::Down, arrow_col)),
+            );
+        if ctrl_state.enabled {
+            flat_box = flat_box.on_mouse_down(MouseButton::Left, on_toggle);
+        }
+        flat_box
+    } else {
+        if ctrl_state.enabled {
+            inner_box = inner_box.on_mouse_down(MouseButton::Left, on_toggle);
+        }
+        div()
+            .w(px(min_width_px))
+            .h(px(field_h))
+            .child(recessed_outer_frame(theme, ctrl_state.enabled, inner_box))
+    };
 
     let mut col = div().flex().flex_col().gap(px(2.0)).child(button_box);
     if state.open {
@@ -508,28 +561,40 @@ fn render_popup_menu_impl(
     on_select_subitem: Option<SelectSubitemCb>,
 ) -> Div {
     let m = theme.metrics();
-    let menu_bg = tint_color(theme.panel_bg, 0.92);
-    let menu_border = tint_color(theme.panel_bg, B_DARKEN_3_TINT);
+    let menu_bg = if theme.control_look == ControlLookStyle::Flat {
+        theme.menu_bg
+    } else {
+        tint_color(theme.menu_bg, 0.92)
+    };
+    let menu_border = if theme.control_look == ControlLookStyle::Flat {
+        theme.control_border
+    } else {
+        tint_color(theme.menu_bg, B_DARKEN_3_TINT)
+    };
     let bevel_hi = tint_color(menu_bg, 0.60);
     let sep_col = tint_color(menu_bg, 1.20);
-    let disabled_fg = lerp_color(theme.panel_text, menu_bg, 0.55);
-    let shortcut_fg = lerp_color(theme.panel_text, menu_bg, 0.42);
-    let item_h = (m.plain_font + 10.0).ceil();
+    let disabled_fg = lerp_color(theme.menu_item_text, menu_bg, 0.55);
+    let shortcut_fg = lerp_color(theme.menu_item_text, menu_bg, 0.42);
+    let item_h = (m.menu_font + 10.0).ceil();
     let final_w = menu_dropdown_width(theme, items, width_px);
+    let popup_radius = match theme.control_look {
+        ControlLookStyle::Be => 0.0,
+        ControlLookStyle::Haiku | ControlLookStyle::Flat => 3.0,
+    };
 
     let mut list = div()
         .w(px(final_w))
         .bg(rgb(menu_bg))
         .border_1()
         .border_color(rgb(menu_border))
-        .rounded(px(3.0))
+        .rounded(px(popup_radius))
         .shadow_md()
         .child(
             div()
                 .w_full()
-                .border_t_1()
-                .border_l_1()
-                .border_color(rgb(bevel_hi))
+                .when(theme.control_look != ControlLookStyle::Flat, |d| {
+                    d.border_t_1().border_l_1().border_color(rgb(bevel_hi))
+                })
                 .py(px(3.0))
                 .flex()
                 .flex_col()
@@ -548,28 +613,28 @@ fn render_popup_menu_impl(
                         let is_selected = selected == Some(idx);
                         let show_mark = *checked || is_selected;
                         let bg = if is_selected {
-                            theme.list_selected_bg
+                            theme.menu_selected_bg
                         } else {
                             menu_bg
                         };
                         let fg = if !enabled {
                             disabled_fg
                         } else if is_selected {
-                            theme.list_selected_text
+                            theme.menu_selected_item_text
                         } else {
-                            theme.panel_text
+                            theme.menu_item_text
                         };
                         let mark_fg = if !enabled {
                             disabled_fg
                         } else if is_selected {
-                            theme.list_selected_text
+                            theme.menu_selected_item_text
                         } else {
                             theme.control_mark
                         };
                         let sc_fg = if !enabled {
                             disabled_fg
                         } else if is_selected {
-                            theme.list_selected_text
+                            theme.menu_selected_item_text
                         } else {
                             shortcut_fg
                         };
@@ -581,6 +646,11 @@ fn render_popup_menu_impl(
                             .h(px(item_h))
                             .px(px(8.0))
                             .bg(rgb(bg))
+                            .when(is_selected && theme.menu_selected_border != bg, |d| {
+                                d.border_t_1()
+                                    .border_b_1()
+                                    .border_color(rgb(theme.menu_selected_border))
+                            })
                             .flex()
                             .flex_row()
                             .items_center()
@@ -607,7 +677,7 @@ fn render_popup_menu_impl(
                                     .min_w_0()
                                     .overflow_hidden()
                                     .pb(px(1.0))
-                                    .text_size(px(m.plain_font))
+                                    .text_size(px(m.menu_font))
                                     .text_color(rgb(fg))
                                     .whitespace_nowrap()
                                     .child(label.clone()),
@@ -622,8 +692,8 @@ fn render_popup_menu_impl(
                                     .child(sc.clone())
                             }));
                         let row = if *enabled {
-                            let sel_bg = theme.list_selected_bg;
-                            let sel_fg = theme.list_selected_text;
+                            let sel_bg = theme.menu_selected_bg;
+                            let sel_fg = theme.menu_selected_item_text;
                             row.cursor_pointer()
                                 .hover(move |s| s.bg(rgb(sel_bg)).text_color(rgb(sel_fg)))
                                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -644,28 +714,28 @@ fn render_popup_menu_impl(
                     } => {
                         let is_sub_open = *enabled && open_submenu == Some(idx);
                         let bg = if is_sub_open {
-                            theme.list_selected_bg
+                            theme.menu_selected_bg
                         } else {
                             menu_bg
                         };
                         let fg = if !enabled {
                             disabled_fg
                         } else if is_sub_open {
-                            theme.list_selected_text
+                            theme.menu_selected_item_text
                         } else {
-                            theme.panel_text
+                            theme.menu_item_text
                         };
                         let arrow_fg = if !enabled {
                             disabled_fg
                         } else if is_sub_open {
-                            theme.list_selected_text
+                            theme.menu_selected_item_text
                         } else {
                             shortcut_fg
                         };
                         let hover_open = on_hover_submenu.clone();
                         let click_open = on_hover_submenu.clone();
-                        let sel_bg = theme.list_selected_bg;
-                        let sel_fg = theme.list_selected_text;
+                        let sel_bg = theme.menu_selected_bg;
+                        let sel_fg = theme.menu_selected_item_text;
 
                         let row_inner = div()
                             .id(ElementId::Name(format!("{id_prefix}-sub-{idx}").into()))
@@ -684,7 +754,7 @@ fn render_popup_menu_impl(
                                     .min_w_0()
                                     .overflow_hidden()
                                     .pb(px(1.0))
-                                    .text_size(px(m.plain_font))
+                                    .text_size(px(m.menu_font))
                                     .text_color(rgb(fg))
                                     .whitespace_nowrap()
                                     .child(label.clone()),
@@ -741,11 +811,29 @@ fn render_popup_menu_impl(
                                     f(idx, sub_idx, ev, window, cx);
                                 }
                             });
+                            // BeOS Dano ZSnake: join submenu flush to the highlighted parent
+                            // item across the seam with a matching selected-row bridge.
+                            let (sub_left, sub_top) = if theme.zsnake_menus {
+                                (final_w - 1.0, -3.0)
+                            } else {
+                                (final_w - 2.0, -4.0)
+                            };
+                            if theme.zsnake_menus {
+                                wrapper = wrapper.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(final_w - 3.0))
+                                        .w(px(4.0))
+                                        .h(px(item_h))
+                                        .bg(rgb(theme.menu_selected_bg)),
+                                );
+                            }
                             wrapper = wrapper.child(
                                 div()
                                     .absolute()
-                                    .top(px(-4.0))
-                                    .left(px(final_w - 2.0))
+                                    .top(px(sub_top))
+                                    .left(px(sub_left))
                                     .occlude()
                                     .child(render_popup_menu_impl(
                                         "popup-sub",

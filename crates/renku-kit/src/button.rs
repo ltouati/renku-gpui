@@ -9,7 +9,9 @@ use crate::controls::{ArrowDirection, renku_arrow};
 use crate::frame::{
     FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
 };
-use crate::theme::{ControlState, HaikuTheme, glossy_gradient_color, lerp_color, tint_color};
+use crate::theme::{
+    ControlLookStyle, ControlState, HaikuTheme, glossy_gradient_color, lerp_color, tint_color,
+};
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     Styled, Window, div, px, rgb,
@@ -83,6 +85,104 @@ where
         fg = lerp_color(theme.control_text, theme.control_bg, 0.52);
     }
 
+    let min_w = match style {
+        ButtonStyle::Compact => 64.0,
+        _ => (74.0 * (m.plain_font / 12.0).max(1.0)).round(),
+    };
+    let label_el = div()
+        .size_full()
+        .relative()
+        .px(px(pad_x))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(fs))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(fg))
+        .child(label.into());
+
+    if theme.control_look == ControlLookStyle::Flat {
+        let flat_bg = if !state.enabled {
+            tint_color(theme.panel_bg, 0.96)
+        } else if state.pressed {
+            tint_color(base, 1.14)
+        } else {
+            base
+        };
+        let flat_border = if !state.enabled {
+            tint_color(theme.control_border, 0.85)
+        } else if state.focused {
+            theme.navigation_base
+        } else if style == ButtonStyle::Default {
+            theme.control_highlight
+        } else {
+            theme.control_border
+        };
+        let mut flat_btn = div()
+            .h(px(h))
+            .min_w(px(min_w))
+            .rounded(px(3.0))
+            .bg(rgb(flat_bg))
+            .border_1()
+            .border_color(rgb(flat_border))
+            .child(label_el);
+        if state.enabled {
+            flat_btn = flat_btn.on_mouse_down(MouseButton::Left, on_click);
+        }
+        return flat_btn;
+    }
+
+    if theme.control_look == ControlLookStyle::Be {
+        let be_bg = if state.pressed && state.enabled {
+            tint_color(base, 1.15)
+        } else {
+            base
+        };
+        let outer_tl = if state.focused && state.enabled {
+            theme.navigation_base
+        } else if state.pressed && state.enabled {
+            tint_color(theme.panel_bg, 1.48)
+        } else {
+            tint_color(theme.panel_bg, 1.38)
+        };
+        let outer_br = if state.focused && state.enabled {
+            theme.navigation_base
+        } else {
+            tint_color(theme.panel_bg, 1.48)
+        };
+        let inner_tl = if state.pressed && state.enabled {
+            tint_color(base, 1.25)
+        } else {
+            lerp_color(base, theme.shine, 0.72)
+        };
+        let inner_br = if state.pressed && state.enabled {
+            lerp_color(base, theme.shine, 0.35)
+        } else {
+            tint_color(base, 1.25)
+        };
+        let mut be_btn = div()
+            .h(px(h))
+            .min_w(px(min_w))
+            .bg(rgb(be_bg))
+            .child(bevel_frame(
+                FrameColors::new(outer_tl, outer_br),
+                bevel_frame(FrameColors::new(inner_tl, inner_br), label_el),
+            ));
+        if state.enabled {
+            be_btn = be_btn.on_mouse_down(MouseButton::Left, on_click);
+        }
+        return if style == ButtonStyle::Default {
+            div()
+                .p(px(2.0))
+                .border_1()
+                .border_color(rgb(tint_color(theme.panel_bg, 1.45)))
+                .bg(rgb(tint_color(theme.panel_bg, 1.18)))
+                .child(be_btn)
+        } else {
+            be_btn
+        };
+    }
+
     let (frame_tl, frame_br) = if !state.enabled {
         (tint_color(theme.panel_bg, 1.125), tint_color(theme.panel_bg, 1.24))
     } else if state.focused {
@@ -98,12 +198,20 @@ where
     let bevel_top = if !state.enabled {
         tint_color(theme.panel_bg, 0.88)
     } else if state.pressed {
-        0xb8b8b8
+        if theme.is_dark() {
+            tint_color(base, 1.22)
+        } else {
+            0xb8b8b8
+        }
+    } else if theme.is_dark() {
+        tint_color(base, 0.72)
     } else {
         0xf8f8f8
     };
     let bevel_bottom = if !state.enabled {
         tint_color(theme.panel_bg, 1.06)
+    } else if theme.is_dark() {
+        tint_color(base, 1.22)
     } else {
         0xc6c6c6
     };
@@ -143,22 +251,6 @@ where
             .to_vec()
     };
     let smooth_grad = haiku_gradient_layer(grad_colors);
-
-    let min_w = match style {
-        ButtonStyle::Compact => 64.0,
-        _ => (74.0 * (m.plain_font / 12.0).max(1.0)).round(),
-    };
-    let label_el = div()
-        .size_full()
-        .relative()
-        .px(px(pad_x))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(fs))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(rgb(fg))
-        .child(label.into());
 
     let interior = if state.pressed && state.enabled {
         // Native HaikuControlLook::_DrawButtonBackground (B_ACTIVATED):

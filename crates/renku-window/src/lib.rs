@@ -55,8 +55,10 @@ const _: () = {
     assert!(std::mem::offset_of!(DesktopLayoutRaw, deskbar_expanded) == 28);
 };
 
-/// Raw system theme palette, font metrics, and scrollbar preferences queried
-/// from live Haiku/RenkuOS `ui_color()`, `be_plain_font`, and `get_scroll_bar_info()`.
+/// Raw system theme palette, font metrics, Look & Feel, and Antialiasing
+/// preferences queried from live Haiku/RenkuOS `ui_color()`, system fonts,
+/// `get_scroll_bar_info()`, `get_menu_info()`, `get_control_look()`, and
+/// `app_server` antialiasing/hinting settings.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SystemThemeRaw {
@@ -70,25 +72,104 @@ pub struct SystemThemeRaw {
     pub control_highlight: u32,
     pub control_mark: u32,
     pub navigation_base: u32,
+    pub navigation_pulse: u32,
+    pub shine: u32,
+    pub shadow: u32,
+    pub link_text: u32,
+    pub link_hover: u32,
+    pub link_visited: u32,
+    pub link_active: u32,
+    pub menu_bg: u32,
+    pub menu_selected_bg: u32,
+    pub menu_item_text: u32,
+    pub menu_selected_item_text: u32,
+    pub menu_selected_border: u32,
     pub list_bg: u32,
     pub list_selected_bg: u32,
     pub list_text: u32,
     pub list_selected_text: u32,
     pub scrollbar_thumb: u32,
+    pub tooltip_bg: u32,
+    pub tooltip_text: u32,
+    pub status_bar: u32,
+    pub success: u32,
+    pub failure: u32,
+    pub window_tab: u32,
+    pub window_text: u32,
+    pub window_inactive_tab: u32,
+    pub window_inactive_text: u32,
+    pub window_border: u32,
+    pub window_inactive_border: u32,
     pub plain_font_size: f32,
     pub bold_font_size: f32,
+    pub fixed_font_size: f32,
+    pub menu_font_size: f32,
     pub double_arrows: u32,
     pub proportional: u32,
     pub knob_style: u32,
     pub min_knob_size: u32,
+    pub zsnake: u32,
+    pub control_look: u32,
+    pub subpixel_antialiasing: u32,
+    pub hinting_mode: u32,
+    pub average_weight: u32,
+    pub subpixel_ordering_regular: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<SystemThemeRaw>() == 84);
+    assert!(std::mem::size_of::<SystemThemeRaw>() == 208);
     assert!(std::mem::align_of::<SystemThemeRaw>() == 4);
-    assert!(std::mem::offset_of!(SystemThemeRaw, plain_font_size) == 60);
-    assert!(std::mem::offset_of!(SystemThemeRaw, min_knob_size) == 80);
+    assert!(std::mem::offset_of!(SystemThemeRaw, plain_font_size) == 152);
+    assert!(std::mem::offset_of!(SystemThemeRaw, double_arrows) == 168);
+    assert!(std::mem::offset_of!(SystemThemeRaw, subpixel_antialiasing) == 192);
+    assert!(std::mem::offset_of!(SystemThemeRaw, subpixel_ordering_regular) == 204);
 };
+
+/// Active Haiku/RenkuOS ControlLook style from Appearance -> Look and feel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ControlLookStyle {
+    /// Default Haiku glossy bevel ControlLook.
+    #[default]
+    Haiku = 0,
+    /// FlatControlLook (flat surfaces, crisp 1px borders, 3px radius).
+    Flat = 1,
+    /// BeControlLook (classic BeOS R5 square corners & 3D double bevels).
+    Be = 2,
+}
+
+impl ControlLookStyle {
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::Flat,
+            2 => Self::Be,
+            _ => Self::Haiku,
+        }
+    }
+}
+
+/// Active glyph hinting mode from Appearance -> Antialiasing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum HintingMode {
+    /// No glyph hinting / fractional subpixel advances.
+    Off = 0,
+    /// Full glyph hinting / integer pixel grid snapping (Haiku default).
+    #[default]
+    On = 1,
+    /// Hint/snap monospaced fonts only.
+    MonospacedOnly = 2,
+}
+
+impl HintingMode {
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Off,
+            2 => Self::MonospacedOnly,
+            _ => Self::On,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFlags(pub u32);
@@ -183,6 +264,7 @@ pub enum Event {
     MouseWheel { delta_x: f32, delta_y: f32, modifiers: u32 },
     KeyDown { key_code: u32, modifiers: u32, utf8: String },
     AppearanceChanged,
+    FontsUpdated,
     DisplayBoundaryChanged,
     Activated { active: bool },
     MouseExited { x: f32, y: f32 },
@@ -250,6 +332,7 @@ fn decode_raw_event(raw: &RawEvent) -> Option<Event> {
             active: raw.buttons != 0,
         }),
         12 => Some(Event::MouseExited { x: raw.x, y: raw.y }),
+        13 => Some(Event::FontsUpdated),
         _ => None,
     }
 }
@@ -375,10 +458,11 @@ pub enum SystemFontKind {
     Plain = 0,
     Bold = 1,
     Fixed = 2,
+    Menu = 3,
 }
 
 /// Query the live configured Haiku/RenkuOS system font (`be_plain_font`,
-/// `be_bold_font`, or `be_fixed_font`) family and style names.
+/// `be_bold_font`, `be_fixed_font`, or `menu_info` font) family and style names.
 pub fn query_system_font(kind: SystemFontKind) -> Option<(String, String)> {
     #[cfg(target_os = "haiku")]
     {
@@ -1408,5 +1492,22 @@ mod tests {
         assert_eq!(SystemAppearanceMode::try_from(1), Ok(SystemAppearanceMode::Dark));
         assert_eq!(SystemAppearanceMode::try_from(2), Ok(SystemAppearanceMode::Auto));
         assert!(SystemAppearanceMode::try_from(9).is_err());
+
+        assert_eq!(ControlLookStyle::from_raw(0), ControlLookStyle::Haiku);
+        assert_eq!(ControlLookStyle::from_raw(1), ControlLookStyle::Flat);
+        assert_eq!(ControlLookStyle::from_raw(2), ControlLookStyle::Be);
+        assert_eq!(ControlLookStyle::from_raw(99), ControlLookStyle::Haiku);
+
+        assert_eq!(HintingMode::from_raw(0), HintingMode::Off);
+        assert_eq!(HintingMode::from_raw(1), HintingMode::On);
+        assert_eq!(HintingMode::from_raw(2), HintingMode::MonospacedOnly);
+        assert_eq!(HintingMode::from_raw(99), HintingMode::On);
+
+        assert_eq!(SystemFontKind::Menu as i32, 3);
+        let fonts_ev = RawEvent {
+            kind: 13,
+            ..Default::default()
+        };
+        assert_eq!(decode_raw_event(&fonts_ev), Some(Event::FontsUpdated));
     }
 }

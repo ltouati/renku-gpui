@@ -18,15 +18,59 @@
 #include <Font.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
+#include <Menu.h>
 #include <Message.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Rect.h>
 #include <Screen.h>
+#include <String.h>
 
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <type_traits>
+
+namespace {
+
+template <typename T, typename = void>
+struct HasMenuZSnake : std::false_type {};
+
+template <typename T>
+struct HasMenuZSnake<T, std::void_t<decltype(std::declval<const T&>().zsnake)>>
+	: std::true_type {};
+
+static uint32_t
+read_menu_zsnake(const menu_info& info)
+{
+	if constexpr (HasMenuZSnake<menu_info>::value) {
+		return info.zsnake ? 1U : 0U;
+	} else {
+		return 0U;
+	}
+}
+
+static uint32_t
+query_control_look_style()
+{
+	typedef bool (*GetControlLookFn)(BString&);
+	static GetControlLookFn fn = reinterpret_cast<GetControlLookFn>(
+		dlsym(RTLD_DEFAULT, "_ZN8BPrivate16get_control_lookER7BString"));
+	if (fn == nullptr)
+		return 0U;
+	BString path;
+	if (!fn(path) || path.Length() == 0)
+		return 0U;
+	if (path.IFindFirst("Flat") >= 0)
+		return 1U;
+	if (path.IFindFirst("BeControlLook") >= 0 || path.EndsWith("/Be")
+		|| path.ICompare("Be") == 0) {
+		return 2U;
+	}
+	return 0U;
+}
+
+} // namespace
 
 static uint32_t
 rgb_to_u32(rgb_color c)
@@ -161,12 +205,16 @@ renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
 
 	colors.SetColor(ui_color_name(B_PANEL_BACKGROUND_COLOR), panelBg);
 	colors.SetColor(ui_color_name(B_PANEL_TEXT_COLOR), panelText);
-	colors.SetColor(ui_color_name(B_MENU_BACKGROUND_COLOR), panelBg);
-	colors.SetColor(ui_color_name(B_MENU_ITEM_TEXT_COLOR), panelText);
+	colors.SetColor(ui_color_name(B_MENU_BACKGROUND_COLOR),
+		u32_to_rgb(theme->menu_bg));
+	colors.SetColor(ui_color_name(B_MENU_ITEM_TEXT_COLOR),
+		u32_to_rgb(theme->menu_item_text));
 	colors.SetColor(ui_color_name(B_MENU_SELECTED_BACKGROUND_COLOR),
-		u32_to_rgb(theme->list_selected_bg));
+		u32_to_rgb(theme->menu_selected_bg));
 	colors.SetColor(ui_color_name(B_MENU_SELECTED_ITEM_TEXT_COLOR),
-		u32_to_rgb(theme->list_selected_text));
+		u32_to_rgb(theme->menu_selected_item_text));
+	colors.SetColor(ui_color_name(B_MENU_SELECTED_BORDER_COLOR),
+		u32_to_rgb(theme->menu_selected_border));
 	colors.SetColor(ui_color_name(B_DOCUMENT_BACKGROUND_COLOR),
 		u32_to_rgb(theme->doc_bg));
 	colors.SetColor(ui_color_name(B_DOCUMENT_TEXT_COLOR),
@@ -182,6 +230,18 @@ renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
 		u32_to_rgb(theme->control_mark));
 	colors.SetColor(ui_color_name(B_KEYBOARD_NAVIGATION_COLOR),
 		u32_to_rgb(theme->navigation_base));
+	colors.SetColor(ui_color_name(B_NAVIGATION_PULSE_COLOR),
+		u32_to_rgb(theme->navigation_pulse));
+	colors.SetColor(ui_color_name(B_SHINE_COLOR), u32_to_rgb(theme->shine));
+	colors.SetColor(ui_color_name(B_SHADOW_COLOR), u32_to_rgb(theme->shadow));
+	colors.SetColor(ui_color_name(B_LINK_TEXT_COLOR),
+		u32_to_rgb(theme->link_text));
+	colors.SetColor(ui_color_name(B_LINK_HOVER_COLOR),
+		u32_to_rgb(theme->link_hover));
+	colors.SetColor(ui_color_name(B_LINK_VISITED_COLOR),
+		u32_to_rgb(theme->link_visited));
+	colors.SetColor(ui_color_name(B_LINK_ACTIVE_COLOR),
+		u32_to_rgb(theme->link_active));
 	colors.SetColor(ui_color_name(B_LIST_BACKGROUND_COLOR),
 		u32_to_rgb(theme->list_bg));
 	colors.SetColor(ui_color_name(B_LIST_SELECTED_BACKGROUND_COLOR),
@@ -192,38 +252,29 @@ renku_kit_apply_theme(const RenkuKitThemeRaw* theme, int32_t is_dark)
 		u32_to_rgb(theme->list_selected_text));
 	colors.SetColor(ui_color_name(B_SCROLL_BAR_THUMB_COLOR),
 		u32_to_rgb(theme->scrollbar_thumb));
-
-	if (is_dark != 0) {
-		colors.SetColor(ui_color_name(B_WINDOW_TAB_COLOR), highlight);
-		colors.SetColor(ui_color_name(B_WINDOW_TEXT_COLOR), u32_to_rgb(0xffffff));
-		colors.SetColor(ui_color_name(B_WINDOW_BORDER_COLOR),
-			tint_color(panelBg, 0.75f));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TAB_COLOR),
-			u32_to_rgb(0x3a3a3c));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TEXT_COLOR),
-			u32_to_rgb(0xd0d0d0));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_BORDER_COLOR),
-			u32_to_rgb(0x3a3a3c));
-		colors.SetColor(ui_color_name(B_TOOL_TIP_BACKGROUND_COLOR),
-			u32_to_rgb(0x3a3a3c));
-		colors.SetColor(ui_color_name(B_TOOL_TIP_TEXT_COLOR),
-			u32_to_rgb(0xf0f0f0));
-	} else {
-		colors.SetColor(ui_color_name(B_WINDOW_TAB_COLOR), u32_to_rgb(0xffcb00));
-		colors.SetColor(ui_color_name(B_WINDOW_TEXT_COLOR), u32_to_rgb(0x000000));
-		colors.SetColor(ui_color_name(B_WINDOW_BORDER_COLOR),
-			u32_to_rgb(0xd8d8d8));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TAB_COLOR),
-			u32_to_rgb(0xe8e8e8));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TEXT_COLOR),
-			u32_to_rgb(0x505050));
-		colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_BORDER_COLOR),
-			u32_to_rgb(0xe8e8e8));
-		colors.SetColor(ui_color_name(B_TOOL_TIP_BACKGROUND_COLOR),
-			u32_to_rgb(0xffffd8));
-		colors.SetColor(ui_color_name(B_TOOL_TIP_TEXT_COLOR),
-			u32_to_rgb(0x000000));
-	}
+	colors.SetColor(ui_color_name(B_TOOL_TIP_BACKGROUND_COLOR),
+		u32_to_rgb(theme->tooltip_bg));
+	colors.SetColor(ui_color_name(B_TOOL_TIP_TEXT_COLOR),
+		u32_to_rgb(theme->tooltip_text));
+	colors.SetColor(ui_color_name(B_STATUS_BAR_COLOR),
+		u32_to_rgb(theme->status_bar));
+	colors.SetColor(ui_color_name(B_SUCCESS_COLOR),
+		u32_to_rgb(theme->success));
+	colors.SetColor(ui_color_name(B_FAILURE_COLOR),
+		u32_to_rgb(theme->failure));
+	colors.SetColor(ui_color_name(B_WINDOW_TAB_COLOR),
+		u32_to_rgb(theme->window_tab));
+	colors.SetColor(ui_color_name(B_WINDOW_TEXT_COLOR),
+		u32_to_rgb(theme->window_text));
+	colors.SetColor(ui_color_name(B_WINDOW_BORDER_COLOR),
+		u32_to_rgb(theme->window_border));
+	colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TAB_COLOR),
+		u32_to_rgb(theme->window_inactive_tab));
+	colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_TEXT_COLOR),
+		u32_to_rgb(theme->window_inactive_text));
+	colors.SetColor(ui_color_name(B_WINDOW_INACTIVE_BORDER_COLOR),
+		u32_to_rgb(theme->window_inactive_border));
+	(void)is_dark;
 
 	set_ui_colors(&colors);
 	return 0;
@@ -245,14 +296,49 @@ renku_kit_query_theme(RenkuKitThemeRaw* out)
 	out->control_highlight = rgb_to_u32(ui_color(B_CONTROL_HIGHLIGHT_COLOR));
 	out->control_mark = rgb_to_u32(ui_color(B_CONTROL_MARK_COLOR));
 	out->navigation_base = rgb_to_u32(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+	out->navigation_pulse = rgb_to_u32(ui_color(B_NAVIGATION_PULSE_COLOR));
+	out->shine = rgb_to_u32(ui_color(B_SHINE_COLOR));
+	out->shadow = rgb_to_u32(ui_color(B_SHADOW_COLOR));
+	out->link_text = rgb_to_u32(ui_color(B_LINK_TEXT_COLOR));
+	out->link_hover = rgb_to_u32(ui_color(B_LINK_HOVER_COLOR));
+	out->link_visited = rgb_to_u32(ui_color(B_LINK_VISITED_COLOR));
+	out->link_active = rgb_to_u32(ui_color(B_LINK_ACTIVE_COLOR));
+	out->menu_bg = rgb_to_u32(ui_color(B_MENU_BACKGROUND_COLOR));
+	out->menu_selected_bg = rgb_to_u32(ui_color(B_MENU_SELECTED_BACKGROUND_COLOR));
+	out->menu_item_text = rgb_to_u32(ui_color(B_MENU_ITEM_TEXT_COLOR));
+	out->menu_selected_item_text = rgb_to_u32(ui_color(B_MENU_SELECTED_ITEM_TEXT_COLOR));
+	out->menu_selected_border = rgb_to_u32(ui_color(B_MENU_SELECTED_BORDER_COLOR));
 	out->list_bg = rgb_to_u32(ui_color(B_LIST_BACKGROUND_COLOR));
 	out->list_selected_bg = rgb_to_u32(ui_color(B_LIST_SELECTED_BACKGROUND_COLOR));
 	out->list_text = rgb_to_u32(ui_color(B_LIST_ITEM_TEXT_COLOR));
 	out->list_selected_text = rgb_to_u32(ui_color(B_LIST_SELECTED_ITEM_TEXT_COLOR));
 	out->scrollbar_thumb = rgb_to_u32(ui_color(B_SCROLL_BAR_THUMB_COLOR));
+	out->tooltip_bg = rgb_to_u32(ui_color(B_TOOL_TIP_BACKGROUND_COLOR));
+	out->tooltip_text = rgb_to_u32(ui_color(B_TOOL_TIP_TEXT_COLOR));
+	out->status_bar = rgb_to_u32(ui_color(B_STATUS_BAR_COLOR));
+	out->success = rgb_to_u32(ui_color(B_SUCCESS_COLOR));
+	out->failure = rgb_to_u32(ui_color(B_FAILURE_COLOR));
+	out->window_tab = rgb_to_u32(ui_color(B_WINDOW_TAB_COLOR));
+	out->window_text = rgb_to_u32(ui_color(B_WINDOW_TEXT_COLOR));
+	out->window_inactive_tab = rgb_to_u32(ui_color(B_WINDOW_INACTIVE_TAB_COLOR));
+	out->window_inactive_text = rgb_to_u32(ui_color(B_WINDOW_INACTIVE_TEXT_COLOR));
+	out->window_border = rgb_to_u32(ui_color(B_WINDOW_BORDER_COLOR));
+	out->window_inactive_border = rgb_to_u32(ui_color(B_WINDOW_INACTIVE_BORDER_COLOR));
 
 	out->plain_font_size = (be_plain_font != nullptr) ? be_plain_font->Size() : 12.0f;
 	out->bold_font_size = (be_bold_font != nullptr) ? be_bold_font->Size() : 12.0f;
+	out->fixed_font_size = (be_fixed_font != nullptr) ? be_fixed_font->Size() : 12.0f;
+
+	menu_info menuInfo = {};
+	if (get_menu_info(&menuInfo) == B_OK) {
+		out->menu_font_size = (menuInfo.font_size > 0.0f)
+			? menuInfo.font_size
+			: out->plain_font_size;
+		out->zsnake = read_menu_zsnake(menuInfo);
+	} else {
+		out->menu_font_size = out->plain_font_size;
+		out->zsnake = 0;
+	}
 
 	scroll_bar_info sbInfo = {};
 	if (get_scroll_bar_info(&sbInfo) == B_OK) {
@@ -266,6 +352,42 @@ renku_kit_query_theme(RenkuKitThemeRaw* out)
 		out->knob_style = 1;
 		out->min_knob_size = 15;
 	}
+
+	out->control_look = query_control_look_style();
+
+	// Antialiasing settings (resolved via dlsym so public sysroot builds cleanly)
+	bool subpix = true;
+	typedef status_t (*GetSubpixFn)(bool*);
+	static GetSubpixFn getSubpix = reinterpret_cast<GetSubpixFn>(
+		dlsym(RTLD_DEFAULT, "_Z25get_subpixel_antialiasingPb"));
+	if (getSubpix != nullptr)
+		getSubpix(&subpix);
+	out->subpixel_antialiasing = subpix ? 1U : 0U;
+
+	uint8 hinting = 1;
+	typedef status_t (*GetHintingFn)(uint8*);
+	static GetHintingFn getHinting = reinterpret_cast<GetHintingFn>(
+		dlsym(RTLD_DEFAULT, "_Z16get_hinting_modePh"));
+	if (getHinting != nullptr)
+		getHinting(&hinting);
+	out->hinting_mode = static_cast<uint32_t>(hinting);
+
+	uint8 avgWeight = 120;
+	typedef status_t (*GetAvgWeightFn)(uint8*);
+	static GetAvgWeightFn getAvgWeight = reinterpret_cast<GetAvgWeightFn>(
+		dlsym(RTLD_DEFAULT, "_Z18get_average_weightPh"));
+	if (getAvgWeight != nullptr)
+		getAvgWeight(&avgWeight);
+	out->average_weight = static_cast<uint32_t>(avgWeight);
+
+	bool subpixRegular = true;
+	typedef status_t (*GetSubpixOrdFn)(bool*);
+	static GetSubpixOrdFn getSubpixOrd = reinterpret_cast<GetSubpixOrdFn>(
+		dlsym(RTLD_DEFAULT, "_Z32get_is_subpixel_ordering_regularPb"));
+	if (getSubpixOrd != nullptr)
+		getSubpixOrd(&subpixRegular);
+	out->subpixel_ordering_regular = subpixRegular ? 1U : 0U;
+
 	return 0;
 }
 

@@ -11,6 +11,7 @@
 #include <Entry.h>
 #include <Font.h>
 #include <Locker.h>
+#include <Menu.h>
 #include <Message.h>
 #include <OS.h>
 #include <Path.h>
@@ -504,6 +505,10 @@ public:
 		if (message->what == B_COLORS_UPDATED) {
 			RenkuEvent ev = {};
 			ev.kind = RENKU_EVENT_COLORS_UPDATED;
+			_PushEvent(ev);
+		} else if (message->what == B_FONTS_UPDATED) {
+			RenkuEvent ev = {};
+			ev.kind = RENKU_EVENT_FONTS_UPDATED;
 			_PushEvent(ev);
 		} else if (message->what == B_PASTE || message->what == B_COPY
 			|| message->what == B_CUT || message->what == B_SELECT_ALL) {
@@ -1545,6 +1550,17 @@ renku_window_query_system_font(int32_t kind,
 {
 	if (be_app == nullptr)
 		return -1;
+
+	if (kind == 3) {
+		menu_info mInfo = {};
+		if (get_menu_info(&mInfo) == B_OK && mInfo.f_family[0] != '\0') {
+			if (out_family != nullptr && family_cap > 0)
+				strlcpy(out_family, mInfo.f_family, family_cap);
+			if (out_style != nullptr && style_cap > 0)
+				strlcpy(out_style, mInfo.f_style, style_cap);
+			return 0;
+		}
+	}
 
 	const BFont* font = be_plain_font;
 	if (kind == 1)
