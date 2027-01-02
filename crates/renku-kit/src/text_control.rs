@@ -19,12 +19,11 @@ use crate::theme::{ControlState, HaikuTheme, tint_color};
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Div, ElementId, Hsla, InteractiveElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Stateful, Styled, TextRun, Window, canvas, div, prelude::FluentBuilder, px, rgb,
+    Stateful, Styled, Task, TextRun, Window, canvas, div, prelude::FluentBuilder, px, rgb,
 };
 use std::cell::Cell;
+use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Native Haiku `BTextView::Pulse()` caret blink half-period (500,000 µs).
@@ -33,6 +32,102 @@ pub const CARET_BLINK_INTERVAL_MS: u64 = 500;
 /// Small cushion added to the scheduled blink timer so minor OS wakeup jitter
 /// never wakes up 1 ms before the 500 ms phase flip boundary.
 const CARET_BLINK_JITTER_CUSHION_MS: u64 = 2;
+
+/// Lightweight, single-timer 500 ms Haiku `BTextView::Pulse()` caret blink
+/// state. Guarantees at most one active GPUI `Task` even under rapid keystroke
+/// floods, cancels automatically on `disarm()` or drop (0 Hz idle CPU), and
+/// clears pending state inside the timer callback so OS timer jitter can never
+/// freeze blinking.
+#[derive(Debug)]
+pub struct CaretBlinkState {
+    last_activity: Instant,
+    blink_pending: Rc<Cell<bool>>,
+    blink_task: Option<Task<()>>,
+}
+
+impl Clone for CaretBlinkState {
+    fn clone(&self) -> Self {
+        Self {
+            last_activity: self.last_activity,
+            blink_pending: Rc::new(Cell::new(false)),
+            blink_task: None,
+        }
+    }
+}
+
+impl Default for CaretBlinkState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaretBlinkState {
+    pub fn new() -> Self {
+        Self {
+            last_activity: Instant::now(),
+            blink_pending: Rc::new(Cell::new(false)),
+            blink_task: None,
+        }
+    }
+
+    /// Evaluates Haiku's 500 ms `BTextView::Pulse()` caret visibility at `elapsed_ms`.
+    pub fn is_visible_at(&self, elapsed_ms: u128) -> bool {
+        ((elapsed_ms / u128::from(CARET_BLINK_INTERVAL_MS)) % 2) == 0
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.is_visible_at(self.last_activity.elapsed().as_millis())
+    }
+
+    /// Returns `true` while a blink flip timer is currently armed.
+    pub fn is_timer_armed(&self) -> bool {
+        self.blink_pending.get()
+    }
+
+    /// Computes remaining duration until strictly past the next 500 ms phase flip.
+    pub fn next_blink_delay(&self) -> Duration {
+        let elapsed_ms = self.last_activity.elapsed().as_millis();
+        let interval = u128::from(CARET_BLINK_INTERVAL_MS);
+        let cushion = u128::from(CARET_BLINK_JITTER_CUSHION_MS);
+        let rem = (interval - (elapsed_ms % interval) + cushion)
+            .clamp(16, interval + cushion) as u64;
+        Duration::from_millis(rem)
+    }
+
+    /// Resets the blink phase to solid visible without spawning a duplicate
+    /// timer task (at most one timer ever remains active under rapid typing).
+    pub fn reset(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    /// Cancels any armed blink timer immediately (0 Hz idle CPU).
+    pub fn disarm(&mut self) {
+        self.blink_task = None;
+        self.blink_pending.set(false);
+    }
+
+    /// Ensures a single event-driven timer is armed while `active` is true, or
+    /// disarms immediately (0 Hz) when `active` is false.
+    pub fn ensure<V: 'static>(&mut self, active: bool, cx: &mut Context<V>) {
+        if !active {
+            self.disarm();
+            return;
+        }
+        if self.blink_pending.get() {
+            return;
+        }
+        let delay = self.next_blink_delay();
+        self.blink_pending.set(true);
+        let pending = self.blink_pending.clone();
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            pending.set(false);
+            let _ = this.update(cx, |_v, cx| {
+                cx.notify();
+            });
+        }));
+    }
+}
 
 /// Maximum undo snapshots retained per `TextInputState`.
 const MAX_UNDO_HISTORY: usize = 64;
@@ -119,32 +214,56 @@ pub fn char_index_for_x(text: &str, font_size: f32, rel_x: f32, window: &Window)
     text[..safe_byte].chars().count()
 }
 
-#[derive(Debug)]
 pub struct TextInputState {
     text: String,
+    masked: bool,
     cursor_chars: usize,
     selection_anchor: Option<usize>,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
-    last_activity: Instant,
-    blink_pending: Arc<AtomicBool>,
-    blink_gen: Arc<AtomicU64>,
+    blink: CaretBlinkState,
     dragging_selection: bool,
     context_menu_pos: Option<(f32, f32)>,
     text_origin_x: Rc<Cell<f32>>,
+}
+
+impl fmt::Debug for TextInputState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("TextInputState");
+        if self.masked {
+            s.field("text", &"[REDACTED]")
+                .field("masked", &true)
+                .field("char_count", &self.char_count());
+        } else {
+            s.field("text", &self.text)
+                .field("masked", &false)
+                .field("undo_len", &self.undo_stack.len())
+                .field("redo_len", &self.redo_stack.len());
+        }
+        s.field("cursor_chars", &self.cursor_chars)
+            .field("selection_anchor", &self.selection_anchor)
+            .finish()
+    }
+}
+
+impl Drop for TextInputState {
+    fn drop(&mut self) {
+        if self.masked {
+            self.zeroize_clear();
+        }
+    }
 }
 
 impl Clone for TextInputState {
     fn clone(&self) -> Self {
         Self {
             text: self.text.clone(),
+            masked: self.masked,
             cursor_chars: self.cursor_chars,
             selection_anchor: self.selection_anchor,
             undo_stack: self.undo_stack.clone(),
             redo_stack: self.redo_stack.clone(),
-            last_activity: self.last_activity,
-            blink_pending: Arc::new(AtomicBool::new(false)),
-            blink_gen: Arc::new(AtomicU64::new(0)),
+            blink: self.blink.clone(),
             dragging_selection: self.dragging_selection,
             context_menu_pos: self.context_menu_pos,
             text_origin_x: Rc::new(Cell::new(self.text_origin_x.get())),
@@ -164,17 +283,29 @@ impl TextInputState {
         let cursor_chars = text.chars().count();
         Self {
             text,
+            masked: false,
             cursor_chars,
             selection_anchor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            last_activity: Instant::now(),
-            blink_pending: Arc::new(AtomicBool::new(false)),
-            blink_gen: Arc::new(AtomicU64::new(0)),
+            blink: CaretBlinkState::new(),
             dragging_selection: false,
             context_menu_pos: None,
             text_origin_x: Rc::new(Cell::new(f32::NAN)),
         }
+    }
+
+    /// Creates a hardened password input state: redacts `Debug`, zeroizes on
+    /// `Drop`, disables undo snapshots, blocks clipboard Copy/Cut and
+    /// word-boundary jumps, and hit-tests against `•` bullet widths.
+    pub fn new_password() -> Self {
+        let mut s = Self::new("");
+        s.masked = true;
+        s
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
     }
 
     pub fn text(&self) -> &str {
@@ -248,57 +379,31 @@ impl TextInputState {
         if self.has_selection() {
             return false;
         }
-        ((elapsed_ms / u128::from(CARET_BLINK_INTERVAL_MS)) % 2) == 0
+        self.blink.is_visible_at(elapsed_ms)
     }
 
     pub fn caret_visible(&self) -> bool {
-        self.caret_visible_at(self.last_activity.elapsed().as_millis())
+        if self.has_selection() {
+            return false;
+        }
+        self.blink.is_visible()
     }
 
     /// Computes remaining duration until strictly past the next 500 ms caret
     /// blink phase flip.
     pub fn next_blink_delay(&self) -> Duration {
-        let elapsed_ms = self.last_activity.elapsed().as_millis();
-        let interval = u128::from(CARET_BLINK_INTERVAL_MS);
-        let cushion = u128::from(CARET_BLINK_JITTER_CUSHION_MS);
-        let rem = (interval - (elapsed_ms % interval) + cushion)
-            .clamp(16, interval + cushion) as u64;
-        Duration::from_millis(rem)
+        self.blink.next_blink_delay()
     }
 
     pub fn reset_caret_blink(&mut self) {
-        self.last_activity = Instant::now();
-        self.blink_gen.fetch_add(1, Ordering::AcqRel);
-        self.blink_pending.store(false, Ordering::Release);
+        self.blink.reset();
     }
 
     /// Schedules a single event-driven timer for the next 500 ms caret phase flip
     /// while `focused && !self.has_selection()`. Consumes 0 Hz when unfocused or
-    /// when text is selected, and clears pending state inside the timer callback
-    /// so minor OS timer jitter can never freeze blinking.
+    /// when text is selected, and never spawns duplicate timers under rapid typing.
     pub fn ensure_caret_blink<V: 'static>(&mut self, focused: bool, cx: &mut Context<V>) {
-        if !focused || self.has_selection() {
-            self.blink_gen.fetch_add(1, Ordering::AcqRel);
-            self.blink_pending.store(false, Ordering::Release);
-            return;
-        }
-        if self.blink_pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let delay = self.next_blink_delay();
-        let generation = self.blink_gen.load(Ordering::Acquire);
-        let pending = self.blink_pending.clone();
-        let gen_arc = self.blink_gen.clone();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            if gen_arc.load(Ordering::Acquire) == generation {
-                pending.store(false, Ordering::Release);
-                let _ = this.update(cx, |_v, cx| {
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.blink.ensure(focused && !self.has_selection(), cx);
     }
 
     fn byte_index_of_char(&self, char_idx: usize) -> usize {
@@ -310,6 +415,9 @@ impl TextInputState {
     }
 
     fn push_undo_snapshot(&mut self) {
+        if self.masked {
+            return;
+        }
         if self
             .undo_stack
             .last()
@@ -409,6 +517,10 @@ impl TextInputState {
     /// Selects the word (or whitespace/punctuation run) around `char_idx`,
     /// matching Haiku `BTextView` double-click selection.
     pub fn select_word_at(&mut self, char_idx: usize) {
+        if self.masked {
+            self.select_all();
+            return;
+        }
         let chars: Vec<char> = self.text.chars().collect();
         if chars.is_empty() {
             self.cursor_chars = 0;
@@ -461,11 +573,17 @@ impl TextInputState {
     }
 
     pub fn copy(&self) -> Option<String> {
+        if self.masked {
+            return None;
+        }
         let sel = self.selected_text();
         (!sel.is_empty()).then(|| sel.to_string())
     }
 
     pub fn cut(&mut self) -> Option<String> {
+        if self.masked {
+            return None;
+        }
         let copied = self.copy()?;
         self.delete_selection();
         Some(copied)
@@ -560,6 +678,10 @@ impl TextInputState {
     }
 
     pub fn move_word_left(&mut self, shift: bool) {
+        if self.masked {
+            self.move_home_with_shift(shift);
+            return;
+        }
         let chars: Vec<char> = self.text.chars().collect();
         let mut idx = self.cursor_chars.min(chars.len());
         while idx > 0 && !is_word_char(chars[idx - 1]) {
@@ -572,6 +694,10 @@ impl TextInputState {
     }
 
     pub fn move_word_right(&mut self, shift: bool) {
+        if self.masked {
+            self.move_end_with_shift(shift);
+            return;
+        }
         let chars: Vec<char> = self.text.chars().collect();
         let len = chars.len();
         let mut idx = self.cursor_chars.min(len);
@@ -643,6 +769,9 @@ impl TextInputState {
     }
 
     pub fn delete_prev_word(&mut self) -> bool {
+        if self.masked {
+            return self.delete_to_start();
+        }
         if self.has_selection() {
             return self.delete_selection();
         }
@@ -756,13 +885,13 @@ impl TextInputState {
             (
                 MenuItem::action(&labels.cut)
                     .with_shortcut("Alt+X")
-                    .with_enabled(editable && has_sel),
+                    .with_enabled(editable && has_sel && !self.masked),
                 Some(TextContextAction::Cut),
             ),
             (
                 MenuItem::action(&labels.copy)
                     .with_shortcut("Alt+C")
-                    .with_enabled(has_sel),
+                    .with_enabled(has_sel && !self.masked),
                 Some(TextContextAction::Copy),
             ),
             (
@@ -808,6 +937,15 @@ impl TextInputState {
         }
     }
 
+    fn hit_test_x(&self, font_size: f32, rel_x: f32, window: &Window) -> usize {
+        if self.masked {
+            let bullets = "•".repeat(self.char_count());
+            char_index_for_x(&bullets, font_size, rel_x, window)
+        } else {
+            char_index_for_x(&self.text, font_size, rel_x, window)
+        }
+    }
+
     /// Handles left-click caret placement, `Shift+Click` selection extension,
     /// double-click word selection, triple-click select-all, and drag-select start.
     pub fn handle_mouse_down(&mut self, ev: &MouseDownEvent, font_size: f32, window: &Window) {
@@ -815,7 +953,7 @@ impl TextInputState {
         let mx: f32 = ev.position.x.into();
         let origin_x = self.text_origin_x.get();
         let idx = if origin_x.is_finite() && mx.is_finite() {
-            char_index_for_x(&self.text, font_size, mx - origin_x, window)
+            self.hit_test_x(font_size, mx - origin_x, window)
         } else {
             self.char_count()
         };
@@ -855,7 +993,7 @@ impl TextInputState {
         if !(origin_x.is_finite() && mx.is_finite()) {
             return false;
         }
-        let idx = char_index_for_x(&self.text, font_size, mx - origin_x, window);
+        let idx = self.hit_test_x(font_size, mx - origin_x, window);
         if idx == self.cursor_chars {
             return false;
         }
@@ -1570,40 +1708,70 @@ mod tests {
 
     #[test]
     fn caret_blink_follows_haiku_500ms_pulse_cadence() {
-        let mut s = TextInputState::new("abc");
-        assert!(s.caret_visible_at(0));
-        assert!(s.caret_visible_at(499));
-        assert!(!s.caret_visible_at(500));
-        assert!(!s.caret_visible_at(999));
-        assert!(s.caret_visible_at(1000));
+        let mut blink = CaretBlinkState::new();
+        assert!(blink.is_visible_at(0));
+        assert!(blink.is_visible_at(499));
+        assert!(!blink.is_visible_at(500));
+        assert!(!blink.is_visible_at(999));
+        assert!(blink.is_visible_at(1000));
 
-        // Reset bumps generation and clears pending flag so stale timers never
-        // suppress rescheduling; cloned states keep independent blink flags.
-        s.blink_pending.store(true, Ordering::Release);
-        let cloned = s.clone();
-        assert!(!cloned.blink_pending.load(Ordering::Acquire));
-        let gen_before = s.blink_gen.load(Ordering::Acquire);
-        s.reset_caret_blink();
-        assert!(!s.blink_pending.load(Ordering::Acquire));
-        assert_eq!(s.blink_gen.load(Ordering::Acquire), gen_before + 1);
+        // Resetting on rapid typing does NOT clear `blink_pending`, preventing
+        // unbounded timer task floods, while `disarm()` clears it immediately.
+        blink.blink_pending.set(true);
+        let cloned = blink.clone();
+        assert!(!cloned.is_timer_armed());
+        blink.reset();
+        assert!(blink.is_timer_armed());
+        assert!(blink.is_visible());
+        blink.disarm();
+        assert!(!blink.is_timer_armed());
+
+        // `next_blink_delay` includes a small positive cushion past the 500 ms flip.
+        let delay = blink.next_blink_delay();
+        assert!(delay >= Duration::from_millis(16));
+        assert!(
+            delay <= Duration::from_millis(CARET_BLINK_INTERVAL_MS + CARET_BLINK_JITTER_CUSHION_MS)
+        );
     }
 
     #[test]
     fn password_control_masks_text_preserves_cursor_and_selection_and_blinks() {
-        let mut s = TextInputState::new("héllo");
+        let mut s = TextInputState::new_password();
+        s.insert_str("héllo world");
+        assert!(s.is_masked());
+        // Debug never leaks plaintext password.
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("héllo") && !dbg.contains("world"));
+        assert!(dbg.contains("[REDACTED]"));
+        // Undo history is disabled for passwords.
+        assert!(!s.can_undo());
+
         s.move_left();
         s.move_left();
         assert_eq!(
             s.split_masked_for_render(),
-            ("•••".to_string(), String::new(), "••".to_string())
+            ("•••••••••".to_string(), String::new(), "••".to_string())
         );
 
         s.move_left_with_shift(true);
         assert_eq!(
             s.split_masked_for_render(),
-            ("••".to_string(), "•".to_string(), "••".to_string())
+            ("••••••••".to_string(), "•".to_string(), "••".to_string())
         );
         assert!(!s.caret_visible());
+        // Copy and Cut are blocked on password fields.
+        assert!(s.copy().is_none());
+        assert!(s.cut().is_none());
+        // Double-click word select treats password as opaque whole token.
+        s.select_word_at(2);
+        assert_eq!(s.selection_range(), Some((0, 11)));
+        // Context menu disables Copy and Cut on masked inputs.
+        let labels = TextContextMenuLabels::default();
+        let items = s.context_menu_items(true, true, &labels);
+        assert!(items.iter().all(|(item, act)| {
+            !matches!(act, Some(TextContextAction::Copy | TextContextAction::Cut))
+                || matches!(item, MenuItem::Action { enabled: false, .. })
+        }));
 
         s.move_right();
         assert!(s.caret_visible());
@@ -1612,7 +1780,7 @@ mod tests {
         let _ = renku_password_control(&t, &s, "Password", 12.0, true, None);
         let _ = renku_password_control_with_state(
             &t,
-            &TextInputState::new(""),
+            &TextInputState::new_password(),
             "Password",
             12.0,
             ControlState::FOCUSED,

@@ -112,10 +112,10 @@ pub use tab_view::{
     TabViewState, renku_tab, renku_tab_bar, renku_tab_view, renku_tab_view_animated,
 };
 pub use text_control::{
-    CARET_BLINK_INTERVAL_MS, TextContextAction, TextContextMenuLabels, TextInputKeyResult,
-    TextInputState, char_index_for_x, renku_password_control, renku_password_control_with_state,
-    renku_text_context_menu, renku_text_control, renku_text_control_interactive,
-    renku_text_control_with_state,
+    CARET_BLINK_INTERVAL_MS, CaretBlinkState, TextContextAction, TextContextMenuLabels,
+    TextInputKeyResult, TextInputState, char_index_for_x, renku_password_control,
+    renku_password_control_with_state, renku_text_context_menu, renku_text_control,
+    renku_text_control_interactive, renku_text_control_with_state,
 };
 pub use text_view::{TextViewState, renku_text_view};
 pub use theme::{
