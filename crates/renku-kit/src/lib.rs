@@ -102,9 +102,9 @@ pub use menu_bar::{
 };
 pub use option_popup::{OptionControl, OptionEntry, OptionPopUpState, renku_option_popup};
 pub use os_util::{
-    atomic_write_private, create_private_dir_all, create_private_new_file,
-    open_private_file_trunc, read_bounded_bytes_nofollow, read_bounded_file_nofollow,
-    safe_locale_code, user_home_dir,
+    atomic_write_private, create_private_dir_all, create_private_new_file, detect_system_locale,
+    format_localized_single_pass, open_private_file_trunc, parse_haiku_locale_settings,
+    read_bounded_bytes_nofollow, read_bounded_file_nofollow, safe_locale_code, user_home_dir,
 };
 pub use outline_list::{OutlineListState, OutlineNode, renku_outline_list};
 pub use scroll_view::{BorderStyle, renku_scroll_view};

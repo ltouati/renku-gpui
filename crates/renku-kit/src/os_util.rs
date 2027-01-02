@@ -42,6 +42,103 @@ pub fn safe_locale_code(raw: &str) -> String {
     }
 }
 
+/// Parses Haiku's flattened `BMessage` (`HMF1`) locale settings file for the
+/// `"language"` string entry (e.g. `fr_FR`, `fr-FR`, `en_US`) and returns the
+/// sanitized lowercase language code via [`safe_locale_code`].
+pub fn parse_haiku_locale_settings(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 16 || &bytes[0..4] != b"HMF1" {
+        return None;
+    }
+    let needle = b"language\0";
+    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    let tail = &bytes[pos + needle.len()..];
+    for start in 0..tail.len().min(32) {
+        let slice = &tail[start..];
+        let end = slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(slice.len().min(32));
+        if (2..=16).contains(&end)
+            && slice[..end]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            && slice[0].is_ascii_lowercase()
+            && slice[1].is_ascii_lowercase()
+        {
+            let tag = std::str::from_utf8(&slice[..end]).ok()?;
+            return Some(safe_locale_code(tag));
+        }
+    }
+    None
+}
+
+/// Detects the active UI language code (`"en"`, `"fr"`, `"de"`, `"es"`, `"ja"`, etc.)
+/// using the canonical RenkuOS resolution order:
+/// 1. Explicit `override_code` (if `Some` and non-empty),
+/// 2. `LC_ALL`, `LC_MESSAGES`, then `LANG` environment variables (first non-empty),
+/// 3. Haiku's flattened `BMessage` (`HMF1`) `Locale settings` file under
+///    `$HOME/config/settings/Locale settings` or `/boot/home/config/settings/Locale settings`,
+/// 4. Fallback `"en"`.
+///
+/// Using Haiku's `Locale settings` ensures GUI apps launched via `shortcuts_daemon`,
+/// `launch_daemon`, Deskbar, or SSH inherit the user's configured system language
+/// even when POSIX `LC_*` / `LANG` environment variables are unset.
+pub fn detect_system_locale(override_code: Option<&str>) -> String {
+    if let Some(raw) = override_code
+        && !raw.trim().is_empty()
+    {
+        return safe_locale_code(raw);
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return safe_locale_code(&val);
+        }
+    }
+    let home_settings = user_home_dir("/boot/home").join("config/settings/Locale settings");
+    let boot_settings = PathBuf::from("/boot/home/config/settings/Locale settings");
+    for path in [&home_settings, &boot_settings] {
+        if let Ok(raw) = read_bounded_bytes_nofollow(path, 16 * 1024)
+            && let Some(lang) = parse_haiku_locale_settings(&raw)
+        {
+            return lang;
+        }
+    }
+    "en".to_string()
+}
+
+/// Performs single-pass placeholder substitution on a localized template string
+/// (e.g. `format_localized_single_pass("Hello {name} ({n})", &[("{name}", v1), ("{n}", v2)])`).
+///
+/// Unlike chained `str::replace`, values substituted for earlier placeholders are
+/// never re-scanned for later placeholders, preventing placeholder injection or
+/// accidental expansion when user-supplied titles/errors contain `{...}` tokens.
+pub fn format_localized_single_pass(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut idx = 0usize;
+    while idx < template.len() {
+        let rest = &template[idx..];
+        let mut matched = None;
+        for &(needle, value) in pairs {
+            if !needle.is_empty() && rest.starts_with(needle) {
+                matched = Some((needle.len(), value));
+                break;
+            }
+        }
+        if let Some((nlen, value)) = matched {
+            out.push_str(value);
+            idx += nlen;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Returns `$HOME` if set to a non-empty normalized absolute path free of `..`
 /// traversal segments, otherwise `fallback`.
 pub fn user_home_dir(fallback: &str) -> PathBuf {
@@ -283,6 +380,42 @@ mod tests {
         assert_eq!(safe_locale_code("en/../../tmp"), "en");
         assert_eq!(safe_locale_code("123"), "en");
         assert_eq!(safe_locale_code(""), "en");
+    }
+
+    #[test]
+    fn parse_haiku_locale_settings_parses_hmf1_and_rejects_bad_headers() {
+        let mut hmf = b"HMF1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        hmf.extend_from_slice(b"language\0\x00\x00fr_FR\0");
+        assert_eq!(parse_haiku_locale_settings(&hmf).as_deref(), Some("fr"));
+
+        let mut bcp47 = b"HMF1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        bcp47.extend_from_slice(b"language\0de-DE\0");
+        assert_eq!(parse_haiku_locale_settings(&bcp47).as_deref(), Some("de"));
+
+        assert_eq!(parse_haiku_locale_settings(b"BAD!language\0fr_FR\0"), None);
+        assert_eq!(parse_haiku_locale_settings(b"HMF1"), None);
+    }
+
+    #[test]
+    fn detect_system_locale_honors_override_with_bcp47_and_posix() {
+        assert_eq!(detect_system_locale(Some("fr-FR")), "fr");
+        assert_eq!(detect_system_locale(Some("de_DE.UTF-8")), "de");
+        assert_eq!(detect_system_locale(Some("../../etc")), "en");
+    }
+
+    #[test]
+    fn format_localized_single_pass_prevents_reexpansion() {
+        let res = format_localized_single_pass(
+            "{title}: {count} items",
+            &[("{title}", "Injected {count}"), ("{count}", "42")],
+        );
+        assert_eq!(res, "Injected {count}: 42 items");
+
+        let unicode = format_localized_single_pass(
+            "Événement « {a} » — {b}€",
+            &[("{a}", "Réunion"), ("{b}", "10")],
+        );
+        assert_eq!(unicode, "Événement « Réunion » — 10€");
     }
 
     #[test]
