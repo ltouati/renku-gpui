@@ -23,10 +23,16 @@ use gpui::{
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Native Haiku `BTextView::Pulse()` caret blink half-period (500,000 µs).
 pub const CARET_BLINK_INTERVAL_MS: u64 = 500;
+
+/// Small cushion added to the scheduled blink timer so minor OS wakeup jitter
+/// never wakes up 1 ms before the 500 ms phase flip boundary.
+const CARET_BLINK_JITTER_CUSHION_MS: u64 = 2;
 
 /// Maximum undo snapshots retained per `TextInputState`.
 const MAX_UNDO_HISTORY: usize = 64;
@@ -113,7 +119,7 @@ pub fn char_index_for_x(text: &str, font_size: f32, rel_x: f32, window: &Window)
     text[..safe_byte].chars().count()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TextInputState {
     text: String,
     cursor_chars: usize,
@@ -121,10 +127,29 @@ pub struct TextInputState {
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
     last_activity: Instant,
-    blink_scheduled_until: Option<Instant>,
+    blink_pending: Arc<AtomicBool>,
+    blink_gen: Arc<AtomicU64>,
     dragging_selection: bool,
     context_menu_pos: Option<(f32, f32)>,
     text_origin_x: Rc<Cell<f32>>,
+}
+
+impl Clone for TextInputState {
+    fn clone(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            cursor_chars: self.cursor_chars,
+            selection_anchor: self.selection_anchor,
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
+            last_activity: self.last_activity,
+            blink_pending: Arc::new(AtomicBool::new(false)),
+            blink_gen: Arc::new(AtomicU64::new(0)),
+            dragging_selection: self.dragging_selection,
+            context_menu_pos: self.context_menu_pos,
+            text_origin_x: Rc::new(Cell::new(self.text_origin_x.get())),
+        }
+    }
 }
 
 impl Default for TextInputState {
@@ -144,7 +169,8 @@ impl TextInputState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_activity: Instant::now(),
-            blink_scheduled_until: None,
+            blink_pending: Arc::new(AtomicBool::new(false)),
+            blink_gen: Arc::new(AtomicU64::new(0)),
             dragging_selection: false,
             context_menu_pos: None,
             text_origin_x: Rc::new(Cell::new(f32::NAN)),
@@ -206,6 +232,17 @@ impl TextInputState {
         }
     }
 
+    /// Returns masked (`•`) `(before, selected, after)` strings preserving exact
+    /// cursor and selection character positions without exposing plaintext.
+    pub fn split_masked_for_render(&self) -> (String, String, String) {
+        let (before, selected, after) = self.split_for_render();
+        (
+            "•".repeat(before.chars().count()),
+            "•".repeat(selected.chars().count()),
+            "•".repeat(after.chars().count()),
+        )
+    }
+
     /// Evaluates Haiku's 500 ms `BTextView::Pulse()` caret visibility at `elapsed_ms`.
     pub fn caret_visible_at(&self, elapsed_ms: u128) -> bool {
         if self.has_selection() {
@@ -218,40 +255,48 @@ impl TextInputState {
         self.caret_visible_at(self.last_activity.elapsed().as_millis())
     }
 
-    /// Computes exact remaining duration until the next 500 ms caret blink flip.
+    /// Computes remaining duration until strictly past the next 500 ms caret
+    /// blink phase flip.
     pub fn next_blink_delay(&self) -> Duration {
         let elapsed_ms = self.last_activity.elapsed().as_millis();
         let interval = u128::from(CARET_BLINK_INTERVAL_MS);
-        let rem = (interval - (elapsed_ms % interval)).clamp(16, interval) as u64;
+        let cushion = u128::from(CARET_BLINK_JITTER_CUSHION_MS);
+        let rem = (interval - (elapsed_ms % interval) + cushion)
+            .clamp(16, interval + cushion) as u64;
         Duration::from_millis(rem)
     }
 
     pub fn reset_caret_blink(&mut self) {
         self.last_activity = Instant::now();
-        self.blink_scheduled_until = None;
+        self.blink_gen.fetch_add(1, Ordering::AcqRel);
+        self.blink_pending.store(false, Ordering::Release);
     }
 
     /// Schedules a single event-driven timer for the next 500 ms caret phase flip
     /// while `focused && !self.has_selection()`. Consumes 0 Hz when unfocused or
-    /// when text is selected.
+    /// when text is selected, and clears pending state inside the timer callback
+    /// so minor OS timer jitter can never freeze blinking.
     pub fn ensure_caret_blink<V: 'static>(&mut self, focused: bool, cx: &mut Context<V>) {
         if !focused || self.has_selection() {
-            self.blink_scheduled_until = None;
+            self.blink_gen.fetch_add(1, Ordering::AcqRel);
+            self.blink_pending.store(false, Ordering::Release);
             return;
         }
-        let now = Instant::now();
-        if let Some(until) = self.blink_scheduled_until
-            && now < until
-        {
+        if self.blink_pending.swap(true, Ordering::AcqRel) {
             return;
         }
         let delay = self.next_blink_delay();
-        self.blink_scheduled_until = Some(now + delay);
+        let generation = self.blink_gen.load(Ordering::Acquire);
+        let pending = self.blink_pending.clone();
+        let gen_arc = self.blink_gen.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |_v, cx| {
-                cx.notify();
-            });
+            if gen_arc.load(Ordering::Acquire) == generation {
+                pending.store(false, Ordering::Release);
+                let _ = this.update(cx, |_v, cx| {
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -988,6 +1033,65 @@ pub fn renku_text_control_with_state(
     ctrl_state: ControlState,
     trailing: Option<Div>,
 ) -> Div {
+    render_text_control_inner(
+        theme,
+        state,
+        placeholder,
+        font_size,
+        ctrl_state,
+        trailing,
+        false,
+    )
+}
+
+/// Render an authentic Haiku masked password `BTextControl` with `•` bullets,
+/// 500 ms blinking caret, native selection highlight, and focus ring.
+pub fn renku_password_control(
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    placeholder: &str,
+    font_size: f32,
+    focused: bool,
+    trailing: Option<Div>,
+) -> Div {
+    let ctrl_state = if focused {
+        ControlState::FOCUSED
+    } else {
+        ControlState::NORMAL
+    };
+    renku_password_control_with_state(theme, state, placeholder, font_size, ctrl_state, trailing)
+}
+
+/// Render an authentic Haiku masked password `BTextControl` with full
+/// `ControlState` support (normal, focused, disabled) and 500 ms blinking caret.
+pub fn renku_password_control_with_state(
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    placeholder: &str,
+    font_size: f32,
+    ctrl_state: ControlState,
+    trailing: Option<Div>,
+) -> Div {
+    render_text_control_inner(
+        theme,
+        state,
+        placeholder,
+        font_size,
+        ctrl_state,
+        trailing,
+        true,
+    )
+}
+
+fn render_text_control_inner(
+    theme: &HaikuTheme,
+    state: &TextInputState,
+    placeholder: &str,
+    font_size: f32,
+    ctrl_state: ControlState,
+    trailing: Option<Div>,
+    masked: bool,
+) -> Div {
     let inner_colors = if !ctrl_state.enabled {
         FrameColors::uniform(0xb7b7b7)
     } else if ctrl_state.focused {
@@ -1008,7 +1112,12 @@ pub fn renku_text_control_with_state(
     let has_sel = ctrl_state.enabled && ctrl_state.focused && state.has_selection();
     let caret_visible =
         ctrl_state.enabled && ctrl_state.focused && !has_sel && state.caret_visible();
-    let (before, selected, after) = state.split_for_render();
+    let (before, selected, after) = if masked {
+        state.split_masked_for_render()
+    } else {
+        let (b, s, a) = state.split_for_render();
+        (b.to_string(), s.to_string(), a.to_string())
+    };
     let origin_slot = state.text_origin_x.clone();
 
     let origin_tracker = canvas(
@@ -1024,6 +1133,7 @@ pub fn renku_text_control_with_state(
     let field_content = if state.is_empty() {
         div()
             .flex_1()
+            .min_w_0()
             .relative()
             .flex()
             .flex_row()
@@ -1032,7 +1142,8 @@ pub fn renku_text_control_with_state(
             .child(origin_tracker)
             .child(
                 div()
-                    .w(px(1.0))
+                    .flex_shrink_0()
+                    .w(px(1.5))
                     .h(px(font_size + 2.0))
                     .when(caret_visible, |c| c.bg(rgb(theme.doc_text)))
                     .mr(px(2.0)),
@@ -1047,6 +1158,7 @@ pub fn renku_text_control_with_state(
     } else if has_sel {
         div()
             .flex_1()
+            .min_w_0()
             .relative()
             .flex()
             .flex_row()
@@ -1059,7 +1171,7 @@ pub fn renku_text_control_with_state(
                         .whitespace_nowrap()
                         .text_size(px(font_size))
                         .text_color(rgb(fg_col))
-                        .child(before.to_string()),
+                        .child(before),
                 )
             })
             .child(
@@ -1068,7 +1180,7 @@ pub fn renku_text_control_with_state(
                     .bg(rgb(theme.list_selected_bg))
                     .text_size(px(font_size))
                     .text_color(rgb(theme.list_selected_text))
-                    .child(selected.to_string()),
+                    .child(selected),
             )
             .when(!after.is_empty(), |row| {
                 row.child(
@@ -1076,12 +1188,13 @@ pub fn renku_text_control_with_state(
                         .whitespace_nowrap()
                         .text_size(px(font_size))
                         .text_color(rgb(fg_col))
-                        .child(after.to_string()),
+                        .child(after),
                 )
             })
     } else {
         div()
             .flex_1()
+            .min_w_0()
             .relative()
             .flex()
             .flex_row()
@@ -1094,12 +1207,13 @@ pub fn renku_text_control_with_state(
                         .whitespace_nowrap()
                         .text_size(px(font_size))
                         .text_color(rgb(fg_col))
-                        .child(before.to_string()),
+                        .child(before),
                 )
             })
             .child(
                 div()
-                    .w(px(1.0))
+                    .flex_shrink_0()
+                    .w(px(1.5))
                     .h(px(font_size + 2.0))
                     .when(caret_visible, |c| c.bg(rgb(theme.doc_text))),
             )
@@ -1109,7 +1223,7 @@ pub fn renku_text_control_with_state(
                         .whitespace_nowrap()
                         .text_size(px(font_size))
                         .text_color(rgb(fg_col))
-                        .child(after.to_string()),
+                        .child(after),
                 )
             })
     };
@@ -1456,11 +1570,61 @@ mod tests {
 
     #[test]
     fn caret_blink_follows_haiku_500ms_pulse_cadence() {
-        let s = TextInputState::new("abc");
+        let mut s = TextInputState::new("abc");
         assert!(s.caret_visible_at(0));
         assert!(s.caret_visible_at(499));
         assert!(!s.caret_visible_at(500));
         assert!(!s.caret_visible_at(999));
         assert!(s.caret_visible_at(1000));
+
+        // Reset bumps generation and clears pending flag so stale timers never
+        // suppress rescheduling; cloned states keep independent blink flags.
+        s.blink_pending.store(true, Ordering::Release);
+        let cloned = s.clone();
+        assert!(!cloned.blink_pending.load(Ordering::Acquire));
+        let gen_before = s.blink_gen.load(Ordering::Acquire);
+        s.reset_caret_blink();
+        assert!(!s.blink_pending.load(Ordering::Acquire));
+        assert_eq!(s.blink_gen.load(Ordering::Acquire), gen_before + 1);
+    }
+
+    #[test]
+    fn password_control_masks_text_preserves_cursor_and_selection_and_blinks() {
+        let mut s = TextInputState::new("héllo");
+        s.move_left();
+        s.move_left();
+        assert_eq!(
+            s.split_masked_for_render(),
+            ("•••".to_string(), String::new(), "••".to_string())
+        );
+
+        s.move_left_with_shift(true);
+        assert_eq!(
+            s.split_masked_for_render(),
+            ("••".to_string(), "•".to_string(), "••".to_string())
+        );
+        assert!(!s.caret_visible());
+
+        s.move_right();
+        assert!(s.caret_visible());
+
+        let t = HaikuTheme::default();
+        let _ = renku_password_control(&t, &s, "Password", 12.0, true, None);
+        let _ = renku_password_control_with_state(
+            &t,
+            &TextInputState::new(""),
+            "Password",
+            12.0,
+            ControlState::FOCUSED,
+            None,
+        );
+        let _ = renku_password_control_with_state(
+            &t,
+            &s,
+            "Password",
+            12.0,
+            ControlState::DISABLED,
+            None,
+        );
     }
 }
