@@ -11,3 +11,8 @@ image = { version = "0.25", default-features = false }
 libc = "0.2"
 renku-window = { path = "../renku-window" }
 smallvec = "1"
+zune-core = "0.5.6"
+zune-jpeg = "0.5.19"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

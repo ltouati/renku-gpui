@@ -24,6 +24,7 @@ pub mod control;
 pub mod controls;
 pub mod dialog;
 pub mod dragger;
+pub mod fast_image;
 pub mod frame;
 pub mod layout;
 pub mod list_view;
@@ -77,6 +78,11 @@ pub use dialog::{
     renku_dialog_modal, renku_dialog_modal_animated,
 };
 pub use dragger::renku_dragger;
+pub use fast_image::{
+    FastDecodeLimits, FastDecodedImage, FastJpegOutcome, PixelOrder, blend_4ch_fixed,
+    fit_within_bounds, resize_4ch_bilinear, select_jpeg_scale, swap_rb_4ch_in_place,
+    try_decode_jpeg, try_decode_jpeg_fit, try_decode_jpeg_with_target,
+};
 pub use frame::{
     FrameColors, bevel_frame, haiku_gradient_layer, haiku_vertical_gradient, recessed_outer_frame,
 };
