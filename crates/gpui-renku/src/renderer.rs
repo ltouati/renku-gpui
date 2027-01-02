@@ -1261,9 +1261,9 @@ pub(crate) fn build_draw_batches_into(
         } else if po <= so {
             let start = pi as u32;
             let page = poly_orders[pi].1;
-            let limit = qo.min(so);
             while pi < poly_orders.len()
-                && poly_orders[pi].0 <= limit
+                && poly_orders[pi].0 < qo
+                && poly_orders[pi].0 <= so
                 && poly_orders[pi].1 == page
             {
                 pi += 1;
@@ -2674,6 +2674,33 @@ mod tests {
                     page: 0,
                     start: 3,
                     count: 1,
+                },
+                DrawBatch::Sprites { start: 0, count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn poly_batch_does_not_swallow_higher_order_poly_before_same_order_quads() {
+        // Reproduces full-screen wallpaper (poly order 1) under a panel/badge
+        // quad (order 2) that contains a foreground icon (poly order 2).
+        // Poly at order 2 must draw AFTER quads at order 2, not be merged into
+        // the order-1 wallpaper poly batch.
+        let batches = build_draw_batches(&[1, 2, 2], &[(1, 0), (2, 0), (2, 0)], &[2]);
+        assert_eq!(
+            batches,
+            vec![
+                DrawBatch::Quads { start: 0, count: 1 },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 0,
+                    count: 1,
+                },
+                DrawBatch::Quads { start: 1, count: 2 },
+                DrawBatch::Poly {
+                    page: 0,
+                    start: 1,
+                    count: 2,
                 },
                 DrawBatch::Sprites { start: 0, count: 1 },
             ]
